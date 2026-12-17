@@ -157,6 +157,7 @@ it.each(WEB_SHELL_LANGUAGES)(
     const expand = vi.fn();
     const options = {
       ...owner,
+      language,
       connection: owner,
       primary: true,
       idle: true,
@@ -174,16 +175,14 @@ it.each(WEB_SHELL_LANGUAGES)(
     };
     function Probe({ props }: { props: Parameters<typeof useStatusTail>[0] }) {
       const { leadingTail, hasStatusActions } = useStatusTail(props);
-      return <div data-priority={hasStatusActions}>{leadingTail}</div>;
+      return (
+        <I18nProvider language={props.language}>
+          <div data-priority={hasStatusActions}>{leadingTail}</div>
+        </I18nProvider>
+      );
     }
     function render(overrides: Partial<Parameters<typeof useStatusTail>[0]>) {
-      act(() =>
-        root.render(
-          <I18nProvider language={language}>
-            <Probe props={{ ...options, ...overrides }} />
-          </I18nProvider>,
-        ),
-      );
+      act(() => root.render(<Probe props={{ ...options, ...overrides }} />));
     }
     const off = {
       settings: [
@@ -256,7 +255,6 @@ it.each(WEB_SHELL_LANGUAGES)(
         return true;
       });
       const prOptions = {
-        language,
         watch: null,
         compact: true,
         submit,
@@ -428,7 +426,12 @@ it.each(WEB_SHELL_LANGUAGES)(
       expect(commentPrompt).toContain(prMessages[language].read);
       expect(commentPrompt).not.toContain(prMessages[language].push);
       render({});
-      expect(host.textContent).toContain(text.draft);
+      const group = host.querySelector('[role="group"]')!;
+      expect(group.textContent).toContain(text.title);
+      expect(group.getAttribute('aria-label')).toBe(text.title);
+      const dismiss = group.querySelector('button[aria-label]')!;
+      expect(dismiss.getAttribute('aria-label')).toBe(text.dismiss);
+      expect(group.textContent).toContain(text.draft);
       expect(host.querySelector('[role=status]')?.textContent).toBe('');
       expect(expand).not.toHaveBeenCalled();
       editor.getText.mockReturnValueOnce('unsaved');
