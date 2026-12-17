@@ -8,4 +8,4 @@ The gray light canvas clashes with white hosts. `WebShell` and `ManagedAgentWebS
 
 ## Implementation and acceptance
 
-Share the palette in `App.module.css` across the shell and shadow panels. Keep dialog overrides from masking the portal palette and refresh managed navigation slots on variant changes. Verify white canvas, original text, secondary tool cards and no editor shadow. Switching to dark and back must restore classic; reverting to default must restore gray without affecting adjacent instances.
+Share the palette in `App.module.css` across the shell and shadow panels. Keep dialog overrides from masking the portal palette and refresh managed navigation slots on variant changes. Care Mode keeps precedence over classic light. Verify white canvas, original text, secondary tool cards and no editor shadow. Switching to dark and back must restore classic; reverting to default must restore gray without affecting adjacent instances.

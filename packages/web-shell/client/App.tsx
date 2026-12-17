@@ -880,6 +880,7 @@ import {
   LANGUAGE_SETTING_KEY,
   themeSettingToWebShellTheme,
   webShellThemeToSettingValue,
+  type WebShellLightThemeVariant,
   type WebShellTheme,
 } from './themeContext';
 import {
@@ -1348,7 +1349,7 @@ export interface WebShellProps {
   /** Visual theme for the embedded shell. */
   theme?: WebShellTheme;
   /** Opt into the original white palette when the active theme is light. */
-  lightThemeVariant?: 'default' | 'classic';
+  lightThemeVariant?: WebShellLightThemeVariant;
   /** Called when `/theme` changes the web-shell theme. */
   onThemeChange?: (theme: WebShellTheme) => void;
   /**
@@ -26964,8 +26965,11 @@ export function App({
   }, [artifactPanelOpen, environmentPanelFits]);
   const environmentPanelMounted =
     !isChatEmptyState && !activePanel && mainView === 'chat';
+  const { enabled: careMode, applyTo: syncCareMode } = useCareMode();
   const classicLight =
-    selectedTheme === WebShellThemeId.Light && lightThemeVariant === 'classic';
+    selectedTheme === WebShellThemeId.Light &&
+    lightThemeVariant === 'classic' &&
+    !careMode;
   const themeClassName =
     selectedTheme === WebShellThemeId.Dark
       ? `${styles.themeDark} dark`
@@ -26993,8 +26997,6 @@ export function App({
     setChatWidthMode(mode);
     writeChatWidthMode(mode);
   }, []);
-  const { enabled: careMode, applyTo: syncCareMode } = useCareMode();
-
   useLayoutEffect(() => {
     const footer = footerRef.current;
     if (!footer) return;

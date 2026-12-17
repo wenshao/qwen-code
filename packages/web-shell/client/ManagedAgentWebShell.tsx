@@ -44,6 +44,7 @@ import { FontScaleRootSync } from './typography/useFontScale';
 import {
   ThemeProvider,
   WebShellThemeId,
+  type WebShellLightThemeVariant,
   type WebShellTheme,
 } from './themeContext';
 import {
@@ -123,7 +124,7 @@ export interface ManagedAgentWebShellProps
   onSessionChange?: (sessionId: string | undefined) => void;
   language?: WebShellLanguage | 'zh' | 'zh-cn' | 'ru-ru' | 'ar-sa';
   theme?: WebShellTheme;
-  lightThemeVariant?: 'default' | 'classic';
+  lightThemeVariant?: WebShellLightThemeVariant;
   brand?: WebShellBrand;
   /** Optional Care Mode override; defaults to browser-local Care Mode preference. */
   careMode?: boolean;
@@ -426,7 +427,9 @@ function ManagedAgentWebShellRoot(props: ManagedAgentWebShellProps) {
     }
   }, [syncSlot, navigationTarget, archivedNavigationTarget]);
   const classicLight =
-    theme === WebShellThemeId.Light && props.lightThemeVariant === 'classic';
+    theme === WebShellThemeId.Light &&
+    props.lightThemeVariant === 'classic' &&
+    !effectiveCareMode;
   useLayoutEffect(syncHostSlots, [
     syncHostSlots,
     classicLight,
@@ -473,7 +476,18 @@ function ManagedAgentWebShellRoot(props: ManagedAgentWebShellProps) {
                     <FontScaleProvider>
                       <div
                         ref={setShellRoot}
-                        className={`${shellStyles.app} ${shellStyles.managedHome} ${theme === WebShellThemeId.Dark ? `${shellStyles.themeDark} dark` : shellStyles.themeLight} ${classicLight ? shellStyles.classicLight : ''} ${className ?? ''}`}
+                        className={[
+                          shellStyles.app,
+                          shellStyles.managedHome,
+                          theme === WebShellThemeId.Dark
+                            ? `${shellStyles.themeDark} dark`
+                            : classicLight
+                              ? `${shellStyles.themeLight} ${shellStyles.classicLight}`
+                              : shellStyles.themeLight,
+                          className,
+                        ]
+                          .filter(Boolean)
+                          .join(' ')}
                         style={style}
                         data-web-shell-root
                         data-web-shell-shadcn

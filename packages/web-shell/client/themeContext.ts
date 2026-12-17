@@ -8,6 +8,8 @@ export const WebShellThemeId = {
 export type WebShellTheme =
   (typeof WebShellThemeId)[keyof typeof WebShellThemeId];
 
+export type WebShellLightThemeVariant = 'default' | 'classic';
+
 export const WEB_SHELL_THEMES: readonly WebShellTheme[] = [
   WebShellThemeId.Dark,
   WebShellThemeId.Light,

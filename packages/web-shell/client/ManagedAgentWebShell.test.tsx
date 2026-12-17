@@ -700,6 +700,9 @@ describe('ManagedAgentWebShell', () => {
     const provider = { storageKey: 'slot-scope' } as ManagedAgentProvider;
     const navigationTarget = document.createElement('div');
     document.body.appendChild(navigationTarget);
+    const tokenStyles = document.createElement('style');
+    tokenStyles.textContent = `.${shellStyles.themeLight} { --background: #f8f9fb; } .${shellStyles.themeLight}.${shellStyles.classicLight} { --background: #ffffff; }`;
+    document.head.appendChild(tokenStyles);
     try {
       await act(async () =>
         root.render(
@@ -737,7 +740,33 @@ describe('ManagedAgentWebShell', () => {
       expect(slot.style.getPropertyValue('--background')).toBe(
         'oklch(0.9 0 0)',
       );
+      await act(async () =>
+        root.render(
+          <ManagedAgentWebShell
+            managedAgentProvider={provider}
+            navigationTarget={navigationTarget}
+            theme="light"
+            lightThemeVariant="default"
+            language="en"
+          />,
+        ),
+      );
+      expect(slot.style.getPropertyValue('--background')).toBe('#f8f9fb');
+      // Changing only the variant must re-sync the host slot's copied tokens.
+      await act(async () =>
+        root.render(
+          <ManagedAgentWebShell
+            managedAgentProvider={provider}
+            navigationTarget={navigationTarget}
+            theme="light"
+            lightThemeVariant="classic"
+            language="en"
+          />,
+        ),
+      );
+      expect(slot.style.getPropertyValue('--background')).toBe('#ffffff');
     } finally {
+      tokenStyles.remove();
       navigationTarget.remove();
     }
   });
@@ -1130,12 +1159,13 @@ describe('ManagedAgentWebShell', () => {
   });
 
   it('scopes the standalone root with the shell frame and theme classes', async () => {
-    for (const [theme, variant, themeClass, classic] of [
-      ['light', undefined, shellStyles.themeLight, false],
-      ['light', 'classic', shellStyles.themeLight, true],
-      ['dark', 'classic', shellStyles.themeDark, false],
-      ['light', 'classic', shellStyles.themeLight, true],
-      ['light', 'default', shellStyles.themeLight, false],
+    for (const [theme, variant, careMode, themeClass, classic] of [
+      ['light', undefined, false, shellStyles.themeLight, false],
+      ['light', 'classic', false, shellStyles.themeLight, true],
+      ['light', 'classic', true, shellStyles.themeLight, false],
+      ['light', 'classic', false, shellStyles.themeLight, true],
+      ['dark', 'classic', false, shellStyles.themeDark, false],
+      ['light', 'default', false, shellStyles.themeLight, false],
     ] as const) {
       await act(async () => {
         root.render(
@@ -1143,16 +1173,19 @@ describe('ManagedAgentWebShell', () => {
             baseUrl="https://product.example"
             theme={theme}
             lightThemeVariant={variant}
+            careMode={careMode}
           />,
         );
       });
-      const classes = container.querySelector(
-        '[data-web-shell-root]',
-      )!.classList;
+      const shellRoot = container.querySelector('[data-web-shell-root]')!;
+      const classes = shellRoot.classList;
       expect(shellStyles.app).toBeTruthy();
       expect(classes.contains(shellStyles.app)).toBe(true);
       expect(classes.contains(themeClass)).toBe(true);
       expect(classes.contains(shellStyles.classicLight)).toBe(classic);
+      expect(shellRoot.getAttribute('data-web-shell-care-mode')).toBe(
+        careMode ? 'true' : null,
+      );
     }
   });
 
