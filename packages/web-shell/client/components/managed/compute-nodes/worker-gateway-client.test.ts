@@ -237,19 +237,23 @@ describe('worker-gateway-client', () => {
     ]);
   });
 
-  it('gracefully degrades listNodes and listWorkspaces on 404 or non-gateway JSON', async () => {
-    const fetch404 = vi.fn(
-      async () => new Response('Not Found', { status: 404 }),
-    );
-    const client404 = createWorkerGatewayClient({ fetch: fetch404 });
-    expect(await client404.listNodes()).toEqual({
-      supported: false,
-      nodes: [],
-    });
-    expect(await client404.listWorkspaces()).toEqual({
-      supported: false,
-      workspaces: [],
-    });
+  it('gracefully degrades listNodes and listWorkspaces on 404, 405, 501, or non-gateway JSON', async () => {
+    for (const status of [404, 405, 501]) {
+      const fetchUnsupported = vi.fn(
+        async () => new Response('Unsupported', { status }),
+      );
+      const clientUnsupported = createWorkerGatewayClient({
+        fetch: fetchUnsupported,
+      });
+      expect(await clientUnsupported.listNodes()).toEqual({
+        supported: false,
+        nodes: [],
+      });
+      expect(await clientUnsupported.listWorkspaces()).toEqual({
+        supported: false,
+        workspaces: [],
+      });
+    }
 
     const fetchNonGateway = vi.fn(async () => jsonResponse({ ok: true }));
     const clientNonGateway = createWorkerGatewayClient({
@@ -262,6 +266,30 @@ describe('worker-gateway-client', () => {
     expect(await clientNonGateway.listWorkspaces()).toEqual({
       supported: false,
       workspaces: [],
+    });
+  });
+
+  it('filters malformed placement candidates', async () => {
+    const request = vi.fn(async () =>
+      jsonResponse({
+        selectedNodeId: 'node-1',
+        candidates: [
+          null,
+          42,
+          { displayName: 'missing node id' },
+          { nodeId: 7 },
+          { nodeId: 'node-1', eligible: true, score: 0.8 },
+        ],
+      }),
+    );
+    const client = createWorkerGatewayClient({ request });
+    const preview = await client.previewPlacement();
+    expect(preview.selectedNodeId).toBe('node-1');
+    expect(preview.candidates).toHaveLength(1);
+    expect(preview.candidates[0]).toMatchObject({
+      nodeId: 'node-1',
+      eligible: true,
+      score: 0.8,
     });
   });
 
@@ -311,8 +339,8 @@ describe('worker-gateway-client', () => {
     expect(buildWorkerEnrollCommand('tok_123', 'https://gw.example.com/')).toBe(
       'qwen worker connect --server https://gw.example.com --token tok_123 --root <path> --start',
     );
-    expect(buildWorkerEnrollCommand('tok_123')).toBe(
-      'qwen worker connect --token tok_123 --root <path> --start',
+    expect(() => buildWorkerEnrollCommand('tok_123', '')).toThrow(
+      /worker gateway origin is required/i,
     );
     expect(isCandidateEligible({ nodeId: 'a', score: 0.8 })).toBe(true);
     expect(

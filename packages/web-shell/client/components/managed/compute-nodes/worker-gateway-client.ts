@@ -477,13 +477,15 @@ export function formatCountdownMmSs(expiresAt: number, now: number): string {
 
 export function buildWorkerEnrollCommand(
   enrollmentToken: string,
-  gatewayOrigin?: string,
+  gatewayOrigin: string,
 ): string {
   const cleanOrigin = normalizeBaseUrl(gatewayOrigin);
-  if (cleanOrigin) {
-    return `qwen worker connect --server ${cleanOrigin} --token ${enrollmentToken} --root <path> --start`;
+  if (!cleanOrigin) {
+    throw new Error(
+      'A worker gateway origin is required to build the enrollment command.',
+    );
   }
-  return `qwen worker connect --token ${enrollmentToken} --root <path> --start`;
+  return `qwen worker connect --server ${cleanOrigin} --token ${enrollmentToken} --root <path> --start`;
 }
 
 export function createWorkerGatewayClient(

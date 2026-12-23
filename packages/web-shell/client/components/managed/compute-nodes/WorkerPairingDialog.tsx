@@ -151,10 +151,14 @@ export const WorkerPairingDialog = React.forwardRef<
     }
   };
 
-  const resolvedOrigin = gatewayOrigin || client.baseUrl || undefined;
-  const enrollCommand = enrollment
-    ? buildWorkerEnrollCommand(enrollment.enrollmentToken, resolvedOrigin)
-    : '';
+  const resolvedOrigin =
+    gatewayOrigin ||
+    client.baseUrl ||
+    (typeof window !== 'undefined' ? window.location.origin : '');
+  const enrollCommand =
+    enrollment && resolvedOrigin
+      ? buildWorkerEnrollCommand(enrollment.enrollmentToken, resolvedOrigin)
+      : '';
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
