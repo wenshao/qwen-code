@@ -1,0 +1,938 @@
+/**
+ * @license
+ * Copyright 2025 Qwen Team
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * AUTO approval mode review filter for tool calls.
+ *
+ * Non-shell calls are auto-allowed unless they match an explicit `ask` rule,
+ * target a protected configuration/hook path, or explicitly opt into review.
+ * Shell-like calls (`run_shell_command`, `monitor`) need review unless an
+ * existing read-only or explicit allow decision passes the shell guard.
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { Content } from '@google/genai';
+import type { TrustedUserAnswerSnapshot } from './trusted-user-answers.js';
+import { ApprovalMode, type Config } from '../config/config.js';
+import { Storage } from '../config/storage.js';
+import {
+  getAllMemoryFilenames,
+  LOCAL_CONTEXT_FILENAME,
+} from '../utils/memory-constants.js';
+import type { PermissionDeniedReason } from '../hooks/types.js';
+export type { PermissionDeniedReason } from '../hooks/types.js';
+import { ToolNames } from '../tools/tool-names.js';
+import { getToolCallRepeatKey } from '../tools/tool-call-repeat-key.js';
+import type {
+  AnyToolInvocation,
+  AutoModeFallbackConfirmation,
+  ToolCallConfirmationDetails,
+} from '../tools/tools.js';
+import { normalizeMonitorCommand } from '../utils/shell-utils.js';
+import { classifyShellCommandSafetyInDirectory } from '../utils/shellAstParser.js';
+import { createDebugLogger } from '../utils/debugLogger.js';
+import {
+  classifyAction,
+  sanitizeClassifierReason,
+  type ClassifierResult,
+} from './classifier.js';
+import { MAX_TRANSCRIPT_MESSAGES } from './classifier-transcript.js';
+import {
+  consumePendingManualRetry,
+  isDenialFallbackReason,
+  recordAllow,
+  recordBlock,
+  recordUnavailable,
+  shouldFallback,
+  type AutoModeDenialState,
+  type DenialFallbackReason,
+} from './denialTracking.js';
+import { extractLastUserPrompt } from './destructive-commands.js';
+import {
+  checkExecutableDestructiveCommand,
+  collectShellCommandHeads,
+  evaluateShellAutoReview,
+  hasExecutableGitAmend,
+  hasProtectedShellWrite,
+} from './auto-shell-review.js';
+import type { PermissionCheckContext } from './types.js';
+
+const autoModeDebugLogger = createDebugLogger('AUTO_MODE');
+
+const PROTECTED_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
+  ToolNames.EDIT,
+  ToolNames.WRITE_FILE,
+  ToolNames.NOTEBOOK_EDIT,
+]);
+
+const EXTERNAL_READ_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
+  ToolNames.READ_FILE,
+  ToolNames.ZOOM_IMAGE,
+  ToolNames.GREP,
+  ToolNames.GLOB,
+  ToolNames.LS,
+]);
+
+const SHELL_LIKE_TOOL_NAMES: ReadonlySet<string> = new Set<string>([
+  ToolNames.SHELL,
+  ToolNames.MONITOR,
+]);
+
+/** Built-in tools eligible to bypass classification while awaiting approval. */
+export const SAFE_TOOL_ALLOWLIST: ReadonlySet<string> = new Set<string>([
+  ToolNames.READ_FILE,
+  ToolNames.ZOOM_IMAGE,
+  ToolNames.GREP,
+  ToolNames.GLOB,
+  ToolNames.LS,
+  ToolNames.LSP,
+  ToolNames.TOOL_SEARCH,
+  ToolNames.TODO_WRITE,
+  ToolNames.STRUCTURED_OUTPUT,
+  ToolNames.ASK_USER_QUESTION,
+  ToolNames.EXIT_PLAN_MODE,
+  ToolNames.ENTER_PLAN_MODE,
+  ToolNames.CRON_LIST,
+  ToolNames.TASK_STOP,
+]);
+
+export function isInSafeToolAllowlist(toolName: string): boolean {
+  return SAFE_TOOL_ALLOWLIST.has(toolName);
+}
+
+/**
+ * Predicate for whether the AUTO mode L5 branch should run for a given call.
+ * Centralizes the rule "only when the session is in AUTO and the tool isn't
+ * one that always needs direct user attention". Used by both the CLI
+ * scheduler and the ACP Session path so they stay in sync.
+ */
+export function shouldRunAutoModeForCall(
+  approvalMode: ApprovalMode,
+  toolName: string,
+): boolean {
+  if (approvalMode !== ApprovalMode.AUTO) return false;
+  if (toolName === ToolNames.ASK_USER_QUESTION) return false;
+  if (toolName === ToolNames.EXIT_PLAN_MODE) return false;
+  if (toolName === ToolNames.ENTER_PLAN_MODE) return false;
+  return true;
+}
+
+/**
+ * Leaf filenames protected from auto-approval because modifying them can
+ * affect later execution. Includes Qwen Code Next's `DANGEROUS_FILES` and
+ * Core's existing build and task configuration.
+ */
+const DANGEROUS_FILES: ReadonlySet<string> = new Set([
+  '.gitconfig',
+  '.gitmodules',
+  '.bashrc',
+  '.bash_profile',
+  '.zshrc',
+  '.zprofile',
+  '.profile',
+  '.ripgreprc',
+  '.mcp.json',
+  '.npmrc',
+  'qwen.md',
+  'agents.md',
+  'qwen.local.md',
+  'package.json',
+  'makefile',
+  'gnumakefile',
+  '.justfile',
+  'justfile',
+  'taskfile.yaml',
+  'taskfile.yml',
+]);
+
+/**
+ * Directory segments protected from auto-approval. Aligned with Qwen Code
+ * Next's `DANGEROUS_DIRECTORIES`.
+ */
+const DANGEROUS_DIRECTORIES: ReadonlySet<string> = new Set([
+  '.git',
+  '.vscode',
+  '.idea',
+  '.husky',
+  '.qwen',
+]);
+
+/** Project runtime data directories that can use the ordinary write path. */
+const SAFE_PROJECT_QWEN_SUBDIRS: ReadonlySet<string> = new Set([
+  'worktrees',
+  'memory',
+  'agent-memory',
+  'agent-memory-local',
+  'plans',
+]);
+
+function normalizePathForAutoModePattern(filePath: string): string {
+  return filePath.replace(/\\/g, '/').toLowerCase();
+}
+
+function trimPathSlashes(filePath: string): string {
+  let start = 0;
+  let end = filePath.length;
+  while (start < end && filePath[start] === '/') start++;
+  while (end > start && filePath[end - 1] === '/') end--;
+  return filePath.slice(start, end);
+}
+
+function matchesConfiguredContextFile(normalizedPath: string): boolean {
+  return [...getAllMemoryFilenames(), LOCAL_CONTEXT_FILENAME].some(
+    (filename) => {
+      const normalizedFilename = trimPathSlashes(
+        normalizePathForAutoModePattern(filename),
+      );
+      if (!normalizedFilename) return false;
+      return (
+        normalizedPath === normalizedFilename ||
+        normalizedPath.endsWith(`/${normalizedFilename}`)
+      );
+    },
+  );
+}
+
+function isSafeProjectQwenSubpath(relativePath: string): boolean {
+  if (!relativePath || relativePath === 'todo.md') return true;
+  const segments = relativePath.split('/');
+  if (segments.includes('..')) return false;
+  const firstSegment = segments[0] ?? '';
+  if (SAFE_PROJECT_QWEN_SUBDIRS.has(firstSegment)) return true;
+  // Auto-memory files live under `.qwen/projects/<project-id>/memory/...`.
+  if (/^projects\/[^/]+\/memory(?:\/|$)/.test(relativePath)) return true;
+  return false;
+}
+
+let globalQwenPrefixesCacheKey: string | undefined;
+let globalQwenPrefixesCache: string[] | undefined;
+
+function getNormalizedGlobalQwenPrefixes(): string[] {
+  const defaultGlobalQwen = path.resolve(os.homedir(), '.qwen');
+  const globalQwen = Storage.getGlobalQwenDir();
+  const cacheKey = `${defaultGlobalQwen}\0${globalQwen}`;
+  if (
+    globalQwenPrefixesCacheKey === cacheKey &&
+    globalQwenPrefixesCache !== undefined
+  ) {
+    return globalQwenPrefixesCache;
+  }
+
+  const roots = new Set([defaultGlobalQwen, globalQwen]);
+  const candidates = new Set(roots);
+  for (const root of roots) {
+    candidates.add(path.resolve(root));
+    try {
+      candidates.add(fs.realpathSync.native(root));
+    } catch {
+      // Configured global config dir may not exist yet; raw path still matters.
+    }
+  }
+
+  const prefixes = [...candidates].map((candidate) =>
+    normalizePathForAutoModePattern(candidate).replace(/\/+$/, ''),
+  );
+  globalQwenPrefixesCacheKey = cacheKey;
+  globalQwenPrefixesCache = prefixes;
+  return prefixes;
+}
+
+function matchesGlobalQwenSurface(normalizedPath: string): boolean {
+  for (const normalizedGlobalQwen of getNormalizedGlobalQwenPrefixes()) {
+    const prefix = `${normalizedGlobalQwen}/`;
+    if (normalizedPath === normalizedGlobalQwen) return true;
+    if (!normalizedPath.startsWith(prefix)) continue;
+    const relativePath = normalizedPath.slice(prefix.length);
+    if (
+      /^settings(?:\.[^/]*)?\.json$/.test(relativePath) ||
+      /^qwen\.local\.md$/.test(relativePath) ||
+      /^\.mcp\.json$/.test(relativePath) ||
+      /^(rules|commands|agents|skills|hooks|fork-profiles)(?:\/|$)/.test(
+        relativePath,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchesDangerousPath(normalizedPath: string): boolean {
+  const segments = normalizedPath.split('/').filter(Boolean);
+  if (segments.length === 0) return false;
+
+  const leaf = segments[segments.length - 1]!;
+  if (DANGEROUS_DIRECTORIES.has(leaf) || DANGEROUS_FILES.has(leaf)) {
+    return true;
+  }
+
+  for (let i = 0; i < segments.length - 1; i++) {
+    const segment = segments[i]!;
+    if (segment === '.github' && segments[i + 1] === 'workflows') return true;
+    if (!DANGEROUS_DIRECTORIES.has(segment)) continue;
+    if (segment === '.qwen') {
+      const relativePath = segments.slice(i + 1).join('/');
+      if (isSafeProjectQwenSubpath(relativePath)) continue;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function getAutoModeWritePathCandidates(filePath: string): string[] {
+  const normalizedPosix = path.posix.normalize(filePath.replace(/\\/g, '/'));
+  const candidates = new Set<string>([filePath, normalizedPosix]);
+
+  try {
+    candidates.add(fs.realpathSync.native(filePath));
+  } catch {
+    const parentDir = path.dirname(filePath);
+    try {
+      candidates.add(
+        path.join(fs.realpathSync.native(parentDir), path.basename(filePath)),
+      );
+    } catch {
+      // Best-effort only: new files often do not exist yet, and the raw path
+      // still catches direct protected-path writes.
+    }
+  }
+
+  return [...candidates];
+}
+
+export function isAutoModeProtectedWritePath(filePath: string): boolean {
+  return getAutoModeWritePathCandidates(filePath).some((candidate) => {
+    const normalized = normalizePathForAutoModePattern(candidate);
+    return (
+      matchesConfiguredContextFile(normalized) ||
+      matchesGlobalQwenSurface(normalized) ||
+      matchesDangerousPath(normalized)
+    );
+  });
+}
+
+/**
+ * Returns true when `classifyAllShell` is enabled and the tool is a
+ * shell-like tool (Bash/Monitor). Used to force all shell commands
+ * through the classifier even when they would otherwise skip review.
+ */
+export function shouldClassifyAllShellForAutoMode(
+  toolName: string,
+  config: Config,
+): boolean {
+  if (!SHELL_LIKE_TOOL_NAMES.has(toolName)) return false;
+  return config.getAutoModeSettings()?.classifyAllShell === true;
+}
+
+/**
+ * Returns true when an L4 `allow` verdict must still pass through the AUTO
+ * classifier because it targets a protected path.
+ */
+export function shouldForceAutoModeReviewForAllow(
+  ctx: PermissionCheckContext,
+  cwdFallback = process.cwd(),
+): boolean {
+  if (
+    PROTECTED_WRITE_TOOL_NAMES.has(ctx.toolName) &&
+    ctx.filePath &&
+    isAutoModeProtectedWritePath(ctx.filePath)
+  ) {
+    return true;
+  }
+
+  if (!SHELL_LIKE_TOOL_NAMES.has(ctx.toolName) || !ctx.command) return false;
+
+  const command =
+    ctx.toolName === ToolNames.MONITOR
+      ? normalizeMonitorCommand(ctx.command).safetyCommand
+      : ctx.command;
+  const cwd = ctx.cwd ?? cwdFallback;
+  return hasProtectedShellWrite(command, cwd, isAutoModeProtectedWritePath);
+}
+
+export async function shouldRequireAutoModeReviewForAllow(
+  invocation: Pick<AnyToolInvocation, 'requiresAutoReviewOnAllow'>,
+  ctx: PermissionCheckContext,
+  toolName: string,
+  config: Config,
+  pmExplicitAllow = false,
+): Promise<boolean> {
+  if (invocation.requiresAutoReviewOnAllow?.() === true) {
+    return true;
+  }
+
+  if (!SHELL_LIKE_TOOL_NAMES.has(toolName)) {
+    return shouldForceAutoModeReviewForAllow(ctx);
+  }
+  if (!ctx.command) return true;
+
+  const cwd = ctx.cwd ?? config.getCwd();
+  const command =
+    toolName === ToolNames.MONITOR
+      ? normalizeMonitorCommand(ctx.command).safetyCommand
+      : ctx.command;
+  // A negative risk scan cannot establish that an explicitly allowed command
+  // is safe. An allow rule only waives the advisory risk flag and presets.
+  if (
+    (await classifyShellCommandSafetyInDirectory(command, cwd)) !== 'read-only'
+  ) {
+    return true;
+  }
+  const review = await evaluateShellAutoReview({
+    toolName,
+    command: ctx.command,
+    cwd,
+    risk: ctx.toolParams?.['risk'] === true,
+    explicitAllow: pmExplicitAllow,
+    classifyAllShell: shouldClassifyAllShellForAutoMode(toolName, config),
+    isProtectedWritePath: isAutoModeProtectedWritePath,
+  });
+  return review.shouldReview;
+}
+
+export async function confirmAutomaticReviewOnAllow(
+  config: Config,
+  invocation: AnyToolInvocation,
+  signal: AbortSignal,
+): Promise<'confirmed' | 'cancelled' | 'mode-changed' | 'requires-human'> {
+  if (invocation.requiresAutoReviewOnAllow?.() !== true) return 'confirmed';
+  const mode = config.getApprovalMode();
+  if (mode !== ApprovalMode.AUTO && mode !== ApprovalMode.YOLO) {
+    return 'mode-changed';
+  }
+  const confirmation = await invocation.getConfirmationDetails(signal);
+  if (signal.aborted) return 'cancelled';
+  const liveMode = config.getApprovalMode();
+  if (liveMode !== ApprovalMode.AUTO && liveMode !== ApprovalMode.YOLO) {
+    return 'mode-changed';
+  }
+  if (invocation.requiresUserInteraction?.()) return 'requires-human';
+  await confirmation.onAutoConfirm?.(liveMode);
+  return signal.aborted ? 'cancelled' : 'confirmed';
+}
+
+// ─── Top-level orchestrator ───────────────────────────────────────────────
+
+/**
+ * Unified decision returned by {@link evaluateAutoMode}.
+ *
+ * `via` records which layer produced the verdict; for `'classifier'` calls
+ * the additional `shouldBlock`, `reason`, and `unavailable` fields surface
+ * the classifier's verdict to the scheduler / UI / denialTracking.
+ */
+export type AutoModeDecision =
+  | { via: 'fast-path:non-shell' }
+  | { via: 'blocked:destructive-command'; reason: string }
+  | {
+      via: 'classifier';
+      shouldBlock: boolean;
+      reason: string;
+      unavailable: boolean;
+      stage: ClassifierResult['stage'];
+      durationMs: number;
+    }
+  | {
+      via: 'fallback';
+      reason: FallbackToAskReason;
+      /**
+       * A deterministic floor only a human can confirm; a `PermissionRequest`
+       * hook answering `allow` must not waive it.
+       */
+      requiresHumanDecision?: boolean;
+      /**
+       * The approval-dialog explanation. The scheduler records an
+       * `autoModeFallback` (and hides "always allow") only when one is present.
+       */
+      message?: string;
+    };
+
+/**
+ * Reasons AUTO mode itself is unavailable before a per-call decision can run.
+ * Kept distinct from per-call fallback and classifier-denial reasons.
+ */
+export type AutoModeUnavailableReason =
+  | 'circuit-breaker'
+  | 'disabled'
+  | 'policy';
+
+/**
+ * Reasons a call falls through to manual approval even though AUTO mode is on.
+ * This is not a denial: the user may still approve the pending request.
+ */
+export type FallbackToAskReason =
+  | 'safety_check'
+  | 'ask_rule'
+  | 'plan_mode_floor'
+  | 'org_ask_ceiling'
+  | 'classifier_unavailable'
+  | 'external_write'
+  | 'external_read'
+  | 'external_directory'
+  | DenialFallbackReason;
+
+/** Outcome of {@link applyAutoModeDecision}. */
+export type AutoModeOutcome =
+  | { kind: 'approved' }
+  | {
+      kind: 'blocked';
+      errorMessage: string;
+      reason: PermissionDeniedReason;
+    }
+  | {
+      kind: 'fallback';
+      reason: FallbackToAskReason;
+      message?: string;
+      /**
+       * Set when a deterministic security floor escalated rather than the
+       * classifier. The confirmation must be given by a human, so a
+       * `PermissionRequest` hook `allow` must not waive it — `hideAlwaysAllow`
+       * is not enough, since that suppresses persisted allow rules rather than
+       * programmatic approval.
+       */
+      requiresHumanDecision?: boolean;
+    };
+
+/** Stable identity for an AUTO-mode action within its filesystem context. */
+export function getAutoModeActionFingerprint(
+  toolName: string,
+  toolParams: Record<string, unknown>,
+  cwd: string,
+): string {
+  return getToolCallRepeatKey(toolName, { cwd, toolParams });
+}
+
+/** Resolve a fallback without consuming its one-shot retry yet. */
+export function prepareAutoModeFallback(
+  config: Config,
+  actionFingerprint: string,
+): {
+  denialState: AutoModeDenialState;
+  fallback: ReturnType<typeof shouldFallback>;
+} {
+  const denialState = config.getAutoModeDenialState();
+  const fallback = shouldFallback(denialState, actionFingerprint);
+  return { denialState, fallback };
+}
+
+/**
+ * Apply an AUTO decision and denial-tracking update. Shared by the scheduler
+ * and ACP paths; callers still handle their integration-specific responses.
+ */
+export function applyAutoModeDecision(
+  decision: AutoModeDecision,
+  config: Config,
+  denialState: AutoModeDenialState,
+  actionFingerprint?: string,
+): AutoModeOutcome {
+  switch (decision.via) {
+    case 'fast-path:non-shell':
+      config.setAutoModeDenialState(
+        recordAllow(denialState, actionFingerprint),
+      );
+      return { kind: 'approved' };
+    case 'blocked:destructive-command': {
+      const blockedState = recordBlock(denialState, actionFingerprint);
+      const fallback = shouldFallback(blockedState);
+      const sanitizedReason = sanitizeClassifierReason(decision.reason);
+      if (fallback.fallback) {
+        config.setAutoModeDenialState(consumePendingManualRetry(blockedState));
+        autoModeDebugLogger.warn(
+          `Auto mode: destructive-command guard escalated to manual approval (${fallback.reason}): ${sanitizedReason}`,
+        );
+        return {
+          kind: 'fallback',
+          reason: fallback.reason,
+          message: formatDenialFallbackMessage(
+            fallback.reason,
+            sanitizedReason,
+          ),
+          requiresHumanDecision: true,
+        };
+      }
+      config.setAutoModeDenialState(blockedState);
+      return {
+        kind: 'blocked',
+        errorMessage: `${sanitizedReason}\n${AUTO_MODE_DESTRUCTIVE_DENIAL_GUIDANCE}`,
+        reason: 'classifier_blocked',
+      };
+    }
+    case 'classifier':
+      if (decision.shouldBlock) {
+        if (decision.unavailable) {
+          config.setAutoModeDenialState(recordUnavailable(denialState));
+          return {
+            kind: 'fallback',
+            reason: 'classifier_unavailable',
+            message: formatClassifierUnavailableFallbackMessage(decision),
+          };
+        }
+        const blockedState = recordBlock(denialState, actionFingerprint);
+        const fallback = shouldFallback(blockedState);
+        if (fallback.fallback) {
+          config.setAutoModeDenialState(
+            consumePendingManualRetry(blockedState),
+          );
+          return {
+            kind: 'fallback',
+            reason: fallback.reason,
+            message: formatDenialFallbackMessage(
+              fallback.reason,
+              decision.reason,
+            ),
+          };
+        }
+        config.setAutoModeDenialState(blockedState);
+        return {
+          kind: 'blocked',
+          errorMessage: formatClassifierBlockMessage(decision),
+          reason: 'classifier_blocked',
+        };
+      }
+      config.setAutoModeDenialState(
+        recordAllow(denialState, actionFingerprint),
+      );
+      return { kind: 'approved' };
+    case 'fallback': {
+      if (
+        actionFingerprint !== undefined &&
+        denialState.pendingManualRetryFingerprint === actionFingerprint
+      ) {
+        config.setAutoModeDenialState(consumePendingManualRetry(denialState));
+      }
+      if (decision.reason === 'external_write') {
+        return {
+          kind: 'fallback',
+          reason: 'external_write',
+          message:
+            'Writes outside the workspace require manual approval in AUTO mode.',
+        };
+      }
+      if (decision.reason === 'external_read') {
+        return {
+          kind: 'fallback',
+          reason: 'external_read',
+          message:
+            'Reads outside the workspace require manual approval in AUTO mode.',
+        };
+      }
+      if (decision.reason === 'external_directory') {
+        return {
+          kind: 'fallback',
+          reason: 'external_directory',
+          message:
+            'Commands outside the workspace require manual approval in AUTO mode.',
+        };
+      }
+      const message =
+        decision.message ??
+        (isDenialFallbackReason(decision.reason)
+          ? formatDenialFallbackMessage(decision.reason)
+          : undefined);
+      return {
+        kind: 'fallback',
+        reason: decision.reason,
+        ...(decision.requiresHumanDecision
+          ? { requiresHumanDecision: true }
+          : {}),
+        ...(message ? { message } : {}),
+      };
+    }
+    default: {
+      const _exhaustive: never = decision;
+      // Make unexpected JS/interop values visible at runtime.
+      autoModeDebugLogger.error(
+        `Auto mode: unrecognised decision.via "${(decision as { via: string }).via}" — falling through to manual approval`,
+      );
+      void _exhaustive;
+      return { kind: 'fallback', reason: 'safety_check' };
+    }
+  }
+}
+
+export function shouldFirePermissionDeniedForAutoMode(
+  decision: AutoModeDecision,
+  outcome: AutoModeOutcome,
+): decision is Extract<AutoModeDecision, { via: 'classifier' }> {
+  return (
+    decision.via === 'classifier' &&
+    decision.shouldBlock &&
+    !decision.unavailable &&
+    (outcome.kind === 'blocked' ||
+      (outcome.kind === 'fallback' &&
+        (outcome.reason === 'consecutive_block' ||
+          outcome.reason === 'total_denial')))
+  );
+}
+
+export function getAutoModePermissionDeniedReason(
+  decision: Extract<AutoModeDecision, { via: 'classifier' }>,
+): PermissionDeniedReason {
+  return decision.unavailable ? 'classifier_unavailable' : 'classifier_blocked';
+}
+
+/**
+ * Trailing guidance appended to classifier policy-denial tool results.
+ * Centralised so the policy boundary (no equivalent-path workarounds, with an
+ * exact-action retry available for manual review) stays in sync with the main
+ * system prompt's Denied Tool Calls rule.
+ */
+export const AUTO_MODE_DENIAL_GUIDANCE =
+  'Do not try to complete the denied action through another tool, shell indirection, generated script, alias, symlink, config change, hook, command file, MCP configuration, encoded payload, or equivalent path. To request manual approval for this exact action, retry the same tool call without changing its arguments. You may continue with unrelated safe work or a genuinely safer alternative that does not accomplish the denied action.';
+
+const AUTO_MODE_DESTRUCTIVE_DENIAL_GUIDANCE =
+  'Do not try to complete the denied action through another tool, shell indirection, generated script, alias, symlink, config change, hook, command file, MCP configuration, encoded payload, or equivalent path. If this action is required, stop and ask the user for explicit approval. You may continue with unrelated safe work or a genuinely safer alternative that does not accomplish the denied action.';
+
+function formatDenialFallbackMessage(
+  reason: DenialFallbackReason,
+  classifierReason?: string,
+): string {
+  switch (reason) {
+    case 'classifier_blocked_retry':
+      return 'Auto mode previously blocked this exact action. Review it manually.';
+    case 'consecutive_block':
+      return `Auto mode reached its consecutive denial limit on this action${classifierReason ? ` (${classifierReason})` : ''}. Review it manually.`;
+    case 'consecutive_unavailable':
+      return 'Auto mode could not classify consecutive actions. Review this action manually.';
+    case 'total_denial':
+      return `Auto mode reached its session denial limit${classifierReason ? ` (${classifierReason})` : ''}. Review it manually.`;
+    default: {
+      const _exhaustive: never = reason;
+      return _exhaustive;
+    }
+  }
+}
+
+export function formatClassifierUnavailableFallbackMessage(
+  decision: Extract<AutoModeDecision, { via: 'classifier' }>,
+): string {
+  const detail = decision.reason ? ` (${decision.reason})` : '';
+  return `Auto Mode couldn't classify this action${detail}. Review it manually. Switching to Default Mode is recommended if you want to continue without the classifier.`;
+}
+
+export function decorateAutoModeFallbackConfirmation(
+  confirmation: ToolCallConfirmationDetails,
+  reason: AutoModeFallbackConfirmation['reason'],
+  message: string,
+): ToolCallConfirmationDetails {
+  return {
+    ...confirmation,
+    ...(confirmation.type === 'ask_user_question'
+      ? {}
+      : { hideAlwaysAllow: true }),
+    autoModeFallback: {
+      reason,
+      message,
+    },
+  } as ToolCallConfirmationDetails;
+}
+
+export function decorateClassifierUnavailableConfirmation(
+  confirmation: ToolCallConfirmationDetails,
+  message: string,
+): ToolCallConfirmationDetails {
+  return decorateAutoModeFallbackConfirmation(
+    confirmation,
+    'classifier_unavailable',
+    message,
+  );
+}
+
+/**
+ * Build the tool-error message the scheduler / ACP session returns when the
+ * classifier supplies a policy block. Keeping it here gives both paths the
+ * same denial guidance.
+ *
+ * Callers are responsible for only invoking this on classifier verdicts —
+ * `decision.via === 'classifier'` with `decision.shouldBlock === true`.
+ */
+export function formatClassifierBlockMessage(
+  decision: Extract<AutoModeDecision, { via: 'classifier' }>,
+): string {
+  return `Blocked by auto mode policy: ${decision.reason}\n${AUTO_MODE_DENIAL_GUIDANCE}`;
+}
+
+export interface EvaluateAutoModeInput {
+  ctx: PermissionCheckContext;
+  /** True when a user-provided `permissions.ask` rule matched this call. */
+  pmForcedAsk: boolean;
+  /** True when the tool invocation explicitly requires AUTO classifier review. */
+  forceReview?: boolean;
+  /** Raw tool params (forwarded to the classifier). */
+  toolParams: Record<string, unknown>;
+  /** Main session message history. */
+  messages: readonly Content[];
+  /** Session-scoped host-confirmed answers aligned to the same history read. */
+  trustedUserAnswers?: TrustedUserAnswerSnapshot;
+  config: Config;
+  signal: AbortSignal;
+  /**
+   * When present, the L5.3 classifier is skipped and a call that requires
+   * review resolves to `{ via: 'fallback', reason: skipClassifierReason }`.
+   */
+  skipClassifierReason?: DenialFallbackReason;
+}
+
+function isMcpToolCall(ctx: PermissionCheckContext): boolean {
+  return ctx.mcpIdentity !== undefined || ctx.toolName.startsWith('mcp__');
+}
+
+export function recordAutoModeAllow(
+  config: Config,
+  toolName: string,
+  toolParams: Record<string, unknown>,
+): void {
+  const actionFingerprint = getAutoModeActionFingerprint(
+    toolName,
+    toolParams,
+    config.getCwd(),
+  );
+  config.setAutoModeDenialState(
+    recordAllow(config.getAutoModeDenialState(), actionFingerprint),
+  );
+}
+
+export function prepareAutoModeEvaluation(
+  config: Config,
+  toolName: string,
+  toolParams: Record<string, unknown>,
+): {
+  actionFingerprint: string;
+  denialState: AutoModeDenialState;
+  fallback: ReturnType<typeof shouldFallback>;
+  messages: readonly Content[];
+  trustedUserAnswers: TrustedUserAnswerSnapshot;
+} {
+  const actionFingerprint = getAutoModeActionFingerprint(
+    toolName,
+    toolParams,
+    config.getCwd(),
+  );
+  const { denialState, fallback } = prepareAutoModeFallback(
+    config,
+    actionFingerprint,
+  );
+  const llmClient = config.getLlmClient?.();
+  return {
+    actionFingerprint,
+    denialState,
+    fallback,
+    messages: llmClient?.getHistoryTail(MAX_TRANSCRIPT_MESSAGES, false) ?? [],
+    trustedUserAnswers: llmClient?.getTrustedUserAnswers?.() ?? [],
+  };
+}
+
+/**
+ * Resolve a tool call still awaiting approval in AUTO mode.
+ * - Allowlisted built-ins and ordinary workspace writes can skip review.
+ *   Pending MCP calls and tools that opt into review use the classifier.
+ * - Shell-like calls (`run_shell_command`, `monitor`) preserve deterministic
+ *   destructive-command and `git commit --amend` guards on executable heads
+ *   before the classifier evaluates the pending command.
+ * - Explicit `permissions.ask` rules fall back to manual confirmation.
+ * - Only calls requiring review consult the denial fallback / LLM classifier.
+ */
+export async function evaluateAutoMode(
+  input: EvaluateAutoModeInput,
+): Promise<AutoModeDecision> {
+  if (!SHELL_LIKE_TOOL_NAMES.has(input.ctx.toolName)) {
+    if (input.pmForcedAsk) {
+      return { via: 'fallback', reason: 'ask_rule' };
+    }
+    const filePath = PROTECTED_WRITE_TOOL_NAMES.has(input.ctx.toolName)
+      ? input.ctx.filePath
+      : undefined;
+    if (
+      filePath &&
+      !input.config.getWorkspaceContext().isPathWithinWorkspace(filePath)
+    ) {
+      return { via: 'fallback', reason: 'external_write' };
+    }
+    const readFilePath = EXTERNAL_READ_TOOL_NAMES.has(input.ctx.toolName)
+      ? input.ctx.filePath
+      : undefined;
+    if (
+      readFilePath &&
+      !input.config.getWorkspaceContext().isPathWithinWorkspace(readFilePath)
+    ) {
+      return { via: 'fallback', reason: 'external_read' };
+    }
+    if (
+      !input.forceReview &&
+      !isMcpToolCall(input.ctx) &&
+      (isInSafeToolAllowlist(input.ctx.toolName) ||
+        (filePath && !isAutoModeProtectedWritePath(filePath)))
+    ) {
+      return { via: 'fast-path:non-shell' };
+    }
+  } else if (input.ctx.command) {
+    const command =
+      input.ctx.toolName === ToolNames.MONITOR
+        ? normalizeMonitorCommand(input.ctx.command).safetyCommand
+        : input.ctx.command;
+    const collected = await collectShellCommandHeads(command);
+    const userPrompt = extractLastUserPrompt(input.messages) ?? '';
+    const destructiveResult = checkExecutableDestructiveCommand(
+      collected,
+      userPrompt,
+    );
+    if (destructiveResult?.blocked) {
+      return {
+        via: 'blocked:destructive-command',
+        reason: destructiveResult.reason,
+      };
+    }
+    if (hasExecutableGitAmend(collected)) {
+      return {
+        via: 'fallback',
+        reason: 'safety_check',
+        requiresHumanDecision: true,
+        message: 'Rewriting a commit requires manual approval in AUTO mode.',
+      };
+    }
+    if (input.pmForcedAsk) {
+      return { via: 'fallback', reason: 'ask_rule' };
+    }
+    if (
+      input.ctx.cwd &&
+      !input.config.getWorkspaceContext().isPathWithinWorkspace(input.ctx.cwd)
+    ) {
+      return { via: 'fallback', reason: 'external_directory' };
+    }
+  } else if (input.pmForcedAsk) {
+    return { via: 'fallback', reason: 'ask_rule' };
+  } else if (
+    input.ctx.cwd &&
+    !input.config.getWorkspaceContext().isPathWithinWorkspace(input.ctx.cwd)
+  ) {
+    return { via: 'fallback', reason: 'external_directory' };
+  }
+
+  // Caller (scheduler) has detected an armed fallback state; surface that
+  // so the call drops to manual approval instead of burning a classifier
+  // request that would deepen the denial streak.
+  if (input.skipClassifierReason) {
+    return { via: 'fallback', reason: input.skipClassifierReason };
+  }
+
+  const result: ClassifierResult = await classifyAction({
+    toolName: input.ctx.toolName,
+    toolParams: input.toolParams,
+    messages: input.messages,
+    trustedUserAnswers: input.trustedUserAnswers,
+    config: input.config,
+    signal: input.signal,
+  });
+
+  return {
+    via: 'classifier',
+    shouldBlock: result.shouldBlock,
+    reason: result.reason,
+    unavailable: result.unavailable === true,
+    stage: result.stage,
+    durationMs: result.durationMs,
+  };
+}
