@@ -90,6 +90,7 @@ let lastSessionMock:
       getSettings: ReturnType<typeof vi.fn>;
       getRecoveryStatusForClient: ReturnType<typeof vi.fn>;
       reloadReasoningSelection: ReturnType<typeof vi.fn>;
+      reloadReasoningForModelChange: ReturnType<typeof vi.fn>;
       persistReasoningSelection: ReturnType<typeof vi.fn>;
       persistModelReasoningPreference: ReturnType<typeof vi.fn>;
       setSessionReasoningSelection: ReturnType<typeof vi.fn>;
@@ -704,6 +705,7 @@ async function setupSessionMocks(sessionId: string) {
           getDefaultReasoningConfig(createdConfig, _settings),
         ),
         reloadReasoningSelection: vi.fn(),
+        reloadReasoningForModelChange: vi.fn(),
         persistReasoningSelection: vi.fn(),
         persistModelReasoningPreference: vi.fn(() => ({
           persisted: true,
