@@ -255,7 +255,14 @@ describe('InboxSchedulerSettings', () => {
     });
     expect(screen.getAllByText('model2 — Unavailable')).toHaveLength(2);
     click('Save settings');
-    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledTimes(2);
+    change('Decision model', 'model1');
+    change('Mode', 'assist');
+    click('Save settings');
+    expect(onSave).toHaveBeenCalledTimes(2);
+    change('Mode', 'off');
+    click('Save settings');
+    expect(onSave).toHaveBeenCalledTimes(3);
     update({ view: { ...view, revision: 3, modelServiceIds: [] } });
     expect(screen.getByText('Add pool').hasAttribute('disabled')).toBe(true);
   });

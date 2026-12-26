@@ -223,7 +223,7 @@ function Editor({
   }
   const available = (id: string) => workspaceIds.includes(id);
   const pools = draft.modelPools ?? [];
-  const validPools =
+  const validPoolsShape =
     new Set(pools.map((pool) => pool.id)).size === pools.length &&
     pools.every(
       ({ id, name, purpose, costTier, members }) =>
@@ -233,11 +233,13 @@ function Editor({
         members.every(
           (m) =>
             typeof m.enabled === 'boolean' &&
+            typeof m.modelServiceId === 'string' &&
+            m.modelServiceId.trim().length > 0 &&
+            !/\p{Cc}/u.test(m.modelServiceId) &&
             (m.reasoningEffort === undefined ||
               ['low', 'medium', 'high', 'xhigh', 'max'].includes(
                 m.reasoningEffort,
-              )) &&
-            sessionModels.includes(m.modelServiceId),
+              )),
         ) &&
         new Set(
           members.map((m) =>
@@ -245,6 +247,12 @@ function Editor({
           ),
         ).size === members.length,
     );
+  const validPools =
+    validPoolsShape &&
+    (draft.mode === 'off' ||
+      pools.every(({ members }) =>
+        members.every((m) => sessionModels.includes(m.modelServiceId)),
+      ));
   const valid =
     validPools &&
     (draft.mode === 'off' || !!draft.modelServiceId) &&

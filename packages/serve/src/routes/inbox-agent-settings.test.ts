@@ -235,7 +235,13 @@ it('falls back to off when the authorized decision model is revoked', async () =
   const paused = (await patch(read.revision, read.settings).expect(200)).body;
   expect(paused.settings.mode).toBe('off');
   expect(paused.settings.modelPools).toEqual(enabled.modelPools);
-  await patch(paused.revision, enabled).expect(400);
+  const pausedRaw = await patch(paused.revision, {
+    ...enabled,
+    mode: 'off',
+  }).expect(200);
+  expect(pausedRaw.body.settings.mode).toBe('off');
+  expect(pausedRaw.body.settings).not.toHaveProperty('modelServiceId');
+  await patch(pausedRaw.body.revision, enabled).expect(400);
 });
 
 it('reloads external edits before CAS and checks visibility on every read and write', async () => {
@@ -249,6 +255,7 @@ it('reloads external edits before CAS and checks visibility on every read and wr
   expect(afterPop.body.revision).toBe(revision + 1);
   expect(afterPop.body.settings.modelServiceId).toBe('m');
   expect(afterPop.body.settings).not.toHaveProperty('executionModelServiceId');
+  expect(afterPop.body.settings.mode).toBe('off');
   await patch(revision + 1, enabled).expect(400);
   scope.workspaceIds.length = 0;
   expect((await get().expect(403)).text).not.toContain('$HOME');

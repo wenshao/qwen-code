@@ -65,6 +65,7 @@ export function normalizeInboxAgentSettings(
     !available.has(next.executionModelServiceId)
   ) {
     delete next.executionModelServiceId;
+    next.mode = 'off';
   }
   return next;
 }
@@ -149,7 +150,11 @@ export function createInboxAgentSettingsService(
         }
       });
       observe(settings, true);
-      return { revision, settings, ...scope };
+      return {
+        revision,
+        settings: normalizeInboxAgentSettings(settings, scope.modelServiceIds),
+        ...scope,
+      };
     },
   };
 }
