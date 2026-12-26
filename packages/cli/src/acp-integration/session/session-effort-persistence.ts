@@ -6,8 +6,13 @@
 
 import type {
   Config,
+  ContentGeneratorConfig,
   SessionModelRecordPayload,
 } from '@qwen-code/qwen-code-core';
+import {
+  getGptReasoningCapabilities,
+  parseModelReasoningCapabilities,
+} from '@qwen-code/qwen-code-core/core/reasoning-effort.js';
 import {
   copyModelPreferences,
   type ModelPreferences,
@@ -16,13 +21,26 @@ import { QWEN_CODE_SERVE_ENV } from '../../config/acp-channel-fallback.js';
 import type { LoadedSettings } from '../../config/settings.js';
 import { AGENT_HOST_SESSION_SOURCE_TYPE } from '../../runtime/agent-session-source.js';
 import {
-  applyReasoningSelection,
-  getDefaultReasoningConfig,
+  isReasoningOffBySavedPreference,
+  isReasoningSelectionSupported,
+  isSystemReasoningPolicyDisabled,
+  isSystemReasoningPolicyEnabled,
   parseReasoningSelection,
   REASONING_EFFORT_DEFAULT,
+  REASONING_EFFORT_NONE,
+  type ModelReasoningConfiguration,
   type ReasoningSelection,
 } from '../model-configuration.js';
 import { recordDaemonSessionModelFromConfig } from '../session-model-persistence.js';
+
+export interface SessionReasoningPolicy {
+  supports: (value: ReasoningSelection | undefined) => boolean;
+  systemDisabled: boolean;
+  systemEnabled: boolean;
+  keepOff: boolean;
+  gptCapabilities: ReturnType<typeof getGptReasoningCapabilities>;
+  configuredReasoning: ReturnType<typeof parseModelReasoningCapabilities>;
+}
 
 export class SessionEffortPersistence {
   private selection?: ReasoningSelection;
@@ -71,14 +89,65 @@ export class SessionEffortPersistence {
       : undefined;
   }
 
+  resolvePolicy(options: {
+    generation: ContentGeneratorConfig | undefined;
+    modelReasoning: ModelReasoningConfiguration | undefined;
+    requestModel: string;
+    thinkingMandatory: boolean;
+    defaultReasoning: ContentGeneratorConfig['reasoning'];
+  }): SessionReasoningPolicy {
+    const {
+      generation,
+      modelReasoning,
+      requestModel,
+      thinkingMandatory,
+      defaultReasoning,
+    } = options;
+    const systemDisabled = isSystemReasoningPolicyDisabled(
+      this.config,
+      this.settings,
+    );
+    const systemEnabled = isSystemReasoningPolicyEnabled(
+      this.config,
+      this.settings,
+    );
+    const savedOff = isReasoningOffBySavedPreference(
+      this.config,
+      this.settings,
+      defaultReasoning,
+    );
+    const thinkingOff =
+      !modelReasoning && generation?.reasoning === false && !savedOff;
+    const gptCapabilities = getGptReasoningCapabilities(requestModel);
+    const configuredReasoning = parseModelReasoningCapabilities(modelReasoning);
+    const gptModel = gptCapabilities !== undefined && !configuredReasoning;
+    return {
+      systemDisabled,
+      systemEnabled,
+      keepOff: thinkingOff || systemDisabled,
+      gptCapabilities,
+      configuredReasoning,
+      supports: (value) =>
+        value !== undefined &&
+        value !== REASONING_EFFORT_DEFAULT &&
+        !(systemDisabled && value !== REASONING_EFFORT_NONE) &&
+        !(systemEnabled && value === REASONING_EFFORT_NONE) &&
+        !(thinkingOff && value !== REASONING_EFFORT_NONE) &&
+        ((gptModel && value !== REASONING_EFFORT_NONE) ||
+          isReasoningSelectionSupported(
+            requestModel,
+            value,
+            thinkingMandatory,
+            modelReasoning,
+          )),
+    };
+  }
+
   clear(): void {
     if (!this.records || this.selection === undefined) return;
+    this.selection = REASONING_EFFORT_DEFAULT;
+    this.reconcile(this.config.getModel(), { persist: false });
     this.selection = undefined;
-    applyReasoningSelection(
-      this.config,
-      REASONING_EFFORT_DEFAULT,
-      getDefaultReasoningConfig(this.config, this.settings),
-    );
     this.restoreRequestFields();
     if (this.config.hasWorkspaceModelReasoningPreference?.()) {
       this.config.setModelPreferences(
@@ -117,6 +186,12 @@ export class SessionEffortPersistence {
     if (baseline.samplingParams !== undefined) {
       generation.samplingParams = { ...baseline.samplingParams };
     }
+  }
+
+  modelChangeHooks(): { recordModelChange?: () => Promise<void> } {
+    return this.records
+      ? { recordModelChange: () => this.recordModelChange() }
+      : {};
   }
 
   async recordModelChange(): Promise<void> {

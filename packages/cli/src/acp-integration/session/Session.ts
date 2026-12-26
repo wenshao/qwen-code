@@ -177,8 +177,6 @@ import {
   type CodeModeToolResult,
   type AdmissibleNotification,
   AuthType,
-  getGptReasoningCapabilities,
-  parseModelReasoningCapabilities,
   ApprovalMode,
   CompressionStatus,
   RUNTIME_SNAPSHOT_PREFIX,
@@ -569,8 +567,6 @@ import {
   getConfiguredModelReasoning,
   restoreFixedReasoningSelection,
   getDefaultReasoningConfig,
-  isReasoningSelectionSupported,
-  isSystemReasoningPolicyEnabled,
   parseReasoningSelection,
   REASONING_EFFORT_DEFAULT,
   REASONING_EFFORT_NONE,
@@ -7040,12 +7036,7 @@ export class Session implements SessionContext {
                     this.rebindGoalRuntimeForNewSession();
                     this.effortPersistence.clear();
                   },
-                  ...(this.effortPersistence.records
-                    ? {
-                        recordModelChange: () =>
-                          this.effortPersistence.recordModelChange(),
-                      }
-                    : {}),
+                  ...this.effortPersistence.modelChangeHooks(),
                   ...(!channelTurn && this.setCommandReasoningEffort
                     ? { setReasoningEffort: this.setCommandReasoningEffort }
                     : {}),
@@ -13082,32 +13073,28 @@ export class Session implements SessionContext {
     const thinkingMandatory =
       requestModel === (generation?.model ?? modelId) &&
       generation?.thinkingMandatory === true;
-    const thinkingOff = !modelReasoning && generation?.reasoning === false;
-    const gptCapabilities = getGptReasoningCapabilities(requestModel);
-    const configuredReasoning = parseModelReasoningCapabilities(modelReasoning);
-    const gptModel = gptCapabilities !== undefined && !configuredReasoning;
-    const supportsPreference = (value: ReasoningSelection | undefined) =>
-      value !== undefined &&
-      value !== REASONING_EFFORT_DEFAULT &&
-      !(thinkingOff && value !== REASONING_EFFORT_NONE) &&
-      ((gptModel && value !== REASONING_EFFORT_NONE) ||
-        isReasoningSelectionSupported(
-          requestModel,
-          value,
-          thinkingMandatory,
-          modelReasoning,
-        ));
-    let supported = supportsPreference(selection);
+    const defaultReasoning = this.getDefaultReasoningConfig();
+    const policy = this.effortPersistence.resolvePolicy({
+      generation,
+      modelReasoning,
+      requestModel,
+      thinkingMandatory,
+      defaultReasoning,
+    });
+    const { gptCapabilities, configuredReasoning } = policy;
+    let supported = policy.supports(selection);
 
     const appliesSessionDefault =
-      hasSessionSelection && selection === REASONING_EFFORT_DEFAULT;
+      hasSessionSelection &&
+      selection === REASONING_EFFORT_DEFAULT &&
+      !policy.systemDisabled;
     if (hasSessionSelection && !supported && !appliesSessionDefault) {
       this.effortPersistence.selected = undefined;
       if (hasWorkspacePreference) return;
       hasSessionSelection = false;
       selection = parseReasoningSelection(rawSelection);
-      supported = supportsPreference(selection);
-      if (thinkingOff) {
+      supported = policy.supports(selection);
+      if (policy.keepOff) {
         selection = REASONING_EFFORT_NONE;
         supported = true;
       }
@@ -13154,10 +13141,8 @@ export class Session implements SessionContext {
       (supported || appliesSessionDefault) && selection !== undefined
         ? selection
         : REASONING_EFFORT_DEFAULT;
-    const defaultReasoning = this.getDefaultReasoningConfig();
     const effectiveDefaultReasoning =
-      defaultReasoning === false &&
-      isSystemReasoningPolicyEnabled(this.config, this.settings)
+      defaultReasoning === false && policy.systemEnabled
         ? {}
         : defaultReasoning;
     applyReasoningSelection(
