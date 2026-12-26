@@ -157,6 +157,97 @@ describe('InboxSchedulerSettings', () => {
       expect(hint).not.toContain('الاسترجاع المحلي');
       expect(hint).not.toMatch(/https?:\/\//i);
     }
+  it('keeps decision grants separate and sends ordered, independent efforts to preview and save', () => {
+    const { onSave, onPreview } = setup();
+    click('Save settings');
+    expect(onSave.mock.calls[0][0]).toStrictEqual(view.settings);
+    fireEvent.click(screen.getByText(/Model pools/));
+    click('Add pool');
+    change('Pool ID', 'dev');
+    change('Pool name', 'Development pool');
+    change('Purpose', 'development');
+    change('Cost tier', 'high');
+    change('Member model', 'model1');
+    change('Requested effort', 'max');
+    change('Mode', 'assist');
+    click('Save settings');
+    expect(onSave).toHaveBeenCalledTimes(1);
+    change('Decision model', 'model2');
+    click('Add member');
+    const second = within(screen.getByRole('group', { name: 'Member 2' }));
+    fireEvent.change(second.getByLabelText('Member model'), {
+      target: { value: 'model1' },
+    });
+    const effort = second.getByLabelText('Requested effort');
+    fireEvent.change(effort, { target: { value: 'max' } });
+    fireEvent.click(second.getByLabelText('Enabled'));
+    click('Preview matches');
+    click('Save settings');
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(onSave).toHaveBeenCalledTimes(1);
+    fireEvent.change(effort, { target: { value: '' } });
+    fireEvent.click(second.getByText('Move up'));
+    click('Preview matches');
+    click('Save settings');
+    const expected = {
+      ...view.settings,
+      mode: 'assist',
+      modelServiceId: 'model2',
+      modelPools: [
+        {
+          id: 'dev',
+          name: 'Development pool',
+          purpose: 'development',
+          costTier: 'high',
+          members: [
+            { modelServiceId: 'model1', enabled: false },
+            { modelServiceId: 'model1', enabled: true, reasoningEffort: 'max' },
+          ],
+        },
+      ],
+    };
+    expect(onPreview.mock.calls[0][0]).toStrictEqual(expected);
+    expect(onSave.mock.calls[1][0]).toStrictEqual(expected);
+    fireEvent.click(second.getByText('Remove'));
+    click('Save settings');
+    expect(onSave).toHaveBeenCalledTimes(2);
+    click('Remove pool');
+    click('Save settings');
+    expect(onSave.mock.calls[2][0]).not.toHaveProperty('modelPools');
+  });
+
+  it('preserves custom purposes and blocks duplicate IDs and stale models even when disabled', () => {
+    const pool = {
+      id: 'one',
+      name: 'One',
+      purpose: 'custom',
+      costTier: 'flash' as const,
+      members: [
+        { modelServiceId: 'model1', enabled: true },
+        { modelServiceId: 'model2', enabled: false },
+      ],
+    };
+    const settings = {
+      ...view.settings,
+      modelPools: [pool, { ...pool, id: 'two' }],
+    };
+    const { onSave, update } = setup({ view: { ...view, settings } });
+    click('Save settings');
+    expect(onSave.mock.calls[0][0]).toStrictEqual(settings);
+    const id = screen.getAllByLabelText('Pool ID')[1];
+    for (const value of ['one', ' ', 'bad\u0007']) {
+      fireEvent.change(id, { target: { value } });
+      click('Save settings');
+    }
+    expect(onSave).toHaveBeenCalledTimes(1);
+    update({
+      view: { ...view, revision: 2, settings, modelServiceIds: ['model1'] },
+    });
+    expect(screen.getAllByText('model2 — Unavailable')).toHaveLength(2);
+    click('Save settings');
+    expect(onSave).toHaveBeenCalledTimes(1);
+    update({ view: { ...view, revision: 3, modelServiceIds: [] } });
+    expect(screen.getByText('Add pool').hasAttribute('disabled')).toBe(true);
   });
 
   it('previews an edited snapshot without saving and submits the same structured policy and knowledge', () => {

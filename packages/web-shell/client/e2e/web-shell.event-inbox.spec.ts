@@ -480,6 +480,10 @@ for (const width of [390, 1360]) {
           return route.fulfill({ status: 404 });
       }
     });
+    await page.addInitScript(
+      (theme) => localStorage.setItem('qwen-code-web-shell-theme', theme),
+      width === 390 ? 'dark' : 'light',
+    );
     await page.goto('/event-inbox');
     const button = (name: string) =>
       page.getByRole('button', { name, exact: true });
@@ -609,6 +613,27 @@ for (const width of [390, 1360]) {
       revision: 3,
       settings: { ...settings, mode: 'off', instructions: 'invalid draft' },
     });
+    await agent.getByText(/Model pools/).press('Enter');
+    await expect(agent).toContainText('Configuration only');
+    await button('Add pool').click();
+    await expect(button('Save settings')).toBeDisabled();
+    await agent.getByLabel('Pool ID').fill('tools');
+    await agent.getByLabel('Pool name').fill('Tools');
+    await agent.getByLabel('Member model').selectOption('model');
+    await button('Add member').click();
+    const second = agent.getByRole('group', { name: 'Member 2' });
+    await second.getByLabel('Member model').selectOption('model');
+    await expect(button('Save settings')).toBeDisabled();
+    await second.getByLabel('Requested effort').selectOption('low');
+    await second.getByText('Move up').click();
+    await expect(second.getByLabel('Requested effort')).toHaveValue('');
+    expect(
+      await agent.evaluate((el) => el.scrollWidth - el.clientWidth),
+    ).toBeLessThanOrEqual(1);
+    await agent
+      .getByLabel('Pool name')
+      .evaluate((el) => el.scrollIntoView({ block: 'center' }));
+    await page.screenshot({ path: testInfo.outputPath('pool.png') });
     await agent.getByRole('checkbox', { name: 'extra', exact: true }).click();
     await agent.getByRole('checkbox', { name: 'project', exact: true }).click();
     await button('Save settings').click();
@@ -623,6 +648,22 @@ for (const width of [390, 1360]) {
         mode: 'off',
         workspaceIds: ['extra'],
         instructions: 'invalid draft',
+        modelPools: [
+          {
+            id: 'tools',
+            name: 'Tools',
+            purpose: 'maintenance',
+            costTier: 'flash',
+            members: [
+              {
+                modelServiceId: 'model',
+                reasoningEffort: 'low',
+                enabled: true,
+              },
+              { modelServiceId: 'model', enabled: true },
+            ],
+          },
+        ],
       },
     });
     expect(writes).toHaveLength(2);

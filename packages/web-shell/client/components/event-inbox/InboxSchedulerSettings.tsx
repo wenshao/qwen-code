@@ -222,7 +222,22 @@ function Editor({
     );
   }
   const available = (id: string) => workspaceIds.includes(id);
+  const pools = draft.modelPools ?? [];
+  const validPools =
+    new Set(pools.map((pool) => pool.id)).size === pools.length &&
+    pools.every(
+      ({ id, name, members }) =>
+        [id, name].every((s) => s.trim() && !/\p{Cc}/u.test(s)) &&
+        members.some((m) => m.enabled) &&
+        members.every((m) => view.modelServiceIds.includes(m.modelServiceId)) &&
+        new Set(
+          members.map((m) =>
+            JSON.stringify([m.modelServiceId, m.reasoningEffort]),
+          ),
+        ).size === members.length,
+    );
   const valid =
+    validPools &&
     (draft.mode === 'off' || !!draft.modelServiceId) &&
     (!draft.modelServiceId ||
       view.modelServiceIds.includes(draft.modelServiceId)) &&
@@ -269,8 +284,10 @@ function Editor({
     if (!valid || busy) return;
     const ids = (values: string[]) =>
       values.map((id) => id.trim()).filter(Boolean);
+    const settings = { ...draft };
+    if (!pools.length) delete settings.modelPools;
     return {
-      ...draft,
+      ...settings,
       policies: policies.map((p) => {
         const signals = ids(p.prSignals ?? []);
         return {
@@ -301,6 +318,182 @@ function Editor({
       <details className="min-w-0">
         <summary className="cursor-pointer">{label('missingModel')}</summary>
         <p className="mt-1 text-muted-foreground">{label('modelTransport')}</p>
+      </details>
+      <details open={!!view.settings.modelPools}>
+        <summary className="cursor-pointer">
+          {label('pools')} ({pools.length})
+        </summary>
+        <div className="mt-2 grid min-w-0 gap-2">
+          <p className="text-muted-foreground">{label('poolHint')}</p>
+          {pools.map((pool, i) => {
+            const { members } = pool;
+            const change = (patch: Partial<typeof pool>) =>
+              edit({ modelPools: replace(pools, i, { ...pool, ...patch }) });
+            return (
+              <fieldset className={panel} key={i}>
+                <legend>
+                  {label('pool')} {i + 1}
+                </legend>
+                <div className={grid}>
+                  {text('poolId', pool.id, (id) => change({ id }))}
+                  {text('poolName', pool.name, (name) => change({ name }))}
+                  {select(
+                    'purpose',
+                    pool.purpose,
+                    Array.from(
+                      new Set(['maintenance', 'development', pool.purpose]),
+                    ),
+                    (purpose) => change({ purpose }),
+                    (v) =>
+                      v === 'maintenance' || v === 'development' ? label(v) : v,
+                  )}
+                  {select(
+                    'costTier',
+                    pool.costTier,
+                    ['flash', 'high'] as const,
+                    (costTier) => change({ costTier }),
+                    (v) => v,
+                  )}
+                </div>
+                {members.map((member, j) => {
+                  const update = (value: typeof member) =>
+                    change({ members: replace(members, j, value) });
+                  function move(to: number) {
+                    const next = [...members];
+                    next.splice(j, 1);
+                    next.splice(to, 0, member);
+                    change({ members: next });
+                  }
+                  return (
+                    <fieldset key={j} className={panel}>
+                      <legend>
+                        {label('member')} {j + 1}
+                      </legend>
+                      <div className={grid}>
+                        {select(
+                          'memberModel',
+                          member.modelServiceId,
+                          ['', ...view.modelServiceIds],
+                          (modelServiceId) =>
+                            update({ ...member, modelServiceId }),
+                          (v) => v || label('choose'),
+                        )}
+                        {select(
+                          'effort',
+                          member.reasoningEffort ?? '',
+                          [
+                            '',
+                            'low',
+                            'medium',
+                            'high',
+                            'xhigh',
+                            'max',
+                          ] as const,
+                          (reasoningEffort) =>
+                            update(
+                              reasoningEffort
+                                ? { ...member, reasoningEffort }
+                                : {
+                                    modelServiceId: member.modelServiceId,
+                                    enabled: member.enabled,
+                                  },
+                            ),
+                          (v) => v || label('defaultEffort'),
+                        )}
+                      </div>
+                      <div className={row}>
+                        {check(label('enabled'), member.enabled, (enabled) =>
+                          update({ ...member, enabled }),
+                        )}
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={j === 0}
+                          onClick={() => move(j - 1)}
+                        >
+                          {label('up')}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={j === members.length - 1}
+                          onClick={() => move(j + 1)}
+                        >
+                          {label('down')}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() =>
+                            change({
+                              members: members.filter((_, k) => k !== j),
+                            })
+                          }
+                        >
+                          {label('remove')}
+                        </Button>
+                      </div>
+                    </fieldset>
+                  );
+                })}
+                <div className={row}>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={!view.modelServiceIds.length}
+                    onClick={() =>
+                      change({
+                        members: [
+                          ...members,
+                          { modelServiceId: '', enabled: true },
+                        ],
+                      })
+                    }
+                  >
+                    {label('addMember')}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() =>
+                      edit({ modelPools: pools.filter((_, k) => k !== i) })
+                    }
+                  >
+                    {label('removePool')}
+                  </Button>
+                </div>
+              </fieldset>
+            );
+          })}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={!view.modelServiceIds.length}
+            onClick={() =>
+              edit({
+                modelPools: [
+                  ...pools,
+                  {
+                    id: '',
+                    name: '',
+                    purpose: 'maintenance',
+                    costTier: 'flash',
+                    members: [{ modelServiceId: '', enabled: true }],
+                  },
+                ],
+              })
+            }
+          >
+            {label('addPool')}
+          </Button>
+          {!view.modelServiceIds.length && <p>{label('noModels')}</p>}
+        </div>
       </details>
       {multi('workspaceIds', view.workspaceIds, workspaceIds, (workspaceIds) =>
         edit({ workspaceIds }),
@@ -614,7 +807,7 @@ function Editor({
       </div>
       {!valid && (
         <p role="alert" className="text-destructive">
-          {label('invalid')}
+          {label(validPools ? 'invalid' : 'invalidPool')}
         </p>
       )}
       {scopeExpanded && (
