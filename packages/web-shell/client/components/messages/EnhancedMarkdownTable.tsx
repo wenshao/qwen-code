@@ -4207,6 +4207,15 @@ export function EnhancedTable({
               className={styles.toolbarMenu}
               data-copy-menu={tableId}
               aria-label={t('markdownTable.copyVisible')}
+              onCloseAutoFocus={(event) => {
+                // A delayed close must not steal focus from a reopened menu.
+                if (
+                  copyButtonRef.current?.getAttribute('aria-expanded') ===
+                  'true'
+                ) {
+                  event.preventDefault();
+                }
+              }}
               onKeyDownCapture={handleShadowToolbarMenuKeyDown}
               onInteractOutside={(event) =>
                 preventMenuTriggerDismiss(event, copyButtonRef.current)

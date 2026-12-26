@@ -1645,6 +1645,21 @@ describe('EnhancedMarkdownTable', () => {
     );
   });
 
+  it('keeps focus in the reopened copy menu when the previous close finishes', async () => {
+    vi.useFakeTimers();
+    mockClipboard();
+    const container = renderTable();
+    const trigger = button(container, 'Copy');
+    pointerClick(trigger);
+    await act(async () => click(menuItem(container, 'Copy Markdown')));
+    pointerClick(trigger);
+    const item = menuItem(container, 'Copy text');
+    act(() => item.focus());
+    expect(document.activeElement).toBe(item);
+    act(() => vi.advanceTimersByTime(1));
+    expect(document.activeElement).toBe(item);
+  });
+
   it('offers a plain-text copy action in the copy menu', () => {
     const writeText = mockClipboard();
     const container = renderTable();
