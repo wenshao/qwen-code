@@ -5676,6 +5676,17 @@ Write the explanation as a self-contained single-file HTML (inline CSS, no exter
   'channels.method.webhook': 'Webhook (send only)',
   'channels.method.webhook.description':
     'Send notifications to the group configured by a custom bot webhook.',
+  'channels.check.saved': 'Saved',
+  'channels.check.start': 'Start this channel on its card when ready.',
+  'channels.check.refresh': 'Refresh to check the runtime status.',
+  'channels.check.inspect': 'Check the channel settings and logs.',
+  'channels.check.message':
+    'Send a new message from the platform to check reception.',
+  'channels.check.destination':
+    'Check the destination after the next send. Not all platforms log sends.',
+  'channels.check.received': 'New message accepted since saving.',
+  'channels.check.sent': 'Successful send recorded since saving.',
+  'channels.check.unavailable': 'Activity records unavailable.',
   'channels.status.readyToSend': 'Ready to send',
   'channels.statusDescription.readyToSend':
     'Ready locally. Remote credentials are checked when sending.',

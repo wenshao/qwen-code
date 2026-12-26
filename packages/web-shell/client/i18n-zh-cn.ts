@@ -5357,6 +5357,16 @@ export const ZH: Messages = {
   'channels.method.webhook': 'Webhook（仅发送）',
   'channels.method.webhook.description':
     '通过自定义机器人 Webhook，向配置的群发送通知。',
+  'channels.check.saved': '已保存',
+  'channels.check.start': '准备好后，请在下方卡片中启动该渠道。',
+  'channels.check.refresh': '请刷新以查看运行状态。',
+  'channels.check.inspect': '请检查渠道设置和日志。',
+  'channels.check.message': '请从平台发送一条新消息，检查渠道能否接收。',
+  'channels.check.destination':
+    '下次发送后，请在目标端核对。部分平台不记录发送结果。',
+  'channels.check.received': '保存后已接收新消息。',
+  'channels.check.sent': '保存后有成功发送记录。',
+  'channels.check.unavailable': '暂时无法读取活动记录。',
   'channels.status.readyToSend': '可发送',
   'channels.statusDescription.readyToSend':
     '本地已就绪，远程凭证会在发送时验证。',

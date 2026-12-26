@@ -5661,6 +5661,18 @@ ${v?.facts ?? ''}`,
   'channels.method.webhook': 'Webhook（送信のみ）',
   'channels.method.webhook.description':
     'カスタムボットの Webhook で設定されたグループに通知を送信します。',
+  'channels.check.saved': '保存済み',
+  'channels.check.start':
+    '準備ができたらカードからチャネルを起動してください。',
+  'channels.check.refresh': '更新して稼働状態を確認してください。',
+  'channels.check.inspect': 'チャネルの設定とログを確認してください。',
+  'channels.check.message':
+    'プラットフォームから新しいメッセージを送って受信を確認してください。',
+  'channels.check.destination':
+    '次回の送信後に送信先で確認してください。送信を記録しないサービスもあります。',
+  'channels.check.received': '保存後に新しいメッセージを受信しました。',
+  'channels.check.sent': '保存後に送信成功の記録があります。',
+  'channels.check.unavailable': '現在、活動記録を取得できません。',
   'channels.status.readyToSend': '送信可能',
   'channels.statusDescription.readyToSend':
     'ローカルの準備は完了しています。リモートの認証情報は送信時に確認されます。',

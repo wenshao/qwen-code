@@ -5619,6 +5619,16 @@ export const ZH_TW: Record<string, MessageValue> = {
   'channels.method.webhook': 'Webhook（僅傳送）',
   'channels.method.webhook.description':
     '透過自定義機器人 Webhook，向配置的群傳送通知。',
+  'channels.check.saved': '已儲存',
+  'channels.check.start': '準備好後，請在下方卡片中啟動此頻道。',
+  'channels.check.refresh': '請重新整理以查看執行狀態。',
+  'channels.check.inspect': '請檢查頻道設定和記錄。',
+  'channels.check.message': '請從平台傳送一則新訊息，檢查頻道能否接收。',
+  'channels.check.destination':
+    '下次傳送後，請在目的地核對。部分平台不記錄傳送結果。',
+  'channels.check.received': '儲存後已接收新訊息。',
+  'channels.check.sent': '儲存後有成功傳送的記錄。',
+  'channels.check.unavailable': '目前無法讀取活動記錄。',
   'channels.status.readyToSend': '可傳送',
   'channels.statusDescription.readyToSend':
     '本地已就緒，遠端憑證會在傳送時驗證。',

@@ -40,6 +40,7 @@ import {
 } from '@qwen-code/web-shell/daemon-react-sdk';
 import { useI18n } from '../../i18n';
 import { extractErrorDetail } from '../../utils/errorDetail';
+import { useServiceAvailability } from '../../utils/service-availability';
 import { Alert, AlertDescription, AlertTitle } from '../ui/alert';
 import {
   AlertDialog,
@@ -93,6 +94,7 @@ import {
 } from '../ui/select';
 import { workspaceLabel } from '../../utils/workspace';
 import { ChannelEditorDialog } from './ChannelEditorDialog';
+import { ChannelSaveCheck, type SavedChannel } from './ChannelSaveCheck';
 import type { WeixinLoginApi } from './WeixinLoginPanel';
 import {
   cancelWeixinLoginFlow,
@@ -401,7 +403,11 @@ export function ChannelsManagerPage({
     supportsManagement &&
     activeWorkspace?.trusted === true &&
     instances.length > 0;
-  const { data: journal, error: journalError } = useChannelEvents({
+  const {
+    data: journal,
+    error: journalError,
+    loading: journalLoading,
+  } = useChannelEvents({
     enabled: showActivity,
     workspaceCwd: activeWorkspaceCwd,
     types: ['inbound', 'outbound', 'poll'],
@@ -453,16 +459,41 @@ export function ChannelsManagerPage({
     [manageableTypes],
   );
 
+  const availability = useServiceAvailability();
+  const [saved, setSaved] = useState<SavedChannel>();
+  const savedInstance =
+    saved &&
+    instances.find(
+      (item) => item.name === saved.name && item.config.type === saved.type,
+    );
+  if (
+    saved &&
+    (saved.workspaceCwd !== activeWorkspaceCwd ||
+      !canManage ||
+      availability !== 'available' ||
+      (activeFilter && activeFilter !== savedInstance?.runtime.state) ||
+      (!loading && !error && !savedInstance))
+  ) {
+    setSaved(undefined);
+  }
   const saveChannel = useCallback(
     async (name: string, request: DaemonChannelUpsertRequest) => {
-      const workspaceCwd = editor?.workspaceCwd;
       const result = await createOrUpdate(name, request);
-      if (workspaceCwd && editorRef.current?.workspaceCwd === workspaceCwd) {
-        setManagementWorkspaceCwd(workspaceCwd);
+      if (editor && editorRef.current === editor) {
+        const { workspaceCwd, descriptor } = editor;
+        handleSelectWorkspace(workspaceCwd);
+        setFilter(undefined);
+        setSaved({
+          workspaceCwd,
+          name,
+          type: descriptor.type,
+          outboundOnly: descriptor.outboundOnly,
+          at: Date.now(),
+        });
       }
       return result;
     },
-    [createOrUpdate, editor?.workspaceCwd],
+    [createOrUpdate, editor, handleSelectWorkspace],
   );
 
   const deleteChannel = useCallback(async () => {
@@ -726,6 +757,18 @@ export function ChannelsManagerPage({
               {t('channels.action.retry')}
             </Button>
           </Alert>
+        ) : null}
+
+        {saved ? (
+          <ChannelSaveCheck
+            key={saved.at}
+            saved={saved}
+            state={error ? undefined : savedInstance?.runtime.state}
+            journal={journal}
+            journalLoading={journalLoading}
+            unavailable={Boolean(journalError || error || !savedInstance)}
+            onDismiss={() => setSaved(undefined)}
+          />
         ) : null}
 
         <section

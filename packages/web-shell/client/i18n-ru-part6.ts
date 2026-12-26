@@ -432,6 +432,19 @@ export const RU_PART6: Record<
   'channels.method.webhook': 'Webhook (только отправка)',
   'channels.method.webhook.description':
     'Отправлять уведомления в группу, заданную webhook пользовательского бота.',
+  'channels.check.saved': 'Сохранено',
+  'channels.check.start':
+    'Когда будете готовы, запустите канал в его карточке.',
+  'channels.check.refresh':
+    'Обновите данные, чтобы проверить состояние канала.',
+  'channels.check.inspect': 'Проверьте настройки и журналы канала.',
+  'channels.check.message':
+    'Отправьте новое сообщение с платформы для проверки приёма.',
+  'channels.check.destination':
+    'После следующей отправки проверьте результат у получателя. Не все платформы регистрируют отправку.',
+  'channels.check.received': 'После сохранения принято новое сообщение.',
+  'channels.check.sent': 'После сохранения зарегистрирована успешная отправка.',
+  'channels.check.unavailable': 'Записи об активности недоступны.',
   'channels.status.readyToSend': 'Готов к отправке',
   'channels.statusDescription.readyToSend':
     'Локально готов. Удалённые учётные данные проверяются при отправке.',

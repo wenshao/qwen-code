@@ -4615,6 +4615,16 @@ export const AR_INTERACTIVE_MESSAGES: Record<string, ArMessageValue> = {
   'channels.method.webhook': 'Webhook (إرسال فقط)',
   'channels.method.webhook.description':
     'إرسال الإشعارات إلى المجموعة المهيّأة بواسطة webhook لبوت مخصص.',
+  'channels.check.saved': 'تم الحفظ',
+  'channels.check.start': 'عندما تكون مستعدًا، شغّل القناة من بطاقتها.',
+  'channels.check.refresh': 'حدّث الصفحة للتحقق من حالة التشغيل.',
+  'channels.check.inspect': 'راجع إعدادات القناة وسجلاتها.',
+  'channels.check.message': 'أرسل رسالة جديدة من المنصة للتحقق من الاستقبال.',
+  'channels.check.destination':
+    'تحقق من الوجهة بعد الإرسال التالي. بعض المنصات لا تسجل عمليات الإرسال.',
+  'channels.check.received': 'تم قبول رسالة جديدة بعد الحفظ.',
+  'channels.check.sent': 'سُجل إرسال ناجح بعد الحفظ.',
+  'channels.check.unavailable': 'سجلات النشاط غير متاحة.',
   'channels.status.readyToSend': 'جاهزة للإرسال',
   'channels.statusDescription.readyToSend':
     'جاهزة محليًا. تُفحص بيانات الاعتماد البعيدة عند الإرسال.',
