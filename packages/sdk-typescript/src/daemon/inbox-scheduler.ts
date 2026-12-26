@@ -14,6 +14,7 @@ import {
 } from './inbox-validators.js';
 function createValidators() {
   const text = (v: unknown): v is string => typeof v === 'string';
+  const noteText = (v: unknown): v is string => text(v) && v.length > 0;
   const id = (v: unknown): v is string =>
     text(v) && v.length > 0 && v.trim().length > 0 && !/\p{Cc}/u.test(v);
   const flag = (v: unknown): v is boolean => typeof v === 'boolean';
@@ -60,7 +61,7 @@ function createValidators() {
   });
   const policy = (v: unknown): v is Value<typeof policyShape> =>
     policyShape(v) && (!v.prSignals || v.eventKinds.includes('pr_attention'));
-  const note = object({ workspaceId: id, text: id });
+  const note = object({ workspaceId: id, text: noteText });
   const file = object({ workspaceId: id, path: id });
   const learning = object({
     enabled: flag,

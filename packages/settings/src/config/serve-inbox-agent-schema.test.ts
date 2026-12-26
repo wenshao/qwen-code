@@ -135,6 +135,43 @@ it('rejects an empty model pool list in settings', () => {
   ).toBe(false);
 });
 
+it('accepts multiline knowledge text and rejects malformed model pool fields', () => {
+  const text = 'line one\nline two';
+  expect(
+    inboxAgentSettingsSchema.parse({
+      ...valid,
+      knowledge: [{ workspaceId: 'a', text }],
+    }).knowledge,
+  ).toEqual([{ workspaceId: 'a', text }]);
+  const pool = {
+    id: 'flash',
+    name: 'Flash',
+    purpose: 'maintenance',
+    costTier: 'flash',
+    members: [{ modelServiceId: 'm', enabled: true }],
+  } as const;
+  expect(
+    inboxAgentSettingsSchema.safeParse({
+      ...valid,
+      modelPools: [{ ...pool, costTier: 'medium' }],
+    }).success,
+  ).toBe(false);
+  expect(
+    inboxAgentSettingsSchema.safeParse({
+      ...valid,
+      modelPools: [{ ...pool, extra: true }],
+    }).success,
+  ).toBe(false);
+  const withoutMembers: Record<string, unknown> = { ...pool };
+  delete withoutMembers['members'];
+  expect(
+    inboxAgentSettingsSchema.safeParse({
+      ...valid,
+      modelPools: [withoutMembers],
+    }).success,
+  ).toBe(false);
+});
+
 it.each([
   { members: [] },
   {

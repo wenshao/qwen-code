@@ -226,8 +226,9 @@ function Editor({
   const validPools =
     new Set(pools.map((pool) => pool.id)).size === pools.length &&
     pools.every(
-      ({ id, name, members }) =>
-        [id, name].every((s) => s.trim() && !/\p{Cc}/u.test(s)) &&
+      ({ id, name, purpose, costTier, members }) =>
+        [id, name, purpose].every((s) => s.trim() && !/\p{Cc}/u.test(s)) &&
+        (costTier === 'flash' || costTier === 'high') &&
         members.some((m) => m.enabled) &&
         members.every((m) => view.modelServiceIds.includes(m.modelServiceId)) &&
         new Set(

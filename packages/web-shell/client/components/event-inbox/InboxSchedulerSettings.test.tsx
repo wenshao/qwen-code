@@ -250,6 +250,31 @@ describe('InboxSchedulerSettings', () => {
     expect(screen.getByText('Add pool').hasAttribute('disabled')).toBe(true);
   });
 
+  it('blocks saving pools with an invalid purpose or cost tier', () => {
+    const pool = {
+      id: 'one',
+      name: 'One',
+      purpose: 'maintenance',
+      costTier: 'flash',
+      members: [{ modelServiceId: 'model1', enabled: true }],
+    };
+    for (const invalid of [
+      { ...pool, purpose: ' ' },
+      { ...pool, purpose: 'bad\u0007' },
+      { ...pool, costTier: 'medium' as unknown as 'flash' },
+    ]) {
+      const { onSave } = setup({
+        view: {
+          ...view,
+          settings: { ...view.settings, modelPools: [invalid] },
+        },
+      });
+      click('Save settings');
+      expect(onSave).not.toHaveBeenCalled();
+      cleanup();
+    }
+  });
+
   it('previews an edited snapshot without saving and submits the same structured policy and knowledge', () => {
     const { onPreview, onSave, onEdit } = setup();
     change('Mode', 'assist');

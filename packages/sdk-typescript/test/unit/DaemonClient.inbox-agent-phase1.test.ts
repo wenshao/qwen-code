@@ -59,7 +59,7 @@ const settings = {
     maxAttemptsPerCase: 2,
   },
   knowledge: [
-    { workspaceId: 'w', text: 'CI guide' },
+    { workspaceId: 'w', text: 'CI guide\nRun pnpm test' },
     { workspaceId: 'w', path: 'README.md' },
   ],
   policies: [policy],
@@ -135,6 +135,20 @@ const routes: Array<{
       { knowledge: [{ workspaceId: 'other', text: 'a' }] },
       { knowledge: [{ workspaceId: 'w', text: 'a', path: 'b' }] },
       { knowledge: [{ workspaceId: 'w' }] },
+      { knowledge: [{ workspaceId: 'w', text: '' }] },
+      { modelPools: [{ ...modelPools[0], costTier: 'medium' }] },
+      { modelPools: [{ ...modelPools[0], extra: true }] },
+      {
+        modelPools: [
+          (() => {
+            const withoutMembers: Record<string, unknown> = {
+              ...modelPools[0],
+            };
+            delete withoutMembers['members'];
+            return withoutMembers;
+          })(),
+        ],
+      },
       { modelServiceId: undefined },
       { modelServiceId: 'M' },
       { executionModelServiceId: 'm ' },
