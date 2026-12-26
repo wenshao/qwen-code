@@ -900,7 +900,7 @@ class ManagedGitHubPrServiceTest {
     }
 
     @Test
-    void storeRejectsOlderCrossHeadRefreshWithoutMixedApprovals() throws Exception {
+    void storeKeepsCurrentApprovalsWhenAnOlderHeadArrivesLate() throws Exception {
         String prUrl = "https://github.com/org/repo/pull/62";
         var newerActivity = json.readTree("""
                 {"observedAt":"2026-12-20T02:00:00Z","commentsObservedAt":"2026-12-20T02:00:00Z",
@@ -919,24 +919,37 @@ class ManagedGitHubPrServiceTest {
         List<WebShellSessionPr> refreshed = prStore.applyRefreshUpdates(
                 TENANT, SESSION, WORKSPACE,
                 Map.of(prUrl, new WebShellSessionPr(
-                        62, prUrl, initial.createdAt(), "open", "feat/62", "main",
+                        62, "https://github.com/old/repo/pull/62", initial.createdAt(), "open", "feat/62", "main",
                         false, "clean", "manual", "author", olderActivity)));
 
-        assertThat(refreshed.getFirst().mergeStateStatus()).isEqualTo("blocked");
-        var merged = refreshed.getFirst().activity();
-        assertThat(merged.path("observedAt").asText()).isEqualTo("2026-12-20T02:00:00Z");
-        assertThat(merged.path("headSha").asText()).isEqualTo("BBBB2222");
-        assertThat(merged.path("checks").asText()).isEqualTo("failing");
-        assertThat(merged.path("mergeStateStatus").asText()).isEqualTo("blocked");
-        assertThat(merged.path("commentsObservedAt").asText()).isEqualTo("2026-12-20T02:00:00Z");
-        assertThat(merged.has("approvedBy")).isFalse();
-        assertThat(merged.has("approvedByTotal")).isFalse();
-        assertThat(merged.path("reviewDecision").asText()).isEqualTo("review_required");
-        var persisted = prStore.findSessionPrs(TENANT, SESSION).getFirst();
-        assertThat(persisted.mergeStateStatus()).isEqualTo("blocked");
-        assertThat(persisted.activity().path("observedAt").asText()).isEqualTo("2026-12-20T02:00:00Z");
-        assertThat(persisted.activity().path("checks").asText()).isEqualTo("failing");
-        assertThat(persisted.activity().has("approvedBy")).isFalse();
+        assertThat(refreshed).containsExactly(initial);
+        assertThat(prStore.findSessionPrs(TENANT, SESSION)).containsExactly(initial);
+    }
+
+    @Test
+    void lateCommentsDoNotOverrideTheNewerHeadsReviewDecision() throws Exception {
+        String url = "https://github.com/org/repo/pull/63";
+        var view = json.readTree("""
+                {"observedAt":"2026-12-20T02:00:00Z","headSha":"BBBB2222",
+                 "checks":"passing","reviewDecision":"changes_requested"}""");
+        var initial = new WebShellSessionPr(63, url, "2026-12-20T00:00:00Z",
+                "open", "feat/63", "main", false, "blocked", "manual", "author", view);
+        prStore.upsertPrs(TENANT, SESSION, WORKSPACE, List.of(initial));
+
+        var comments = json.readTree("""
+                {"observedAt":"2026-12-20T01:00:00Z","commentsObservedAt":"2026-12-20T01:00:00Z",
+                 "headSha":"AAAA1111","reviewDecision":"approved","approvedBy":["alice"],
+                 "latestComment":{"author":"bob"}}""");
+        var delayed = new WebShellSessionPr(63, url, initial.createdAt(),
+                "open", "feat/63", "main", false, "clean", "manual", "author", comments);
+        prStore.applyRefreshUpdates(TENANT, SESSION, WORKSPACE, Map.of(url, delayed));
+
+        var stored = prStore.findSessionPrs(TENANT, SESSION).getFirst().activity();
+        assertThat(stored.path("headSha").asText()).isEqualTo("BBBB2222");
+        assertThat(stored.path("reviewDecision").asText()).isEqualTo("changes_requested");
+        assertThat(stored.has("approvedBy")).isFalse();
+        assertThat(stored.path("commentsObservedAt").asText()).isEqualTo("2026-12-20T01:00:00Z");
+        assertThat(stored.path("latestComment").path("author").asText()).isEqualTo("bob");
     }
 
     @Test

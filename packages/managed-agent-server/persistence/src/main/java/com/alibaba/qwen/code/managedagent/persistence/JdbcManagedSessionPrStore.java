@@ -440,7 +440,7 @@ public class JdbcManagedSessionPrStore implements ManagedSessionPrStore {
         WebShellSessionPr viewSource = staleView ? existing : update;
         return new WebShellSessionPr(
                 existing.number(),
-                update.url() != null && !update.url().isBlank() ? update.url() : existing.url(),
+                viewSource.url() != null && !viewSource.url().isBlank() ? viewSource.url() : existing.url(),
                 existing.createdAt(),
                 viewSource.state() != null ? viewSource.state() : existing.state(),
                 viewSource.headRefName() != null ? viewSource.headRefName() : existing.headRefName(),
@@ -449,71 +449,41 @@ public class JdbcManagedSessionPrStore implements ManagedSessionPrStore {
                 viewSource.mergeStateStatus() != null ? viewSource.mergeStateStatus() : existing.mergeStateStatus(),
                 existing.source(),
                 existing.role(),
-                mergeRefreshActivity(existing.activity(), update.activity()));
+                mergeRefreshActivity(existing.activity(), update.activity(), staleView));
     }
 
-    private static JsonNode mergeRefreshActivity(JsonNode existing, JsonNode incoming) {
+    private static JsonNode mergeRefreshActivity(JsonNode existing, JsonNode incoming, boolean staleView) {
         if (incoming == null || incoming.isNull()) {
             return existing;
         }
-        if (existing == null || existing.isNull() || !existing.isObject() || !incoming.isObject()) {
+        if (existing == null || !existing.isObject() || !incoming.isObject()) {
             return incoming;
         }
-        JsonNode incomingCommentsAt = incoming.get("commentsObservedAt");
-        boolean incomingHasComments = isNonBlankText(incomingCommentsAt);
-        boolean staleView = isOlderField(existing, incoming, "observedAt");
-        boolean staleComments = incomingHasComments
-                && isOlderField(existing, incoming, "commentsObservedAt");
-        boolean headMoved = headChanged(existing, incoming);
-        if (incomingHasComments && !staleComments && !staleView) {
-            return incoming;
-        }
-        ObjectNode merged;
+        boolean hasComments = isNonBlankText(incoming.get("commentsObservedAt"));
         if (staleView) {
-            merged = ((ObjectNode) existing).deepCopy();
-            if (incomingHasComments && !staleComments) {
-                for (String field : COMMENT_ACTIVITY_FIELDS) {
-                    if (incoming.has(field) && !incoming.get(field).isNull()) {
-                        merged.set(field, incoming.get(field).deepCopy());
-                    } else {
-                        merged.remove(field);
-                    }
-                }
+            if (!hasComments || (isNonBlankText(existing.get("commentsObservedAt"))
+                    && !isOlderField(incoming, existing, "commentsObservedAt"))) {
+                return existing;
             }
-        } else {
-            merged = ((ObjectNode) incoming).deepCopy();
-            if (incomingHasComments) {
-                for (String field : COMMENT_ACTIVITY_FIELDS) {
-                    if (headMoved && HEAD_SCOPED_REVIEW_ACTIVITY_FIELDS.contains(field)) {
-                        continue;
-                    }
-                    if (existing.has(field) && !existing.get(field).isNull()) {
-                        merged.set(field, existing.get(field).deepCopy());
-                    } else {
-                        merged.remove(field);
-                    }
-                }
-            } else {
-                for (String field : COMMENT_ACTIVITY_FIELDS) {
-                    if (headMoved && HEAD_SCOPED_REVIEW_ACTIVITY_FIELDS.contains(field)) {
-                        continue;
-                    }
-                    if ((!merged.has(field) || merged.get(field).isNull())
-                            && existing.has(field) && !existing.get(field).isNull()) {
-                        merged.set(field, existing.get(field).deepCopy());
-                    }
-                }
-            }
+        } else if (hasComments && !isOlderField(existing, incoming, "commentsObservedAt")) {
+            return incoming;
         }
-        if (headMoved) {
-            merged.remove("approvedBy");
-            merged.remove("approvedByTotal");
-            if (staleView) {
-                JsonNode decision = merged.get("reviewDecision");
-                if (decision == null || decision.isNull()
-                        || "approved".equals(decision.asText())) {
-                    merged.put("reviewDecision", "review_required");
-                }
+
+        // The latest view and the latest successful comment read can arrive separately.
+        ObjectNode merged = (staleView ? existing : incoming).deepCopy();
+        JsonNode comments = staleView ? incoming : existing;
+        boolean headMoved = headChanged(existing, incoming);
+        for (String field : COMMENT_ACTIVITY_FIELDS) {
+            if (headMoved && HEAD_SCOPED_REVIEW_ACTIVITY_FIELDS.contains(field)) {
+                continue;
+            }
+            if ("reviewDecision".equals(field) && merged.hasNonNull(field)) {
+                continue;
+            }
+            if (comments.hasNonNull(field)) {
+                merged.set(field, comments.get(field).deepCopy());
+            } else {
+                merged.remove(field);
             }
         }
         return merged;
