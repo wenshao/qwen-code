@@ -52,6 +52,7 @@ import {
 } from '../ui/alert-dialog';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
+import { ChannelSessionButton } from './ChannelSessionNavigation';
 import {
   Dialog,
   DialogContent,
@@ -401,7 +402,11 @@ export function ChannelsManagerPage({
     supportsManagement &&
     activeWorkspace?.trusted === true &&
     instances.length > 0;
-  const { data: journal, error: journalError } = useChannelEvents({
+  const {
+    data: journal,
+    error: journalError,
+    loading: journalLoading,
+  } = useChannelEvents({
     enabled: showActivity,
     workspaceCwd: activeWorkspaceCwd,
     types: ['inbound', 'outbound', 'poll'],
@@ -878,6 +883,14 @@ export function ChannelsManagerPage({
                       </div>
                       <CardAction className={styles.cardActionGroup}>
                         {renderPrimaryAction(channel)}
+                        {showActivity && journal && !journalError ? (
+                          <ChannelSessionButton
+                            channel={channel.name}
+                            events={journal.events}
+                            loading={journalLoading}
+                            workspaceCwd={activeWorkspaceCwd}
+                          />
+                        ) : null}
                         {onInspectLogs ? (
                           <Button
                             size="sm"
