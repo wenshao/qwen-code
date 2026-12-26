@@ -252,4 +252,98 @@ describe('daemon session effort', () => {
       'reasoning',
     );
   });
+
+  it('prefers settings updated by same-session persistence on /clear', async () => {
+    vi.stubEnv('QWEN_CODE_SERVE', '1');
+    const model = 'deepseek-v4-pro';
+    setTestModel(model);
+    const live = {
+      model,
+      authType: AuthType.USE_OPENAI,
+      reasoning: { effort: 'high' as const },
+    };
+    const setModelPreferences = vi.fn();
+    Object.assign(mockConfig, {
+      getContentGeneratorConfig: () => live,
+      hasWorkspaceModelReasoningPreference: vi.fn().mockReturnValue(true),
+      setModelPreferences,
+    });
+    mockSettings.merged.model = {
+      preferences: {
+        'openai/deepseek-v4-pro': { reasoning: { effort: 'low' } },
+      },
+      reasoningEffort: 'high',
+    };
+    await session.setSessionReasoningSelection('high');
+    session.reloadWorkspaceModelPreferences({
+      preferences: {
+        'openai/deepseek-v4-pro': { reasoning: { effort: 'low' } },
+      },
+    });
+    mockSettings.merged.model = {
+      preferences: {
+        'openai/deepseek-v4-pro': { reasoning: { effort: 'high' } },
+      },
+      reasoningEffort: 'high',
+    };
+    vi.mocked(handleSlashCommand).mockImplementationOnce(
+      async (_query, _abort, _config, _settings, hooks) => {
+        vi.mocked(mockConfig.getSessionId).mockReturnValue('new-session-id');
+        hooks?.startNewSession?.('new-session-id');
+        return { type: 'message', messageType: 'info', content: 'Cleared.' };
+      },
+    );
+
+    await session.prompt({
+      sessionId: 'test-session-id',
+      prompt: [{ type: 'text', text: '/clear' }],
+    });
+
+    expect(setModelPreferences).toHaveBeenCalledWith(
+      { 'openai/deepseek-v4-pro': { reasoning: { effort: 'high' } } },
+      'reasoning',
+    );
+  });
+
+  it('drops a previous model selection when slash /model changes the route', async () => {
+    vi.stubEnv('QWEN_CODE_SERVE', '1');
+    setTestModel('model-a');
+    const live: {
+      model: string;
+      authType: AuthType;
+      reasoning: { effort: string } | false;
+    } = {
+      model: 'model-a',
+      authType: AuthType.USE_OPENAI,
+      reasoning: { effort: 'max' },
+    };
+    Object.assign(mockConfig, {
+      getContentGeneratorConfig: () => live,
+      usesWorkspaceModelPreferences: vi.fn().mockReturnValue(true),
+      getModelPreferenceKey: vi.fn(() => `openai/${live.model}`),
+    });
+    mockSettings.merged.model = {};
+    await session.setSessionReasoningSelection('max');
+    mockChatRecordingService.recordSessionModel.mockClear();
+    vi.mocked(handleSlashCommand).mockImplementationOnce(
+      async (_query, _abort, _config, _settings, hooks) => {
+        setTestModel('model-b');
+        live.model = 'model-b';
+        live.reasoning = { effort: 'low' };
+        await hooks?.recordModelChange?.();
+        return { type: 'message', messageType: 'info', content: 'Changed.' };
+      },
+    );
+
+    await session.prompt({
+      sessionId: 'test-session-id',
+      prompt: [{ type: 'text', text: '/model model-b' }],
+    });
+
+    expect(session.getSessionReasoningSelection()).toBeUndefined();
+    expect(live.reasoning).toEqual({ effort: 'low' });
+    expect(mockChatRecordingService.recordSessionModel).toHaveBeenCalledWith(
+      expect.not.objectContaining({ reasoningEffort: 'max' }),
+    );
+  });
 });

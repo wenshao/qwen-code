@@ -440,7 +440,10 @@ import { Session, registerCreateSubSessionTool } from './session/Session.js';
 import { registerDesktopProjectTool } from './session/desktop-project-tool.js';
 import { acpModRowSites } from './session/acp-mod-session.js';
 import * as toolCeiling from './session/tool-ceiling.js';
-import { restoreSessionModelThenAuthenticate } from './session-model-persistence.js';
+import {
+  restoredSessionModelMatches,
+  restoreSessionModelThenAuthenticate,
+} from './session-model-persistence.js';
 import {
   copyModelPreferences,
   getModelPreferenceKey,
@@ -19303,11 +19306,14 @@ class QwenAgent implements Agent {
         getModelPreferencesReloadRevision: () =>
           this.modelPreferencesReloadRevision,
       });
-      const effort =
-        config.getSessionRestoreRuntime?.()?.recording?.sessionModel
-          ?.reasoningEffort;
-      if (effort !== undefined)
-        session.restoreSessionReasoningSelection(effort);
+      const sessionModel =
+        config.getSessionRestoreRuntime?.()?.recording?.sessionModel;
+      if (
+        sessionModel?.reasoningEffort !== undefined &&
+        restoredSessionModelMatches(config, sessionModel)
+      ) {
+        session.restoreSessionReasoningSelection(sessionModel.reasoningEffort);
+      }
       options.beforeSessionPublish?.();
       options.primeSession?.(session);
       if (options.deferWorkspaceActivation !== true) {

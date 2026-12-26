@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import type {
   Config,
   ContentGeneratorConfig,
@@ -45,6 +46,7 @@ export interface SessionReasoningPolicy {
 export class SessionEffortPersistence {
   private selection?: ReasoningSelection;
   private workspaceModelPreferences?: ModelPreferences;
+  private workspaceSettingsPreferences?: ModelPreferences;
 
   constructor(
     private readonly config: Config,
@@ -81,6 +83,9 @@ export class SessionEffortPersistence {
 
   set workspaceModel(model: LoadedSettings['merged']['model']) {
     this.workspaceModelPreferences = copyModelPreferences(model?.preferences);
+    this.workspaceSettingsPreferences = copyModelPreferences(
+      this.settings.merged.model?.preferences,
+    );
   }
 
   get recorded(): SessionModelRecordPayload['reasoningEffort'] {
@@ -150,11 +155,19 @@ export class SessionEffortPersistence {
     this.selection = undefined;
     this.restoreRequestFields();
     if (this.config.hasWorkspaceModelReasoningPreference?.()) {
-      this.config.setModelPreferences(
-        this.workspaceModelPreferences ??
-          copyModelPreferences(this.settings.merged.model?.preferences),
-        'reasoning',
+      const settingsPreferences = copyModelPreferences(
+        this.settings.merged.model?.preferences,
       );
+      const preferences =
+        this.workspaceModelPreferences !== undefined &&
+        this.workspaceSettingsPreferences !== undefined &&
+        isDeepStrictEqual(
+          settingsPreferences,
+          this.workspaceSettingsPreferences,
+        )
+          ? this.workspaceModelPreferences
+          : settingsPreferences;
+      this.config.setModelPreferences(preferences, 'reasoning');
     } else {
       this.reconcile(this.config.getModel(), { persist: false });
     }
@@ -188,13 +201,33 @@ export class SessionEffortPersistence {
     }
   }
 
-  modelChangeHooks(): { recordModelChange?: () => Promise<void> } {
-    return this.records
-      ? { recordModelChange: () => this.recordModelChange() }
-      : {};
+  private modelRouteIdentity(): string {
+    return (
+      this.config.getModelPreferenceKey?.({ includeInactive: true }) ??
+      [
+        this.config.getAuthType?.(),
+        this.config.getModel(),
+        this.config.getCurrentModelRegistryBaseUrl?.() ?? '',
+      ].join('|')
+    );
   }
 
-  async recordModelChange(): Promise<void> {
+  modelChangeHooks(): { recordModelChange?: () => Promise<void> } {
+    if (!this.records) return {};
+    const previousRoute = this.modelRouteIdentity();
+    return {
+      recordModelChange: () => this.recordModelChange(previousRoute),
+    };
+  }
+
+  async recordModelChange(previousRoute?: string): Promise<void> {
+    if (
+      previousRoute !== undefined &&
+      previousRoute !== this.modelRouteIdentity() &&
+      this.config.usesWorkspaceModelPreferences?.()
+    ) {
+      this.selection = undefined;
+    }
     if (this.selection !== undefined) {
       this.reconcile(this.config.getModel(), { persist: false });
     }

@@ -1423,6 +1423,12 @@ describe('QwenAgent loadSession / resumeSession', () => {
           ],
         },
       });
+      innerConfig.switchModel.mockImplementation(
+        async (authType: AuthType, modelId: string) => {
+          innerConfig.getAuthType.mockReturnValue(authType);
+          innerConfig.getModel.mockReturnValue(modelId);
+        },
+      );
       const { agent, agentPromise } = await spawnAgent();
       const request = {
         cwd: '/tmp',
@@ -1461,6 +1467,7 @@ describe('QwenAgent loadSession / resumeSession', () => {
             systemPayload: {
               modelId: 'missing-model',
               authType: 'openai',
+              reasoningEffort: 'max',
             },
           },
         ],
@@ -1480,6 +1487,10 @@ describe('QwenAgent loadSession / resumeSession', () => {
         models: expect.any(Object),
       }),
     );
+
+    expect(
+      lastSessionMock?.restoreSessionReasoningSelection,
+    ).not.toHaveBeenCalled();
 
     mockConnectionState.resolve();
     await agentPromise;

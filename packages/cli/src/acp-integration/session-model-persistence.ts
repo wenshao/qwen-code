@@ -204,6 +204,40 @@ export async function applyRestoredSessionModel(
   }
 }
 
+export function restoredSessionModelMatches(
+  config: Config,
+  recorded: SessionModelRecordPayload | undefined,
+): boolean {
+  if (!recorded) return false;
+  const authType = recorded.authType?.trim();
+  const targetModel = stripRuntimeSnapshotPrefix(
+    recorded.modelId?.trim() ?? '',
+  );
+  if (!authType || !isAuthType(authType) || !targetModel) return false;
+  const currentModel = stripRuntimeSnapshotPrefix(config.getModel() ?? '');
+  if (currentModel !== targetModel || liveAuthType(config) !== authType) {
+    return false;
+  }
+  const targetBaseUrl = recorded.isRuntime
+    ? undefined
+    : registryHonoredBaseUrl(config, authType, targetModel, recorded.baseUrl);
+  const baseUrlMatches = recordedRouteMatches(
+    {
+      ...recorded,
+      ...(targetBaseUrl ? { baseUrl: targetBaseUrl } : { baseUrl: undefined }),
+    },
+    config.getCurrentModelRegistryBaseUrl?.(),
+  );
+  const runtimeMatches = hasMatchingRuntimeSnapshot(
+    config,
+    authType,
+    targetModel,
+  );
+  return (
+    baseUrlMatches && (recorded.isRuntime ? runtimeMatches : !runtimeMatches)
+  );
+}
+
 export async function restoreSessionModelThenAuthenticate(
   config: Config,
   projection: SessionRestoreProjection | undefined,
