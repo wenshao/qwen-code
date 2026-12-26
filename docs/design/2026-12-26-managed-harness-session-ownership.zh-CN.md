@@ -8,14 +8,14 @@
 
 会话可以比写入者存续更久。连接、恢复和替换写入者时，会话所属租户及适用的工作区保持不变。当前写入者能否提交要单独判断。这两项判断都不授予用户操作权限。
 
-沿用 [S0 多租安全基线](2026-12-26-managed-multi-tenant-security.zh-CN.md)，保留共享拉取式 Harness 池。注册租户不预留工作进程。不设租户独占池，不为每个会话启动独立进程，不做容量采样，不新增常驻资源。此契约不提供 Runtime 隔离，也不替代 [Runtime Broker](../../packages/managed-agent-server/docs/runtime-broker.md) 的绑定校验。S0–S5 切片编号属于本安全提案系列，区别于 [2026-12-19 状态设计的切片](2026-12-19-managed-multi-tenant-status.zh-CN.md)。
+沿用 [S0 多租安全基线](2026-12-26-managed-multi-tenant-security.zh-CN.md)，保留共享拉取式 Harness 池。注册租户不预留 Harness 工作进程。不设租户独占的 Harness 池，不为每个会话启动独立 Harness 进程，不做容量采样，不新增常驻 Harness 资源。此契约不提供 Runtime 隔离，也不替代 [Runtime Broker](../../packages/managed-agent-server/docs/runtime-broker.md) 的绑定校验。S0–S5 切片编号属于本安全提案系列，区别于 [2026-12-19 状态设计的切片](2026-12-19-managed-multi-tenant-status.zh-CN.md)。
 
 ## 既有契约（`a44af87b62482`）
 
 - [数据库基线](../../packages/managed-agent-server/persistence/src/main/resources/db/managed-schema/V1__managed_schema.sql)中，`ma_session` 以 `(tenant_id, session_id)` 为业务键，为已绑定会话记录 `workspace_id`、`workspace_generation` 和 `workspace_storage_id`。`ma_session_head` 包含租户、工作区和会话字段，以及 `writer_id`、`writer_generation` 和 `writer_lease_until`。两者是不同记录，字段存在不证明每条路径都做了比对。
 - [HarnessPoolConnector](../../packages/managed-agent-server/adapters/src/main/java/com/alibaba/qwen/code/managedagent/harness/HarnessPoolConnector.java) 签发凭据时使用调度记录中的工作区；该值为空时使用配置的 Store 工作区。仅凭 Store 命名空间不能认定会话绑定了已注册工作区。
 - [部署指南](../../packages/managed-agent-server/README.md)区分严格创建（私有会话已存在时返回 `409`）与加载（不存在时返回 `404`，绝不初始化）。新绑定遇到冲突或创建结果不确定时可以转为加载；已知绑定只加载。冷加载从限定作用域的 Store 重建状态。[跨实例设计](2026-11-26-managed-control-plane-attachments.zh-CN.md)描述了如何被动加载兼容的驻留会话，而不准入新轮次。
-- Java 连接器按 `(tenantId, sessionId, placementEpoch)` 缓存连接；Harness 驻留会话的内存查找使用 `sessionId`。驻留会话加载时，服务端比较驻留会话头的租户及工作区与调用方的 Store 描述，不一致返回 `409 hosted_session_already_attached`；Store 基础地址不一致返回 `409 hosted_session_store_mismatch`。这些校验比较调用方描述与驻留会话头，本身不能证明持久化的会话归属。服务端还会核对传入的 `writerId` 与进程启动 ID，[Hosted 契约](../../packages/serve/src/hosted-harness-contract.ts)另行检查 `X-Qwen-Harness-Boot-Id`（启动代际变化时返回 `409 hosted_harness_generation_mismatch`）。这些代际校验不能证明会话归属或当前日志写租约有效。指南将 `managed_session_store_conflict` 列为目标，并非已交付保证。
+- Java 连接器按 `(tenantId, sessionId, placementEpoch)` 缓存连接；Harness 驻留会话的内存查找使用 `sessionId`。普通驻留会话加载时，服务端比较驻留会话头的租户及工作区与调用方的 Store 描述，不一致返回 `409 hosted_session_already_attached`；Store 基础地址不一致返回 `409 hosted_session_store_mismatch`；其他驻留分支可能返回不同错误码。这些校验比较调用方描述与驻留会话头，本身不能证明持久化的会话归属。部署指南的连接摘要仍只描述写入者代际校验；以上驻留比较是当前代码行为。服务端还会核对传入的 `writerId` 与进程启动 ID，[Hosted 契约](../../packages/serve/src/hosted-harness-contract.ts)另行检查 `X-Qwen-Harness-Boot-Id`（启动代际变化时返回 `409 hosted_harness_generation_mismatch`）。这些代际校验不能证明会话归属或当前日志写租约有效。指南将 `managed_session_store_conflict` 列为目标，并非已交付保证。
 
 ## 拟议职责
 

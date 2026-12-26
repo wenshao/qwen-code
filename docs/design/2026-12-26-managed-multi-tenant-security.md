@@ -12,7 +12,7 @@ Keep the existing workspace roles and database layout. No new tenant administrat
 
 The S0–S5 labels in this series are separate from the S1–S6 slices of the [2026-12-19 multi-tenant status design](2026-12-19-managed-multi-tenant-status.md). Only S0, S3 and S4 have standalone documents in this set; S1, S2 and S5 are milestones defined here.
 
-Keep the shared Harness pool. Size capacity for active workload, not registered tenants. Registering an idle tenant must not reserve a resident Harness process. S3 checks session ownership within the shared pool; it does not introduce dedicated tenant pools or per-session processes. Sharing the Harness does not relax Runtime isolation requirements.
+Keep the shared Harness pool. Size capacity for active workload, not registered tenants. Registering an idle tenant must not reserve a resident Harness process. S3 checks session ownership within the shared pool; it does not introduce dedicated tenant Harness pools or per-session Harness processes. Sharing the Harness does not relax Runtime isolation requirements.
 
 ## Current boundaries
 
