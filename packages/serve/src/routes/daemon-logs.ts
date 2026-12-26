@@ -962,12 +962,50 @@ function hasSpacedCookieHeaderPair(
   end: number,
 ): boolean {
   if (end <= start) return false;
-  const header = line.slice(start, end);
-  return (
-    /(?:^|;|[ \t])[ \t]*(?:[^\s,;="'&}\]]+(?:[ \t]+[^\s,;="'&}\]]+)+[ \t]*=|[^\s,;="'&}\]]+[ \t]+=|[^\s,;="'&}\]]+=[ \t]+(?=\S))/.test(
-      header,
-    ) || /[ \t][^\s,;="'&}\]]+=/.test(header)
-  );
+  let sawSpace = false;
+  let keySpace = false;
+  let inKey = false;
+  let keyStartedAfterSpace = false;
+  for (let i = start; i < end; i += 1) {
+    const ch = line[i]!;
+    if (
+      ch === ';' ||
+      ch === ',' ||
+      ch === '"' ||
+      ch === "'" ||
+      ch === '&' ||
+      ch === '}' ||
+      ch === ']'
+    ) {
+      sawSpace = false;
+      keySpace = false;
+      inKey = false;
+      keyStartedAfterSpace = false;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      if (inKey) keySpace = true;
+      sawSpace = true;
+      inKey = false;
+      continue;
+    }
+    if (ch === '=') {
+      if (keySpace || sawSpace || keyStartedAfterSpace) return true;
+      const after = i + 1 < end ? line[i + 1]! : undefined;
+      if (after === ' ' || after === '\t') return true;
+      sawSpace = false;
+      keySpace = false;
+      inKey = false;
+      keyStartedAfterSpace = false;
+      continue;
+    }
+    if (sawSpace) {
+      keyStartedAfterSpace = true;
+      sawSpace = false;
+    }
+    inKey = true;
+  }
+  return false;
 }
 
 // A later `;` only means the unquoted Cookie value continues when it lies

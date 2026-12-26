@@ -1377,6 +1377,15 @@ describe('daemon log redaction escape boundaries', () => {
     expect(output).toContain("reason: 'timeout'");
   });
 
+  it('scans long quoted cookie spans linearly', () => {
+    const output = expectLinearRedaction(
+      (repeat) => `headers="Cookie: ${'word '.repeat(repeat)}" status=200`,
+      2000,
+      8000,
+    );
+    expect(output).toContain('status=200');
+  });
+
   it('scans unbalanced deeply nested JSON linearly', () => {
     const output = expectLinearRedaction(
       (depth) => '{"token":123,"cause":'.repeat(depth) + '{"code":503}',
