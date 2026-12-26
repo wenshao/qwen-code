@@ -5,7 +5,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, type BigIntStats } from 'node:fs';
 import * as fsPromises from 'node:fs/promises';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
@@ -373,11 +373,14 @@ function expandConfigIncludePath(
   return path.isAbsolute(rawPath) ? rawPath : path.resolve(configDir, rawPath);
 }
 
-async function readGitConfigFileContent(
+type GitConfigFileReadResult =
+  | { kind: 'ok'; content: string; stat: BigIntStats }
+  | { kind: 'missing' }
+  | { kind: 'unreadable' };
+
+async function readGitConfigFileBounded(
   filePath: string,
-): Promise<
-  { kind: 'ok'; content: string } | { kind: 'missing' } | { kind: 'unreadable' }
-> {
+): Promise<GitConfigFileReadResult> {
   let fh: fsPromises.FileHandle;
   try {
     fh = await fsPromises.open(
@@ -410,12 +413,40 @@ async function readGitConfigFileContent(
       offset += bytesRead;
     }
     if (offset > MAX_GIT_CONFIG_BYTES) return { kind: 'unreadable' };
-    return { kind: 'ok', content: buf.toString('utf8', 0, offset) };
+    return { kind: 'ok', content: buf.toString('utf8', 0, offset), stat };
   } catch {
     return { kind: 'unreadable' };
   } finally {
     await fh.close().catch(() => {});
   }
+}
+
+const SYSTEM_GIT_CONFIG_PATHS = [
+  '/etc/gitconfig',
+  '/usr/local/etc/gitconfig',
+  '/opt/homebrew/etc/gitconfig',
+];
+
+function resolveGlobalGitConfigPaths(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+): string[] {
+  const source = env ?? process.env;
+  const home = source['HOME'] ?? process.env['HOME'] ?? homedir();
+  const paths = [
+    path.join(home, '.gitconfig'),
+    path.join(home, '.config', 'git', 'config'),
+  ];
+  if (source['XDG_CONFIG_HOME']) {
+    paths.push(path.join(source['XDG_CONFIG_HOME'], 'git', 'config'));
+  }
+  if (source['GIT_CONFIG_GLOBAL']) {
+    paths.push(path.resolve(source['GIT_CONFIG_GLOBAL']));
+  }
+  paths.push(...SYSTEM_GIT_CONFIG_PATHS);
+  if (source['GIT_CONFIG_SYSTEM']) {
+    paths.push(path.resolve(source['GIT_CONFIG_SYSTEM']));
+  }
+  return paths;
 }
 
 /**
@@ -442,6 +473,9 @@ export async function getLocalGitHubRepoConfigStamp(
   if (layout.worktreeConfigPath !== undefined) {
     pending.push({ filePath: layout.worktreeConfigPath, depth: 0 });
   }
+  for (const filePath of resolveGlobalGitConfigPaths(env)) {
+    pending.push({ filePath, depth: 0 });
+  }
   while (pending.length > 0) {
     const current = pending.shift()!;
     const resolvedPath = path.resolve(current.filePath);
@@ -453,7 +487,7 @@ export async function getLocalGitHubRepoConfigStamp(
     ) {
       return undefined;
     }
-    const read = await readGitConfigFileContent(resolvedPath);
+    const read = await readGitConfigFileBounded(resolvedPath);
     if (read.kind === 'unreadable') return undefined;
     hash.update(resolvedPath).update('\0');
     if (read.kind === 'missing') {
@@ -477,7 +511,17 @@ export async function getLocalGitHubRepoConfigStamp(
     }
   }
   if (hasConditionalInclude) {
-    const head = await readGitConfigFileContent(
+    const realGitDir = await fsPromises
+      .realpath(layout.gitDir)
+      .catch(() => undefined);
+    if (realGitDir === undefined) return undefined;
+    hash
+      .update('GITDIR\0')
+      .update(layout.gitDir)
+      .update('\0')
+      .update(realGitDir)
+      .update('\n');
+    const head = await readGitConfigFileBounded(
       path.join(layout.gitDir, 'HEAD'),
     );
     if (head.kind !== 'ok') return undefined;
@@ -533,60 +577,27 @@ async function readParsedGitConfigRemotes(
     }
   }
 
-  let fh: fsPromises.FileHandle;
-  try {
-    fh = await fsPromises.open(
-      configPath,
-      (fsConstants.O_RDONLY ?? 0) |
-        (fsConstants.O_NOFOLLOW ?? 0) |
-        (fsConstants.O_NONBLOCK ?? 0),
-    );
-  } catch {
-    return undefined;
-  }
-  try {
-    const fdStat = await fh.stat({ bigint: true });
-    if (!fdStat.isFile() || fdStat.size > BigInt(MAX_GIT_CONFIG_BYTES)) {
-      return undefined;
-    }
-    const maxRead = MAX_GIT_CONFIG_BYTES + 1;
-    const buf = Buffer.allocUnsafe(maxRead);
-    let offset = 0;
-    while (offset < maxRead) {
-      const { bytesRead } = await fh.read(
-        buf,
-        offset,
-        maxRead - offset,
-        offset,
-      );
-      if (bytesRead === 0) break;
-      offset += bytesRead;
-    }
-    if (offset > MAX_GIT_CONFIG_BYTES) return undefined;
-    const parsed = parseGitConfigRemotes(buf.toString('utf8', 0, offset));
-    const fdStamp = buildConfigStatStamp(fdStat);
-    if (isConfigStatRacy(fdStat, Date.now())) {
-      // Never cache a file modified within the coarse FS timestamp tick:
-      // an in-place same-size edit in the same tick would keep the same stamp
-      // and poison reads once the racy window passes.
+  const read = await readGitConfigFileBounded(configPath);
+  if (read.kind !== 'ok') return undefined;
+  const parsed = parseGitConfigRemotes(read.content);
+  const fdStamp = buildConfigStatStamp(read.stat);
+  if (isConfigStatRacy(read.stat, Date.now())) {
+    // Never cache a file modified within the coarse FS timestamp tick:
+    // an in-place same-size edit in the same tick would keep the same stamp
+    // and poison reads once the racy window passes.
+    gitConfigRemotesCache.delete(configPath);
+  } else {
+    if (gitConfigRemotesCache.has(configPath)) {
       gitConfigRemotesCache.delete(configPath);
-    } else {
-      if (gitConfigRemotesCache.has(configPath)) {
-        gitConfigRemotesCache.delete(configPath);
-      }
-      gitConfigRemotesCache.set(configPath, { stamp: fdStamp, parsed });
-      while (gitConfigRemotesCache.size > MAX_GIT_CONFIG_REMOTE_CACHE_ENTRIES) {
-        const oldest = gitConfigRemotesCache.keys().next().value;
-        if (oldest === undefined) break;
-        gitConfigRemotesCache.delete(oldest);
-      }
     }
-    return parsed;
-  } catch {
-    return undefined;
-  } finally {
-    await fh.close().catch(() => {});
+    gitConfigRemotesCache.set(configPath, { stamp: fdStamp, parsed });
+    while (gitConfigRemotesCache.size > MAX_GIT_CONFIG_REMOTE_CACHE_ENTRIES) {
+      const oldest = gitConfigRemotesCache.keys().next().value;
+      if (oldest === undefined) break;
+      gitConfigRemotesCache.delete(oldest);
+    }
   }
+  return parsed;
 }
 
 /**

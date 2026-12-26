@@ -708,7 +708,13 @@ test('supports inline review-thread reply, resolve/unresolve, and emoji reaction
     String(testInfo.project.use.baseURL),
     { width: 1440, height: 900 },
   );
-  await openPrFromChat(page);
+  await page.evaluate((prUrl) => {
+    window.dispatchEvent(
+      new CustomEvent('qwen:open-pr-panel', {
+        detail: { prNumber: 21419, prUrl },
+      }),
+    );
+  }, PR_URL);
   const panel = page.getByTestId('pr-panel-view');
   await expect(panel).toBeVisible();
 
@@ -747,9 +753,6 @@ test('supports inline review-thread reply, resolve/unresolve, and emoji reaction
   await panel.getByTestId('pr-review-thread-reply-submit-rt-1').click();
   await expect(panel).toContainText('Added assertion in latest commit.');
   expect(hits.threadRepliesPost).toHaveLength(1);
-  expect(hits.threadRepliesPost[0]?.url).toContain(
-    'repo=github.com%2FQwenLM%2Fqwen-code',
-  );
 
   // Resolve thread rt-1, then unresolve it.
   await panel.getByTestId('pr-review-thread-resolve-rt-1').click();
@@ -769,6 +772,13 @@ test('supports inline review-thread reply, resolve/unresolve, and emoji reaction
     { resolved: true },
     { resolved: false },
   ]);
+  for (const hit of [
+    ...hits.threadRepliesPost,
+    ...hits.threadResolutionPost,
+    ...hits.reactionsPost,
+  ]) {
+    expect(hit.url).toContain('repo=github.com%2FQwenLM%2Fqwen-code');
+  }
 
   // Leave an unsubmitted inline reply draft open before the layout switch.
   await panel.getByTestId('pr-review-thread-reply-open-rt-1').click();

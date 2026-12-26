@@ -134,10 +134,7 @@ function mount(
 }
 const byId = <T extends HTMLElement = HTMLElement>(id: string) =>
   container.querySelector<T>(`[data-testid="${id}"]`);
-const unmount = () => {
-  act(() => root.unmount());
-  container.remove();
-};
+const unmount = () => (act(() => root.unmount()), container.remove());
 const expectIds = (hidden: boolean, ...ids: string[]) => {
   for (const id of ids) expect(Boolean(byId(id))).toBe(!hidden);
 };
@@ -151,6 +148,7 @@ const clickId = async (id: string) => {
   await act(async () => byId(id)!.click());
   await flush();
 };
+const mountFlushed = (p?: Partial<PrPanelViewProps>) => (mount(p), flush());
 const setDraft = (value: string) =>
   act(() =>
     setControlValue(
@@ -187,8 +185,7 @@ describe('PrPanelView', () => {
     workspaceGitHubPullRequestFiles.mockResolvedValue(
       makeSampleFilesPayload({ hiddenCount: 5 }),
     );
-    mount({ onMetadataLoaded, onAddToChatText });
-    await flush();
+    await mountFlushed({ onMetadataLoaded, onAddToChatText });
     expect(workspaceGitHubPullRequestFiles).not.toHaveBeenCalled();
     expect(onMetadataLoaded).toHaveBeenCalledWith({
       title: 'feat(web-shell): right-panel PR view',
@@ -250,8 +247,7 @@ describe('PrPanelView', () => {
       configurable: true,
     });
     workspaceJsonRequest.mockResolvedValue(makeSampleDecisionResponse());
-    mount({ onAddToChatText });
-    await flush();
+    await mountFlushed({ onAddToChatText });
     expect(byId('pr-panel-checks-list')).toBeNull();
     act(() => byId('pr-panel-checks-toggle')!.click());
     const rows = container.querySelectorAll(
@@ -419,13 +415,11 @@ describe('PrPanelView', () => {
       createComment: vi.fn(),
       draftStore,
     };
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     const input = byId<HTMLTextAreaElement>('pr-discussion-composer-input')!;
     act(() => setControlValue(input, 'persisted draft'));
     unmount();
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     expect(
       byId<HTMLTextAreaElement>('pr-discussion-composer-input')?.value,
     ).toBe('persisted draft');
@@ -442,13 +436,11 @@ describe('PrPanelView', () => {
       createComment: vi.fn(),
       draftStore,
     };
-    mount({ ...props, workspaceCwd: '/repo-a' });
-    await flush();
+    await mountFlushed({ ...props, workspaceCwd: '/repo-a' });
     const input = byId<HTMLTextAreaElement>('pr-discussion-composer-input')!;
     act(() => setControlValue(input, 'draft from workspace A'));
     unmount();
-    mount({ ...props, workspaceCwd: '/repo-b' });
-    await flush();
+    await mountFlushed({ ...props, workspaceCwd: '/repo-b' });
     expect(
       byId<HTMLTextAreaElement>('pr-discussion-composer-input')?.value,
     ).toBe('');
@@ -472,19 +464,16 @@ describe('PrPanelView', () => {
       createComment: vi.fn(),
       draftStore,
     };
-    mount({ ...baseProps, repo: 'OrgA/RepoA', prUrl: urlA });
-    await flush();
+    await mountFlushed({ ...baseProps, repo: 'OrgA/RepoA', prUrl: urlA });
     const input = byId<HTMLTextAreaElement>('pr-discussion-composer-input')!;
     act(() => setControlValue(input, 'Repo A draft'));
     unmount();
-    mount({ ...baseProps, repo: 'OrgB/RepoB', prUrl: urlB });
-    await flush();
+    await mountFlushed({ ...baseProps, repo: 'OrgB/RepoB', prUrl: urlB });
     expect(
       byId<HTMLTextAreaElement>('pr-discussion-composer-input')?.value,
     ).toBe('');
     unmount();
-    mount({ ...baseProps, repo: 'OrgA/RepoA', prUrl: urlA });
-    await flush();
+    await mountFlushed({ ...baseProps, repo: 'OrgA/RepoA', prUrl: urlA });
     expect(
       byId<HTMLTextAreaElement>('pr-discussion-composer-input')?.value,
     ).toBe('Repo A draft');
@@ -504,8 +493,7 @@ describe('PrPanelView', () => {
       replyToReviewThread,
       draftStore,
     };
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     await clickId('pr-review-thread-reply-open-rt-1');
     const input = byId<HTMLTextAreaElement>(
       'pr-review-thread-reply-input-rt-1',
@@ -518,8 +506,7 @@ describe('PrPanelView', () => {
       byId<HTMLTextAreaElement>('pr-review-thread-reply-input-rt-1')?.disabled,
     ).toBe(true);
     unmount();
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     const inputAfter = byId<HTMLTextAreaElement>(
       'pr-review-thread-reply-input-rt-1',
     )!;
@@ -560,15 +547,13 @@ describe('PrPanelView', () => {
       createComment,
       draftStore,
     };
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     const input = byId<HTMLTextAreaElement>('pr-discussion-composer-input')!;
     act(() => setControlValue(input, 'comment across layout'));
     await act(async () => byId('pr-discussion-composer-submit')!.click());
     expect(createComment).toHaveBeenCalledTimes(1);
     unmount();
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     expect(
       byId<HTMLTextAreaElement>('pr-discussion-composer-input')?.value,
     ).toBe('comment across layout');
@@ -602,8 +587,7 @@ describe('PrPanelView', () => {
       replyToReviewThread,
       draftStore,
     };
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     await clickId('pr-review-thread-reply-open-rt-1');
     const input = byId<HTMLTextAreaElement>(
       'pr-review-thread-reply-input-rt-1',
@@ -611,8 +595,7 @@ describe('PrPanelView', () => {
     act(() => setControlValue(input, 'reply kept after failure'));
     await act(async () => byId('pr-review-thread-reply-submit-rt-1')!.click());
     unmount();
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     await act(async () => {
       rejectReply(new Error('Reply failed after layout switch'));
       await Promise.resolve();
@@ -641,13 +624,11 @@ describe('PrPanelView', () => {
       setReviewThreadResolution,
       draftStore,
     };
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     await act(async () => byId('pr-review-thread-resolve-rt-1')!.click());
     expect(setReviewThreadResolution.mock.calls[0]?.[2]).toBe('org/repo');
     unmount();
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     const pendingResolve = byId<HTMLButtonElement>(
       'pr-review-thread-resolve-rt-1',
     )!;
@@ -706,13 +687,11 @@ describe('PrPanelView', () => {
       toggleReaction,
       draftStore,
     };
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     await act(async () => byId('pr-reaction-pill-IC_NEW-THUMBS_UP')!.click());
     expect(toggleReaction.mock.calls[0]?.[3]).toBe('org/repo');
     unmount();
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     const pendingPill = byId<HTMLButtonElement>(
       'pr-reaction-pill-IC_NEW-THUMBS_UP',
     )!;
@@ -740,8 +719,7 @@ describe('PrPanelView', () => {
     // A failed reaction after another layout switch surfaces its error.
     await act(async () => byId('pr-reaction-pill-IC_NEW-THUMBS_UP')!.click());
     unmount();
-    mount(props);
-    await flush();
+    await mountFlushed(props);
     await act(async () => {
       second.reject(new Error('Reaction timeout'));
       await Promise.resolve();
@@ -802,8 +780,7 @@ describe('PrPanelView', () => {
           commentsBeforeCursor: undefined,
         }),
       );
-    mount({ discussionSupported: true, fetchDiscussion });
-    await flush();
+    await mountFlushed({ discussionSupported: true, fetchDiscussion });
     await clickId('pr-discussion-load-older');
     const renderedIds = Array.from(
       container.querySelectorAll('[data-testid^="pr-discussion-comment-"]'),
@@ -862,8 +839,7 @@ describe('PrPanelView', () => {
           commentsBeforeCursor: undefined,
         }),
       );
-    mount({ discussionSupported: true, fetchDiscussion });
-    await flush();
+    await mountFlushed({ discussionSupported: true, fetchDiscussion });
     expect(fetchDiscussion).toHaveBeenCalledTimes(1);
     await act(async () => byId('pr-discussion-load-older')!.click());
     expect(fetchDiscussion).toHaveBeenCalledTimes(2);
@@ -969,8 +945,7 @@ describe('PrPanelView', () => {
           ],
         }),
       );
-    mount();
-    await flush();
+    await mountFlushed();
     await clickId('pr-panel-tab-changes');
     expect(workspaceGitHubPullRequestFiles).toHaveBeenCalledTimes(1);
     await clickId('pr-panel-tab-summary');
@@ -1058,8 +1033,7 @@ describe('PrPanelView', () => {
       .mockReturnValueOnce(sharedReadA)
       .mockReturnValueOnce(sharedReadA)
       .mockResolvedValueOnce(payloadB);
-    mount();
-    await flush();
+    await mountFlushed();
     await clickId('pr-panel-tab-changes');
     expect(workspaceGitHubPullRequestFiles).toHaveBeenCalledTimes(1);
     await clickId('pr-panel-tab-summary');
@@ -1124,8 +1098,7 @@ describe('PrPanelView', () => {
         ],
       }),
     );
-    mount();
-    await flush();
+    await mountFlushed();
     expectIds(false, 'pr-panel-review-btn', 'pr-panel-merge-btn');
     await clickId('pr-panel-tab-changes');
     expect(workspaceGitHubPullRequestFiles).toHaveBeenCalledTimes(2);
@@ -1234,8 +1207,7 @@ describe('PrPanelView', () => {
         isDraft: false,
       })
       .mockResolvedValueOnce(decisionB());
-    mount({ repo: undefined });
-    await flush();
+    await mountFlushed({ repo: undefined });
     await act(async () =>
       byId('pr-panel-labels')!.querySelector('button')!.click(),
     );
@@ -1283,8 +1255,7 @@ describe('PrPanelView', () => {
     workspaceJsonRequest.mockResolvedValue(
       makeSampleDecisionResponse({}, { state: 'draft', isDraft: true }),
     );
-    mount();
-    await flush();
+    await mountFlushed();
     expect(byId('pr-panel-merge-btn')).toBeNull();
     expect(byId('pr-panel-mark-ready-btn')).not.toBeNull();
     workspaceJsonRequest.mockResolvedValue(
@@ -1436,8 +1407,7 @@ describe('PrPanelView', () => {
         failedRuns: [],
       })
       .mockResolvedValueOnce(makeSampleDecisionResponse());
-    mount();
-    await flush();
+    await mountFlushed();
     expect(byId('pr-discussion-body')?.textContent).toContain(
       'Summary excerpt from decision.',
     );
@@ -1602,8 +1572,7 @@ describe('PrPanelView', () => {
     workspaceJsonRequest
       .mockResolvedValueOnce(makeSampleDecisionResponse())
       .mockReturnValueOnce(decision.promise);
-    mount({ discussionSupported: true, fetchDiscussion });
-    await flush();
+    await mountFlushed({ discussionSupported: true, fetchDiscussion });
     await clickId('pr-panel-tab-changes');
     expect(byId('pr-panel-files-list')?.textContent).toContain('only-A.ts');
     await clickId('pr-panel-tab-summary');

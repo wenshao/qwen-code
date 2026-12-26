@@ -688,15 +688,17 @@ describe('workspace GitHub PR list and files SWR + ETag/304', () => {
       ]).toEqual([false, false, true]);
     });
   });
-  it('changes hidden-config scope across includeIf branch conditions', async () => {
+  it('changes hidden-config scope across includeIf, gitdir, and global config inputs', async () => {
     await withTempDir('pr-scope-includeif-', async (dir) => {
-      const scope = () => resolveWorkspacePrRepositoryScope(dir, undefined, {});
+      const scope = (
+        target = dir,
+        env: Record<string, string | undefined> = {},
+      ) => resolveWorkspacePrRepositoryScope(target, undefined, env);
       const sameRepo = repositoryScopeResolvesSameRepo;
       writeGitConfig(dir, '[includeIf "onbranch:main"]\n\tpath = main.inc\n');
-      const head = path.join(dir, '.git', 'HEAD');
-      fs.writeFileSync(head, 'ref: refs/heads/main\n');
+      fs.writeFileSync(`${dir}/.git/HEAD`, 'ref: refs/heads/main\n');
       const mainScope = await scope();
-      fs.writeFileSync(head, 'ref: refs/heads/release\n');
+      fs.writeFileSync(`${dir}/.git/HEAD`, 'ref: refs/heads/release\n');
       const releaseScope = await scope();
       expect(await repositoryScopeStillCurrent(dir, mainScope, {})).toBe(false);
       expect(sameRepo(mainScope, releaseScope)).toBe(false);
@@ -706,6 +708,23 @@ describe('workspace GitHub PR list and files SWR + ETag/304', () => {
       expect(randomA).not.toBe(randomB);
       expect(await repositoryScopeStillCurrent(dir, randomA, {})).toBe(true);
       expect(sameRepo(randomA, randomB)).toBe(true);
+      const gitdirCfg = '[includeIf "gitdir:/"]\n\tpath = gitdir.inc\n';
+      for (const name of ['a', 'b']) {
+        writeGitConfig(`${dir}/${name}`, gitdirCfg);
+        fs.writeFileSync(`${dir}/${name}/.git/HEAD`, 'ref: refs/heads/main\n');
+      }
+      fs.symlinkSync(`${dir}/a`, `${dir}/link`);
+      const linkScope = await scope(`${dir}/link`);
+      fs.unlinkSync(`${dir}/link`);
+      fs.symlinkSync(`${dir}/b`, `${dir}/link`);
+      expect(await scope(`${dir}/link`)).not.toBe(linkScope);
+      const home = `${dir}/home`;
+      fs.mkdirSync(home);
+      fs.writeFileSync(`${home}/.gitconfig`, '[include]\n\tpath = x\n');
+      fs.writeFileSync(`${home}/x`, '[url "a"]\n\tinsteadOf = y\n');
+      const withGlobal = await scope(`${dir}/a`, { HOME: home });
+      fs.writeFileSync(`${home}/x`, '[url "b"]\n\tinsteadOf = y\n');
+      expect(await scope(`${dir}/a`, { HOME: home })).not.toBe(withGlobal);
     });
   });
   it('skips viewed enrichment when its in-flight files entry was invalidated', async () => {
