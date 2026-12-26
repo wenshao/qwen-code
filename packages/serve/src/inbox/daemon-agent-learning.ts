@@ -45,6 +45,7 @@ import {
   createInboxExperienceStore,
   type InboxExperienceEntry,
 } from './experience-store.js';
+import { createInboxKnowledgePreferenceStore } from './knowledge-preference-store.js';
 import { createInboxManageAgent } from './manage-agent.js';
 import {
   createInboxPolicyProposalService,
@@ -308,6 +309,10 @@ export function createDaemonInboxLearning(
       rollback: withReconcile(proposalService.rollback),
     };
     const manageAgent = createInboxManageAgent({
+      knowledgeStore: createInboxKnowledgePreferenceStore({
+        file: `${auditFilePath}.knowledge.json`,
+        canAccess: (id) => readLearning().enabled && isAuthorized(id),
+      }),
       isWorkspaceVisible: isAuthorized,
       settingsService: settingsForMutations,
       caseStore: deps.caseStore,
@@ -364,8 +369,7 @@ export function createDaemonInboxLearning(
     registerInboxAgentManageRoutes(app, {
       ...gates,
       service: {
-        previewKnowledge: manageAgent.previewKnowledge,
-        manage: manageAgent.manage,
+        ...manageAgent,
         apply: withReconcile(manageAgent.apply),
       },
     });
