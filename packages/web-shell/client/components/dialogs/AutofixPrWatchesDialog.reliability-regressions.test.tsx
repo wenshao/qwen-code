@@ -737,7 +737,7 @@ describe('AutofixPrWatchesDialog reliability regressions', () => {
     ).not.toBeNull();
   });
 
-  it('ignores disabled verify tasks and keeps the empty state', async () => {
+  it('keeps hand-disabled active verify tasks visible for unlinking without active controls', async () => {
     const disabled = makeTask({
       id: 'verify-off',
       sessionId: 'sess-off',
@@ -756,12 +756,22 @@ describe('AutofixPrWatchesDialog reliability regressions', () => {
       ['', { available: true, root: '/repo', watches: [] }],
     ]);
     await renderDialog(makeCtx(lists));
+    const card = container.querySelector(
+      '[data-testid="pr-verify-lifecycle-standalone"]',
+    );
+    expect(card).not.toBeNull();
+    expect(card?.textContent).toContain('Disabled');
+    expect(buttonLabels(card as HTMLElement)).toContain('Disable and unlink');
+    expect(buttonLabels(card as HTMLElement)).not.toContain('Pause task');
+    expect(buttonLabels(card as HTMLElement)).not.toContain('Resume task');
     expect(
-      container.querySelector('[data-testid="pr-verify-lifecycle-standalone"]'),
-    ).toBeNull();
+      Array.from(card!.querySelectorAll('button')).find(
+        (button) => button.textContent === 'Open session',
+      )?.disabled,
+    ).toBe(true);
     expect(
       container.querySelector('[data-testid="autofix-pr-empty-message"]'),
-    ).not.toBeNull();
+    ).toBeNull();
   });
 
   it('recognizes a sibling task as owner when its listing failed and hides the external-owner label', async () => {

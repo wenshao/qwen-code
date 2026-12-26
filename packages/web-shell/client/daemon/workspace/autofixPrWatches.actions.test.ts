@@ -172,6 +172,14 @@ describe('autofix-pr watch workspace actions', () => {
             workspaceId: 'ws-nogit',
             cwd: '/plain',
             available: false,
+            reason: 'not-a-repository',
+          },
+          {
+            workspace: 'ws-bad-reason',
+            workspaceId: 'ws-bad-reason',
+            cwd: '/broken',
+            available: false,
+            reason: 'git-enumeration-failed',
           },
           {
             workspace: 'ws-untrusted',
@@ -192,6 +200,7 @@ describe('autofix-pr watch workspace actions', () => {
       'ws-main',
       'ws-wt',
       'ws-nogit',
+      'ws-bad-reason',
       'ws-untrusted',
     ]);
 
@@ -201,7 +210,13 @@ describe('autofix-pr watch workspace actions', () => {
     expect(init.method).toBe('POST');
     expect(new Headers(init.headers).get('authorization')).toBe('Bearer tok');
     expect(JSON.parse(String(init.body))).toEqual({
-      workspaces: ['ws-main', 'ws-wt', 'ws-nogit', 'ws-untrusted'],
+      workspaces: [
+        'ws-main',
+        'ws-wt',
+        'ws-nogit',
+        'ws-bad-reason',
+        'ws-untrusted',
+      ],
     });
 
     const mainEntry = result.get('ws-main');
@@ -219,6 +234,14 @@ describe('autofix-pr watch workspace actions', () => {
       });
     }
     expect(result.get('ws-nogit')).toEqual({
+      ok: true,
+      list: {
+        available: false,
+        reason: 'not-a-repository',
+        watches: [],
+      },
+    });
+    expect(result.get('ws-bad-reason')).toEqual({
       ok: true,
       list: { available: false, watches: [] },
     });

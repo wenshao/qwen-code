@@ -310,6 +310,13 @@ describe('AutofixPrWatchesDialog reliability ownership', () => {
     expect(
       watchRow.querySelector('[data-testid="autofix-pr-owner-unknown"]'),
     ).toBeNull();
+    const pendingHint = watchRow.querySelector(
+      '[data-testid="autofix-pr-owner-pending"]',
+    );
+    expect(pendingHint).not.toBeNull();
+    expect(pendingHint?.textContent).toContain(
+      'Checking scheduled tasks to confirm session ownership',
+    );
     expect(buttonLabels(watchRow)).not.toContain('Stop watch');
   });
 

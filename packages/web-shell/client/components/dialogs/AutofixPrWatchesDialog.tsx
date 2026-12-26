@@ -1701,6 +1701,15 @@ export function AutofixPrWatchesDialog({
                 {reliabilityText.ownerUnknown}
               </div>
             )}
+            {ownerPending && (
+              <div
+                role="status"
+                className={styles.hint}
+                data-testid="autofix-pr-owner-pending"
+              >
+                {reliabilityText.ownerPending}
+              </div>
+            )}
             {!row.owner &&
               !ownerUnknown &&
               !ownerPending &&

@@ -2505,6 +2505,7 @@ export const ZH: Messages = {
   'prLinks.state.paused': '已暂停',
   'prLinks.state.closed': '已关闭',
   'prLinks.state.merged': '已合并',
+  'prLinks.state.disabled': '已禁用',
   'autofixPrWatches.rowKind': '自动修复',
   'autofixPrWatches.empty':
     '还没有 /autofix-pr 监视。在会话里运行 /autofix-pr <PR> 即可开始。',

@@ -323,7 +323,9 @@ async function setupReliabilityScenario(
       url.pathname === '/pr-links' ||
       /^\/workspaces\/[^/]+\/pr-links$/.test(url.pathname),
     async (route) => {
-      const isSecond = route.request().url().includes('/workspaces/ws-second/');
+      const isSecond = decodeURIComponent(route.request().url()).includes(
+        cwdSecond,
+      );
       return route.fulfill({
         status: 200,
         json: {
@@ -413,13 +415,19 @@ test('protects unknown ownership on task error, recovers via coordinated refresh
   await expect(standalone).toHaveCount(1);
   await expect(standalone).toContainText('acme-billing');
   await expect(standalone).not.toContainText('/workspace/acme-billing');
+  await expect(row501).not.toContainText('/workspace/acme-billing');
 
   // 4. Filter Unwatched hides redundant second filter row and opens catalog-only PR #502 session.
   await page.getByTestId('watch-fleet-filter-unwatched').click();
   const row502 = page.locator('[data-pr-key="github.com/acme/widgets#502"]');
   await expect(row502).toBeVisible();
   await row502.getByTestId('watch-compact-toggle').click();
-  await expect(row502.getByTestId('watch-catalog-open-session')).toBeVisible();
+  const catalogOpenSession = row502.getByTestId('watch-catalog-open-session');
+  await expect(catalogOpenSession).toBeVisible();
+  await expect(catalogOpenSession).toHaveAttribute(
+    'aria-label',
+    'Open session github.com/acme/widgets#502',
+  );
 
   await page.getByTestId('watch-fleet-filter-all').click();
   await assertNoHorizontalOverflow(page);

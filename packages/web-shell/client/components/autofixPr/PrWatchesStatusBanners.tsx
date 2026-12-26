@@ -114,7 +114,7 @@ export function PrWatchesStatusBanners({
         </div>
       )}
       {unavailableReason && (
-        <div className={styles.empty}>
+        <div role="status" className={styles.empty}>
           <p
             className={styles.emptyMessage}
             data-testid="autofix-pr-unavailable-message"

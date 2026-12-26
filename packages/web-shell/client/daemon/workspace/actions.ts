@@ -1573,6 +1573,7 @@ export function createDaemonWorkspaceActions({
             workspace?: unknown;
             available?: unknown;
             cloneKey?: unknown;
+            reason?: unknown;
             error?: { message?: unknown };
           }>;
         };
@@ -1623,7 +1624,13 @@ export function createDaemonWorkspaceActions({
           if (member.available === false) {
             out.set(member.workspace, {
               ok: true,
-              list: { available: false, watches: [] },
+              list: {
+                available: false,
+                ...(member.reason === 'not-a-repository'
+                  ? { reason: 'not-a-repository' as const }
+                  : {}),
+                watches: [],
+              },
             });
             continue;
           }

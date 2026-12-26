@@ -46,6 +46,7 @@ import { I18nProvider } from '../../i18n';
 import { ZH } from '../../i18n-zh-cn';
 import { loadSessionCatalogOnce } from '../../session-catalog/session-catalog-store';
 import { indexAutofixPrWatches } from '../../utils/autofixPrWatches';
+import { WATCH_FIX_ROUND_MESSAGES } from '../watch-fix-round-messages';
 import {
   AutofixPrContext,
   type AutofixPrContextValue,
@@ -55,12 +56,36 @@ import { watchDiagnostics } from '../autofixPr/watch-diagnostics-i18n';
 import { watchRefresh } from '../autofixPr/watch-refresh-i18n';
 import { watchReliability } from '../autofixPr/watch-reliability-i18n';
 import {
+  EVENT_INBOX_MESSAGES_ZH,
+  EVENT_INBOX_MESSAGES_ZH_TW,
+} from '../event-inbox/event-inbox-messages';
+import { AUTOFIX_PR_TOOL_MESSAGES } from '../messages/autofix-pr-tool-messages';
+import {
   partitionVerifyLifecycleItems,
   stripHostFromCanonicalPrKey,
 } from '../autofixPr/pr-watch-lifecycle';
 import { AutofixPrWatchesDialog } from './AutofixPrWatchesDialog';
 
 const NOW = '2026-12-26T00:00:00Z';
+
+function zhSample(key: string): string {
+  const value = ZH[key];
+  expect(typeof value).toBe('string');
+  return String(value);
+}
+
+function collectMessageStrings(value: unknown, out: string[] = []): string[] {
+  if (typeof value === 'string') {
+    out.push(value);
+  } else if (typeof value === 'function') {
+    out.push(Function.prototype.toString.call(value));
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectMessageStrings(item, out);
+  } else if (value && typeof value === 'object') {
+    for (const item of Object.values(value)) collectMessageStrings(item, out);
+  }
+  return out;
+}
 
 function makeWorkspace(
   id: string,
@@ -786,6 +811,7 @@ describe('AutofixPrWatchesDialog reliability and UX improvements', () => {
     expect(unavailable?.textContent).toContain(
       watchReliability.en.unavailableNotGit,
     );
+    expect(unavailable?.closest('[role="status"]')).not.toBeNull();
     expect(
       container.querySelector('[data-testid="autofix-pr-empty-message"]'),
     ).toBeNull();
@@ -811,12 +837,7 @@ describe('AutofixPrWatchesDialog reliability and UX improvements', () => {
     ).toBeNull();
   });
 
-  it('uses consistent zh-CN terminology ("监视") across refresh, diagnostics, reliability, and health labels', () => {
-    const zhSample = (key: string) => {
-      const value = ZH[key];
-      expect(typeof value).toBe('string');
-      return String(value);
-    };
+  it('uses consistent zh-CN terminology ("监视") across PR Watches, transcript, tool, and event-inbox strings', () => {
     const samples = [
       zhSample('autofixPrWatches.title'),
       zhSample('autofixPrWatches.description'),
@@ -827,21 +848,30 @@ describe('AutofixPrWatchesDialog reliability and UX improvements', () => {
       ...Object.values(watchRefresh['zh-CN']),
       ...Object.values(watchDiagnostics['zh-CN']),
       ...Object.values(watchReliability['zh-CN']),
+      ...collectMessageStrings(AUTOFIX_PR_TOOL_MESSAGES['zh-CN']),
+      ...collectMessageStrings(WATCH_FIX_ROUND_MESSAGES['zh-CN']),
+      ...collectMessageStrings(EVENT_INBOX_MESSAGES_ZH),
     ];
     for (const text of samples) {
       expect(text).not.toContain('看守');
       expect(text).not.toContain('监听');
+    }
+    const traditionalSamples = [
+      ...Object.values(watchRefresh['zh-TW']),
+      ...Object.values(watchDiagnostics['zh-TW']),
+      ...Object.values(watchReliability['zh-TW']),
+      ...collectMessageStrings(AUTOFIX_PR_TOOL_MESSAGES['zh-TW']),
+      ...collectMessageStrings(WATCH_FIX_ROUND_MESSAGES['zh-TW']),
+      ...collectMessageStrings(EVENT_INBOX_MESSAGES_ZH_TW),
+    ];
+    for (const text of traditionalSamples) {
+      expect(text).not.toContain('看守');
     }
     expect(watchDiagnostics['zh-CN'].summaryPrefix).toBe('监视诊断：');
     expect(watchRefresh['zh-CN'].refreshAria).toBe('刷新 PR 监视列表');
   });
 
   it('rejects a missing zh-CN sample key instead of scanning the string "undefined"', () => {
-    const zhSample = (key: string) => {
-      const value = ZH[key];
-      expect(typeof value).toBe('string');
-      return String(value);
-    };
     expect(() => zhSample('autofixPrWatches.missingKey')).toThrow();
   });
 });

@@ -66,15 +66,6 @@ export function collectVerifyLifecycleItems(
     const workspaceCwd = operable[index]?.cwd;
     for (const task of wsTasks) {
       if (task.lifecycle?.role !== 'verify') continue;
-      // Pause/closed/merged disable the task while keeping their Stop controls.
-      if (
-        task.enabled === false &&
-        task.lifecycle.state !== 'paused' &&
-        task.lifecycle.state !== 'closed' &&
-        task.lifecycle.state !== 'merged'
-      ) {
-        continue;
-      }
       const repoPrKey = `${task.lifecycle.repo.toLowerCase()}#${task.lifecycle.pr}`;
       let fullPrKey: string | undefined;
       if (task.sessionId) {

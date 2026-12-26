@@ -39,8 +39,14 @@ export function PrLifecycleControls({
   };
   const roleLabel =
     link.role === 'verify' ? t('prLinks.role.verify') : t('prLinks.role.fix');
-  const stateLabel =
-    link.state === 'active'
+  const handDisabled =
+    task.enabled === false &&
+    link.state !== 'paused' &&
+    link.state !== 'closed' &&
+    link.state !== 'merged';
+  const stateLabel = handDisabled
+    ? t('prLinks.state.disabled')
+    : link.state === 'active'
       ? t('prLinks.state.active')
       : link.state === 'paused'
         ? t('prLinks.state.paused')
@@ -86,8 +92,8 @@ export function PrLifecycleControls({
       <span className="min-w-0 break-words">
         {roleLabel} · {link.repo}#{link.pr} · {task.id} {stateLabel}
       </span>
-      {!link.state && button('link')}
-      {link.state === 'active' && button('pause')}
+      {!link.state && !handDisabled && button('link')}
+      {link.state === 'active' && !handDisabled && button('pause')}
       {link.state === 'paused' && button('resume')}
       {link.state && button('stop')}
       {onOpenSession && (
@@ -96,6 +102,7 @@ export function PrLifecycleControls({
           size="sm"
           variant="outline"
           className="min-h-8 pointer-coarse:min-h-11"
+          disabled={busy || handDisabled}
           aria-label={`${t('autofixPrWatches.openSession')} ${task.id}`}
           onClick={onOpenSession}
         >

@@ -553,6 +553,7 @@ export function WatchCompactRow(props: WatchCompactRowProps) {
                   size="sm"
                   variant="outline"
                   className="min-h-8 pointer-coarse:min-h-11"
+                  aria-label={`${t('autofixPrWatches.openSession')} ${prKey}`}
                   onClick={props.onOpenSession}
                   data-testid="watch-catalog-open-session"
                 >
