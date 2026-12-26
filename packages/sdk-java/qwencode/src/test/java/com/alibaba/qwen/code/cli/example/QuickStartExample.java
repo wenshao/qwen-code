@@ -3,7 +3,7 @@ package com.alibaba.qwen.code.cli.example;
 import com.alibaba.qwen.code.cli.QwenCodeCli;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.TextAssistantContent;
-import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ThingkingAssistantContent;
+import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ThinkingAssistantContent;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ToolResultAssistantContent;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ToolUseAssistantContent;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantUsage;
@@ -59,7 +59,7 @@ public class QuickStartExample {
                     .setIncludePartialMessages(true)
                     .setTurnTimeout(new Timeout(120L, TimeUnit.SECONDS))
                     .setMessageTimeout(new Timeout(90L, TimeUnit.SECONDS))
-                    .setAllowedTools(Arrays.asList("read_file", "write_file", "list_directory"));
+                    .setAllowedTools(Arrays.asList("read_file", "write_file", "glob"));
 
         List<String> result = QwenCodeCli.simpleQuery("who are you, what are your capabilities?", options);
         result.forEach(logger::info);
@@ -78,8 +78,8 @@ public class QuickStartExample {
                     }
 
                     @Override
-                    public void onThinking(Session session, ThingkingAssistantContent thingkingAssistantContent) {
-                        logger.info("Thinking content received: {}", thingkingAssistantContent.getThinking());
+                    public void onThinking(Session session, ThinkingAssistantContent thinkingAssistantContent) {
+                        logger.info("Thinking content received: {}", thinkingAssistantContent.getThinking());
                     }
 
                     @Override

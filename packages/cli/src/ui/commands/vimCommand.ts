@@ -14,6 +14,8 @@ export const vimCommand: SlashCommand = {
     return t('toggle vim mode on/off');
   },
   kind: CommandKind.BUILT_IN,
+  supportedModes: ['interactive'] as const,
+  canRunDuringStreaming: true,
   action: async (context, _args) => {
     const newVimState = await context.ui.toggleVimEnabled();
 

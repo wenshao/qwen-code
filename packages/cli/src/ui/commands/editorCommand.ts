@@ -17,6 +17,8 @@ export const editorCommand: SlashCommand = {
     return t('set external editor preference');
   },
   kind: CommandKind.BUILT_IN,
+  supportedModes: ['interactive'] as const,
+  canRunDuringStreaming: true,
   action: (): OpenDialogActionReturn => ({
     type: 'dialog',
     dialog: 'editor',

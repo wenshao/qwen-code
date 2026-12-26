@@ -126,6 +126,29 @@ function pruneBundledRipgrep() {
   );
 }
 
+function pruneBundledOpenTui() {
+  if (process.env.UNIVERSAL_BUILD === 'true' || !process.env.VSCODE_TARGET) {
+    return;
+  }
+  const expected = getExpectedRipgrepDirName();
+  if (!expected) return;
+  const [arch, platform] = expected.split('-');
+  const scope = path.join(bundledCliDir, 'opentui-assets', '@opentui');
+  if (!fs.existsSync(scope)) return;
+  for (const entry of fs.readdirSync(scope, { withFileTypes: true })) {
+    if (
+      entry.isDirectory() &&
+      entry.name.startsWith('core-') &&
+      entry.name !== `core-${platform}-${arch}`
+    ) {
+      fs.rmSync(path.join(scope, entry.name), {
+        recursive: true,
+        force: true,
+      });
+    }
+  }
+}
+
 function removeSelfReferenceFromNodeModules() {
   if (process.platform !== 'win32') return;
 
@@ -178,21 +201,25 @@ function removeSelfReferenceFromNodeModules() {
 function main() {
   const npm = npmBin();
 
-  // Root bundling depends on built workspace outputs. Use the root build to
-  // ensure all required workspace dist/ artifacts exist.
-  console.log('[prepackage] Building repo...');
-  run(npm, ['--prefix', repoRoot, 'run', 'build'], { cwd: repoRoot });
-
+  // The CLI bundle is produced by esbuild directly from TypeScript source
+  // (entryPoint: packages/cli/index.ts), so a full tsc build is not needed.
+  // Calling `npm run build` here would trigger tsc --build a second time
+  // (after the initial `prepare` in npm ci) and fail with TS5055 when the
+  // version bump made source files diverge from the stale tsbuildinfo.
   console.log('[prepackage] Bundling root CLI...');
   run(npm, ['--prefix', repoRoot, 'run', 'bundle'], { cwd: repoRoot });
 
   console.log('[prepackage] Preparing root dist/ package metadata...');
-  run(npm, ['--prefix', repoRoot, 'run', 'prepare:package'], { cwd: repoRoot });
-
-  console.log('[prepackage] Preparing webui dist/ package metadata...');
   run(
     npm,
-    ['--prefix', path.join(repoRoot, 'packages', 'webui'), 'run', 'build'],
+    ['--prefix', repoRoot, 'run', 'prepare:package', '--', '--host-runtime'],
+    { cwd: repoRoot },
+  );
+
+  console.log('[prepackage] Preparing web-shell dist/ package metadata...');
+  run(
+    npm,
+    ['--prefix', path.join(repoRoot, 'packages', 'web-shell'), 'run', 'build'],
     { cwd: repoRoot },
   );
 
@@ -247,6 +274,7 @@ function main() {
 
   removeSelfReferenceFromNodeModules();
   pruneBundledRipgrep();
+  pruneBundledOpenTui();
 }
 
 main();

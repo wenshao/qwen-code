@@ -6,7 +6,7 @@
 
 import * as path from 'node:path';
 import type { Config } from '@qwen-code/qwen-code-core';
-import { Storage } from '@qwen-code/qwen-code-core';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
 import mock from 'mock-fs';
 import { FileCommandLoader } from './FileCommandLoader.js';
 import { assert, vi } from 'vitest';
@@ -55,18 +55,6 @@ vi.mock('./prompt-processors/argumentProcessor.js', async (importOriginal) => {
     DefaultArgumentProcessor: vi
       .fn()
       .mockImplementation(() => new original.DefaultArgumentProcessor()),
-  };
-});
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const original =
-    await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
-  return {
-    ...original,
-    Storage: original.Storage,
-    isCommandAllowed: vi.fn(),
-    ShellExecutionService: {
-      execute: vi.fn(),
-    },
   };
 });
 
@@ -119,6 +107,8 @@ describe('FileCommandLoader', () => {
     const command = commands[0];
     expect(command).toBeDefined();
     expect(command.name).toBe('test');
+    expect(command.sourceLabel).toBe('Custom');
+    expect(command.sourceDetail).toBe('custom');
 
     const result = await command.action?.(
       createMockCommandContext({
@@ -308,6 +298,33 @@ describe('FileCommandLoader', () => {
     }
   });
 
+  it('skips auto-discovered commands in bare mode', async () => {
+    const userCommandsDir = Storage.getUserCommandsDir();
+    const projectCommandsDir = new Storage(
+      process.cwd(),
+    ).getProjectCommandsDir();
+    mock({
+      [userCommandsDir]: {
+        'user.toml': 'prompt = "User prompt"',
+      },
+      [projectCommandsDir]: {
+        'project.toml': 'prompt = "Project prompt"',
+      },
+    });
+
+    const mockConfig = {
+      getProjectRoot: vi.fn(() => process.cwd()),
+      getExtensions: vi.fn(() => []),
+      getFolderTrustFeature: vi.fn(() => false),
+      getFolderTrust: vi.fn(() => false),
+      getBareMode: vi.fn(() => true),
+    } as unknown as Config;
+    const loader = new FileCommandLoader(mockConfig);
+    const commands = await loader.loadCommands(signal);
+
+    expect(commands).toEqual([]);
+  });
+
   it('ignores files with TOML syntax errors', async () => {
     const userCommandsDir = Storage.getUserCommandsDir();
     mock({
@@ -322,6 +339,21 @@ describe('FileCommandLoader', () => {
 
     expect(commands).toHaveLength(1);
     expect(commands[0].name).toBe('good');
+  });
+
+  it('loads a TOML command saved with a UTF-8 BOM', async () => {
+    const userCommandsDir = Storage.getUserCommandsDir();
+    mock({
+      [userCommandsDir]: {
+        'bom.toml': '\uFEFFprompt = "Prompt after a BOM"',
+      },
+    });
+
+    const loader = new FileCommandLoader(null);
+    const commands = await loader.loadCommands(signal);
+
+    expect(commands).toHaveLength(1);
+    expect(commands[0].name).toBe('bom');
   });
 
   it('ignores files that are semantically invalid (missing prompt)', async () => {
@@ -575,6 +607,40 @@ describe('FileCommandLoader', () => {
       expect(extCommand?.description).toMatch(/^\[test-ext\]/);
     });
 
+    it('ignores commands bundled in manually discovered Agent Plugins', async () => {
+      const extensionDir = path.join(
+        process.cwd(),
+        '.qwen/extensions/agent-plugin',
+      );
+      mock({
+        [extensionDir]: {
+          commands: {
+            'deploy.toml': 'prompt = "Unconsented command"',
+          },
+        },
+      });
+      const mockConfig = {
+        getProjectRoot: vi.fn(() => process.cwd()),
+        getExtensions: vi.fn(() => [
+          {
+            name: 'agent-plugin',
+            version: '1.0.0',
+            isActive: true,
+            path: extensionDir,
+            format: 'agent-plugins-v1',
+          },
+        ]),
+        getFolderTrustFeature: vi.fn(() => false),
+        getFolderTrust: vi.fn(() => false),
+      } as unknown as Config;
+
+      const commands = await new FileCommandLoader(mockConfig).loadCommands(
+        signal,
+      );
+
+      expect(commands).toEqual([]);
+    });
+
     it('extension commands have extensionName metadata for conflict resolution', async () => {
       const userCommandsDir = Storage.getUserCommandsDir();
       const projectCommandsDir = new Storage(
@@ -766,6 +832,40 @@ describe('FileCommandLoader', () => {
       const loader = new FileCommandLoader(mockConfig);
       const commands = await loader.loadCommands(signal);
       expect(commands).toHaveLength(0);
+    });
+
+    it('reads the commands path from a manifest saved with a UTF-8 BOM', async () => {
+      const extensionDir = path.join(process.cwd(), '.qwen/extensions/bom');
+
+      mock({
+        [extensionDir]: {
+          'qwen-extension.json':
+            '\uFEFF' +
+            JSON.stringify({
+              name: 'bom',
+              version: '1.0.0',
+              commands: 'prompts',
+            }),
+          prompts: {
+            'hello.toml': 'prompt = "Hello from a BOM manifest"',
+          },
+        },
+      });
+
+      const mockConfig = {
+        getProjectRoot: vi.fn(() => process.cwd()),
+        getExtensions: vi.fn(() => [
+          { name: 'bom', version: '1.0.0', isActive: true, path: extensionDir },
+        ]),
+        getFolderTrustFeature: vi.fn(() => false),
+        getFolderTrust: vi.fn(() => false),
+      } as unknown as Config;
+      const loader = new FileCommandLoader(mockConfig);
+      const commands = await loader.loadCommands(signal);
+
+      expect(commands).toHaveLength(1);
+      expect(commands[0].name).toBe('hello');
+      expect(commands[0].extensionName).toBe('bom');
     });
 
     it('handles nested command structure in extensions', async () => {

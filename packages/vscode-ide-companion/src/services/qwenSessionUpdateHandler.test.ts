@@ -20,12 +20,95 @@ describe('QwenSessionUpdateHandler', () => {
       onThoughtChunk: vi.fn(),
       onToolCall: vi.fn(),
       onPlan: vi.fn(),
+      onMessage: vi.fn(),
       onModeChanged: vi.fn(),
       onModelChanged: vi.fn(),
       onUsageUpdate: vi.fn(),
       onAvailableCommands: vi.fn(),
     };
     handler = new QwenSessionUpdateHandler(mockCallbacks);
+  });
+
+  it.each(['started', 'ended', 'unknown'])(
+    'ignores lifecycle-only %s metadata without empty usage updates',
+    (phase) => {
+      handler.handleSessionUpdate({
+        sessionId: 'test-session',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '' },
+          _meta: {
+            executionLifecycle: { v: phase === 'unknown' ? 99 : 1, phase },
+          },
+        },
+      } as unknown as SessionNotification);
+      expect(mockCallbacks.onUsageUpdate).not.toHaveBeenCalled();
+      expect(mockCallbacks.onStreamChunk).not.toHaveBeenCalled();
+      expect(mockCallbacks.onMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['started', 'ended', 'unknown'])(
+    'ignores metadata-only tool lifecycle %s without callbacks',
+    (phase) => {
+      handler.handleSessionUpdate({
+        sessionId: 'test-session',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call',
+          _meta: {
+            toolLifecycle: {
+              v: phase === 'unknown' ? 99 : 1,
+              phase,
+              kind: 'tool',
+            },
+          },
+        },
+      } as unknown as SessionNotification);
+      for (const callback of Object.values(mockCallbacks)) {
+        expect(callback).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('preserves normal text and duration-only usage metadata', () => {
+    handler.handleSessionUpdate({
+      sessionId: 'test-session',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'answer' },
+        _meta: { durationMs: 0 },
+      },
+    } as SessionNotification);
+    expect(mockCallbacks.onStreamChunk).toHaveBeenCalledWith('answer');
+    expect(mockCallbacks.onUsageUpdate).toHaveBeenCalledWith({
+      usage: undefined,
+      durationMs: 0,
+    });
+  });
+
+  it('delivers a Stop hook reason separately from the assistant stream', () => {
+    handler.handleSessionUpdate({
+      sessionId: 'test-session',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: '' },
+        _meta: {
+          source: 'stop_hook_notice',
+          qwenDiscreteMessage: true,
+          stopReason: 'Build is red.',
+        },
+      },
+    });
+
+    expect(mockCallbacks.onMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        content: 'Build is red.',
+        source: 'stop_hook_notice',
+        sessionId: 'test-session',
+      }),
+    );
+    expect(mockCallbacks.onStreamChunk).not.toHaveBeenCalled();
   });
 
   describe('current_mode_update handling', () => {
@@ -60,6 +143,80 @@ describe('QwenSessionUpdateHandler', () => {
       handler.handleSessionUpdate(messageUpdate);
 
       expect(mockCallbacks.onStreamChunk).toHaveBeenCalledWith('Hello, world!');
+    });
+
+    it('routes background notification chunks as discrete assistant messages', () => {
+      const messageUpdate: SessionNotification = {
+        sessionId: 'test-session',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: 'Background agent "worker" completed.',
+          },
+          _meta: {
+            source: 'background_notification',
+            qwenDiscreteMessage: true,
+            timestamp: 1234,
+          },
+        },
+      };
+
+      handler.handleSessionUpdate(messageUpdate);
+
+      expect(mockCallbacks.onMessage).toHaveBeenCalledWith({
+        role: 'assistant',
+        content: 'Background agent "worker" completed.',
+        timestamp: 1234,
+        source: 'background_notification',
+        sessionId: 'test-session',
+      });
+      expect(mockCallbacks.onStreamChunk).not.toHaveBeenCalled();
+    });
+
+    it('forwards the originating sessionId on discrete messages so the receiver can attribute notifications to the owning conversation', () => {
+      const messageUpdate: SessionNotification = {
+        sessionId: 'session-A',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'Task done.' },
+          _meta: {
+            source: 'background_notification',
+            qwenDiscreteMessage: true,
+            timestamp: 5000,
+          },
+        },
+      };
+
+      handler.handleSessionUpdate(messageUpdate);
+
+      expect(mockCallbacks.onMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: 'session-A' }),
+      );
+    });
+
+    it('omits sessionId on the emitted message when the notification has no sessionId', () => {
+      const messageUpdate: SessionNotification = {
+        // Cast: SessionNotification.sessionId is required by the SDK type but
+        // we want to verify defensive handling if a malformed update arrives.
+        sessionId: undefined as unknown as string,
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'No session id.' },
+          _meta: {
+            source: 'background_notification',
+            qwenDiscreteMessage: true,
+            timestamp: 7000,
+          },
+        },
+      };
+
+      handler.handleSessionUpdate(messageUpdate);
+
+      const onMessage = vi.mocked(mockCallbacks.onMessage!);
+      const call = onMessage.mock.calls[0]?.[0];
+      expect(call).toBeDefined();
+      expect(call).not.toHaveProperty('sessionId');
     });
 
     it('emits usage metadata when present', () => {
@@ -165,6 +322,48 @@ describe('QwenSessionUpdateHandler', () => {
         title: 'Read file',
         status: 'pending',
         rawInput: { path: '/test/file.ts' },
+        content: undefined,
+        locations: undefined,
+      });
+    });
+
+    it('forwards rawOutput for structured agent execution updates', () => {
+      const rawOutput = {
+        type: 'task_execution',
+        subagentName: 'Explore',
+        taskDescription: 'Explore auth logic',
+        taskPrompt: 'Inspect auth flow implementation',
+        status: 'running',
+        toolCalls: [
+          {
+            callId: 'child-1',
+            name: 'read',
+            status: 'executing',
+          },
+        ],
+      };
+
+      const toolCallUpdate = {
+        sessionId: 'test-session',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'call-agent',
+          kind: 'other',
+          title: 'Launch agent',
+          status: 'in_progress',
+          rawOutput,
+        },
+      } as SessionNotification;
+
+      handler.handleSessionUpdate(toolCallUpdate);
+
+      expect(mockCallbacks.onToolCall).toHaveBeenCalledWith({
+        toolCallId: 'call-agent',
+        kind: 'other',
+        title: 'Launch agent',
+        status: 'in_progress',
+        rawInput: undefined,
+        rawOutput,
         content: undefined,
         locations: undefined,
       });
@@ -307,6 +506,46 @@ describe('QwenSessionUpdateHandler', () => {
       handler.handleSessionUpdate(commandsUpdate);
 
       expect(mockCallbacks.onAvailableCommands).toHaveBeenCalledWith([]);
+    });
+  });
+
+  describe('available skills handling', () => {
+    it('reads available skills from available_commands_update metadata', () => {
+      mockCallbacks.onAvailableSkills = vi.fn();
+
+      const commandsUpdate = {
+        sessionId: 'test-session',
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [],
+          _meta: {
+            availableSkills: ['code-review-expert', 'verification-pack'],
+          },
+        },
+      } as unknown as SessionNotification;
+
+      handler.handleSessionUpdate(commandsUpdate);
+
+      expect(mockCallbacks.onAvailableSkills).toHaveBeenCalledWith([
+        'code-review-expert',
+        'verification-pack',
+      ]);
+    });
+
+    it('clears available skills when metadata is absent', () => {
+      mockCallbacks.onAvailableSkills = vi.fn();
+
+      const commandsUpdate = {
+        sessionId: 'test-session',
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [],
+        },
+      } as unknown as SessionNotification;
+
+      handler.handleSessionUpdate(commandsUpdate);
+
+      expect(mockCallbacks.onAvailableSkills).toHaveBeenCalledWith([]);
     });
   });
 

@@ -6,19 +6,21 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+  computeGenerationRates,
+  outputTokensPerSecond,
   calculateAverageLatency,
   calculateCacheHitRate,
   calculateErrorRate,
   computeSessionStats,
 } from './computeStats.js';
 import type {
-  ModelMetrics,
+  ModelMetricsCore,
   SessionMetrics,
 } from '../contexts/SessionContext.js';
 
 describe('calculateErrorRate', () => {
   it('should return 0 if totalRequests is 0', () => {
-    const metrics: ModelMetrics = {
+    const metrics: ModelMetricsCore = {
       api: { totalRequests: 0, totalErrors: 0, totalLatencyMs: 0 },
       tokens: {
         prompt: 0,
@@ -26,14 +28,13 @@ describe('calculateErrorRate', () => {
         total: 0,
         cached: 0,
         thoughts: 0,
-        tool: 0,
       },
     };
     expect(calculateErrorRate(metrics)).toBe(0);
   });
 
   it('should calculate the error rate correctly', () => {
-    const metrics: ModelMetrics = {
+    const metrics: ModelMetricsCore = {
       api: { totalRequests: 10, totalErrors: 2, totalLatencyMs: 0 },
       tokens: {
         prompt: 0,
@@ -41,7 +42,6 @@ describe('calculateErrorRate', () => {
         total: 0,
         cached: 0,
         thoughts: 0,
-        tool: 0,
       },
     };
     expect(calculateErrorRate(metrics)).toBe(20);
@@ -50,7 +50,7 @@ describe('calculateErrorRate', () => {
 
 describe('calculateAverageLatency', () => {
   it('should return 0 if totalRequests is 0', () => {
-    const metrics: ModelMetrics = {
+    const metrics: ModelMetricsCore = {
       api: { totalRequests: 0, totalErrors: 0, totalLatencyMs: 1000 },
       tokens: {
         prompt: 0,
@@ -58,14 +58,13 @@ describe('calculateAverageLatency', () => {
         total: 0,
         cached: 0,
         thoughts: 0,
-        tool: 0,
       },
     };
     expect(calculateAverageLatency(metrics)).toBe(0);
   });
 
   it('should calculate the average latency correctly', () => {
-    const metrics: ModelMetrics = {
+    const metrics: ModelMetricsCore = {
       api: { totalRequests: 10, totalErrors: 0, totalLatencyMs: 1500 },
       tokens: {
         prompt: 0,
@@ -73,7 +72,6 @@ describe('calculateAverageLatency', () => {
         total: 0,
         cached: 0,
         thoughts: 0,
-        tool: 0,
       },
     };
     expect(calculateAverageLatency(metrics)).toBe(150);
@@ -82,7 +80,7 @@ describe('calculateAverageLatency', () => {
 
 describe('calculateCacheHitRate', () => {
   it('should return 0 if prompt tokens is 0', () => {
-    const metrics: ModelMetrics = {
+    const metrics: ModelMetricsCore = {
       api: { totalRequests: 0, totalErrors: 0, totalLatencyMs: 0 },
       tokens: {
         prompt: 0,
@@ -90,14 +88,13 @@ describe('calculateCacheHitRate', () => {
         total: 0,
         cached: 100,
         thoughts: 0,
-        tool: 0,
       },
     };
     expect(calculateCacheHitRate(metrics)).toBe(0);
   });
 
   it('should calculate the cache hit rate correctly', () => {
-    const metrics: ModelMetrics = {
+    const metrics: ModelMetricsCore = {
       api: { totalRequests: 0, totalErrors: 0, totalLatencyMs: 0 },
       tokens: {
         prompt: 200,
@@ -105,7 +102,6 @@ describe('calculateCacheHitRate', () => {
         total: 0,
         cached: 50,
         thoughts: 0,
-        tool: 0,
       },
     };
     expect(calculateCacheHitRate(metrics)).toBe(25);
@@ -160,8 +156,8 @@ describe('computeSessionStats', () => {
             total: 20,
             cached: 0,
             thoughts: 0,
-            tool: 0,
           },
+          bySource: {},
         },
       },
       tools: {
@@ -198,8 +194,8 @@ describe('computeSessionStats', () => {
             total: 160,
             cached: 50,
             thoughts: 0,
-            tool: 0,
           },
+          bySource: {},
         },
       },
       tools: {
@@ -291,5 +287,66 @@ describe('computeSessionStats', () => {
 
     expect(result.totalLinesAdded).toBe(42);
     expect(result.totalLinesRemoved).toBe(18);
+  });
+});
+
+describe('outputTokensPerSecond', () => {
+  it('divides output tokens by the time', () => {
+    expect(outputTokensPerSecond(200, 10_000)).toBe(20);
+  });
+
+  it('is undefined without output tokens or time', () => {
+    expect(outputTokensPerSecond(0, 1_000)).toBeUndefined();
+    expect(outputTokensPerSecond(10, 0)).toBeUndefined();
+  });
+});
+
+describe('computeGenerationRates', () => {
+  it('is empty without generation metrics', () => {
+    expect(computeGenerationRates(undefined)).toEqual({
+      lastTps: undefined,
+      averageTtft: undefined,
+      sessionTps: undefined,
+    });
+  });
+
+  it('includes TTFT in the latest rate and weights the session rate', () => {
+    expect(
+      computeGenerationRates({
+        timedRequests: 2,
+        totalTtftMs: 1_000,
+        totalGenerationDurationMs: 4_000,
+        totalThroughputOutputTokens: 600,
+        totalTimedGenerationDurationMs: 4_000,
+        totalOutputSpeedTokens: 600,
+        totalOutputSpeedDurationMs: 5_000,
+        last: {
+          model: 'qwen3-coder',
+          ttftMs: 500,
+          generationDurationMs: 1_500,
+          outputTokens: 100,
+        },
+      }),
+    ).toEqual({ lastTps: 50, averageTtft: 500, sessionTps: 120 });
+  });
+
+  it('measures a single-chunk response over its TTFT', () => {
+    expect(
+      computeGenerationRates({
+        timedRequests: 1,
+        totalTtftMs: 500,
+        totalGenerationDurationMs: 0,
+        totalThroughputOutputTokens: 0,
+        totalTimedGenerationDurationMs: 0,
+        totalOutputSpeedTokens: 30,
+        totalOutputSpeedDurationMs: 500,
+        last: {
+          model: 'qwen3-coder',
+          ttftMs: 500,
+          generationDurationMs: 0,
+          outputTokens: 30,
+        },
+      }).lastTps,
+    ).toBe(60);
   });
 });

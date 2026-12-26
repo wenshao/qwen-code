@@ -1,6 +1,10 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { PermissionMode } from '@qwen-code/sdk';
+
+export type { PermissionMode };
+
 export interface Annotation {
   type: string;
   value: string;
@@ -120,7 +124,7 @@ export interface SDKSystemMessage {
     status: string;
   }>;
   model?: string;
-  permission_mode?: string;
+  permission_mode?: PermissionMode;
   slash_commands?: string[];
   qwen_code_version?: string;
   output_style?: string;
@@ -135,6 +139,8 @@ export interface SDKSystemMessage {
 
 export interface SDKResultMessageSuccess {
   type: 'result';
+  /** Why the turn ended, when reported by the CLI. */
+  terminal_reason?: string;
   subtype: 'success';
   uuid: string;
   session_id: string;
@@ -151,6 +157,8 @@ export interface SDKResultMessageSuccess {
 
 export interface SDKResultMessageError {
   type: 'result';
+  /** Why the turn ended, when reported by the CLI. */
+  terminal_reason?: string;
   subtype: 'error_max_turns' | 'error_during_execution';
   uuid: string;
   session_id: string;
@@ -230,8 +238,6 @@ export interface SDKPartialAssistantMessage {
   parent_tool_use_id: string | null;
 }
 
-export type PermissionMode = 'default' | 'plan' | 'auto-edit' | 'yolo';
-
 /**
  * TODO: Align with `ToolCallConfirmationDetails`
  */
@@ -283,6 +289,7 @@ export interface MCPServerConfig {
   headers?: Record<string, string>;
   tcp?: string;
   timeout?: number;
+  versionNegotiation?: 'auto' | 'legacy';
   trust?: boolean;
   description?: string;
   includeTools?: string[];
@@ -372,6 +379,11 @@ export interface CLIControlSupportedCommandsRequest {
   subtype: 'supported_commands';
 }
 
+export interface CLIControlGetContextUsageRequest {
+  subtype: 'get_context_usage';
+  show_details?: boolean;
+}
+
 export type ControlRequestPayload =
   | CLIControlInterruptRequest
   | CLIControlPermissionRequest
@@ -381,7 +393,8 @@ export type ControlRequestPayload =
   | CLIControlMcpMessageRequest
   | CLIControlSetModelRequest
   | CLIControlMcpStatusRequest
-  | CLIControlSupportedCommandsRequest;
+  | CLIControlSupportedCommandsRequest
+  | CLIControlGetContextUsageRequest;
 
 export interface CLIControlRequest {
   type: 'control_request';
@@ -574,6 +587,7 @@ export enum ControlRequestType {
   INTERRUPT = 'interrupt',
   SET_MODEL = 'set_model',
   SUPPORTED_COMMANDS = 'supported_commands',
+  GET_CONTEXT_USAGE = 'get_context_usage',
 
   // PermissionController requests
   CAN_USE_TOOL = 'can_use_tool',

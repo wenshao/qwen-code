@@ -11,13 +11,19 @@ import {
   type SlashCommand,
   CommandKind,
 } from './types.js';
-import { t } from '../../i18n/index.js';
+import { t, getCurrentLanguage } from '../../i18n/index.js';
 import {
   ExtensionManager,
-  parseInstallSource,
-  createDebugLogger,
-} from '@qwen-code/qwen-code-core';
-import open from 'open';
+  isExtensionCommittedWithWarningsError,
+} from '@qwen-code/qwen-code-core/extension/extensionManager.js';
+import {
+  getExtensionDisplayName,
+  getExtensionDescription,
+} from '@qwen-code/qwen-code-core/extension/i18n.js';
+import { parseInstallSource } from '@qwen-code/qwen-code-core/extension/marketplace.js';
+import { redactUrlCredentials } from '@qwen-code/qwen-code-core/extension/redaction.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import { openBrowserSecurely } from '@qwen-code/qwen-code-core/utils/secure-browser-launcher.js';
 
 const debugLogger = createDebugLogger('EXTENSIONS_COMMAND');
 const EXTENSION_EXPLORE_URL = {
@@ -28,6 +34,14 @@ const EXTENSION_EXPLORE_URL = {
 type ExtensionExploreSource = keyof typeof EXTENSION_EXPLORE_URL;
 
 async function exploreAction(context: CommandContext, args: string) {
+  const mode = context.executionMode ?? 'interactive';
+  if (mode !== 'interactive') {
+    return {
+      type: 'message' as const,
+      messageType: 'error' as const,
+      content: t('/extensions explore is only available in interactive mode.'),
+    };
+  }
   const source = args.trim();
   const extensionsUrl = source
     ? EXTENSION_EXPLORE_URL[source as ExtensionExploreSource]
@@ -76,7 +90,7 @@ async function exploreAction(context: CommandContext, args: string) {
       Date.now(),
     );
     try {
-      await open(extensionsUrl);
+      await openBrowserSecurely(extensionsUrl);
     } catch (_error) {
       context.ui.addItem(
         {
@@ -90,16 +104,119 @@ async function exploreAction(context: CommandContext, args: string) {
       );
     }
   }
+  return undefined;
 }
 
-async function listAction(_context: CommandContext, _args: string) {
+async function listAction(context: CommandContext, args: string) {
+  const mode = context.executionMode ?? 'interactive';
+  if (mode !== 'interactive') {
+    return listTextAction(context, args);
+  }
   return {
     type: 'dialog' as const,
     dialog: 'extensions_manage' as const,
   };
 }
 
+async function listTextAction(context: CommandContext, _args: string) {
+  const config = context.services.config;
+  if (!config) {
+    return {
+      type: 'message' as const,
+      messageType: 'error' as const,
+      content: t('Config not loaded.'),
+    };
+  }
+
+  let extensions;
+  try {
+    extensions = config.getExtensions();
+  } catch (error) {
+    return {
+      type: 'message' as const,
+      messageType: 'error' as const,
+      content: t('Failed to read extensions: {{error}}', {
+        error: error instanceof Error ? error.message : String(error),
+      }),
+    };
+  }
+  if (extensions.length === 0) {
+    return {
+      type: 'message' as const,
+      messageType: 'info' as const,
+      content: t('No extensions installed.'),
+    };
+  }
+
+  const active = extensions.filter((e) => e.isActive);
+  let output =
+    t('**Installed Extensions ({{total}} total, {{active}} active)**', {
+      total: String(extensions.length),
+      active: String(active.length),
+    }) + '\n\n';
+
+  const locale = getCurrentLanguage();
+  for (const ext of extensions) {
+    const status = ext.isActive ? '✓' : '✗';
+    const displayLabel = getExtensionDisplayName(ext, locale);
+    const description = getExtensionDescription(ext, locale);
+
+    const caps: string[] = [];
+    const mcpCount = ext.mcpServers ? Object.keys(ext.mcpServers).length : 0;
+    if (mcpCount > 0) {
+      const params = { count: String(mcpCount) };
+      caps.push(
+        mcpCount === 1
+          ? t('{{count}} MCP server', params)
+          : t('{{count}} MCP servers', params),
+      );
+    }
+    const skillCount = ext.skills?.length ?? 0;
+    if (skillCount > 0) {
+      const params = { count: String(skillCount) };
+      caps.push(
+        skillCount === 1
+          ? t('{{count}} skill', params)
+          : t('{{count}} skills', params),
+      );
+    }
+    const commandCount = ext.commands?.length ?? 0;
+    if (commandCount > 0) {
+      const params = { count: String(commandCount) };
+      caps.push(
+        commandCount === 1
+          ? t('{{count}} command', params)
+          : t('{{count}} commands', params),
+      );
+    }
+    const capsStr = caps.length > 0 ? ` [${caps.join(', ')}]` : '';
+    output += `- [${status}] **${displayLabel}**${capsStr}\n`;
+    if (description) {
+      const maxLen = 80;
+      const truncated =
+        description.length > maxLen
+          ? description.slice(0, maxLen - 1) + '…'
+          : description;
+      output += `  ${truncated}\n`;
+    }
+  }
+
+  return {
+    type: 'message' as const,
+    messageType: 'info' as const,
+    content: output,
+  };
+}
+
 async function installAction(context: CommandContext, args: string) {
+  const mode = context.executionMode ?? 'interactive';
+  if (mode !== 'interactive') {
+    return {
+      type: 'message' as const,
+      messageType: 'error' as const,
+      content: t('/extensions install is only available in interactive mode.'),
+    };
+  }
   const extensionManager = context.services.config?.getExtensionManager();
   if (!(extensionManager instanceof ExtensionManager)) {
     debugLogger.error(
@@ -122,10 +239,13 @@ async function installAction(context: CommandContext, args: string) {
 
   try {
     const installMetadata = await parseInstallSource(source);
+    const redactedSource = redactUrlCredentials(source);
     context.ui.addItem(
       {
         type: MessageType.INFO,
-        text: t('Installing extension from "{{source}}"...', { source }),
+        text: t('Installing extension from "{{source}}"...', {
+          source: redactedSource,
+        }),
       },
       Date.now(),
     );
@@ -142,18 +262,33 @@ async function installAction(context: CommandContext, args: string) {
     // FIXME: refresh command controlled by ui for now, cannot be auto refreshed by extensionManager
     context.ui.reloadCommands();
   } catch (error) {
+    if (isExtensionCommittedWithWarningsError(error)) {
+      context.ui.addItem(
+        {
+          type: MessageType.WARNING,
+          text: t(
+            'Extension was installed but could not be reloaded: {{error}}',
+            { error: redactUrlCredentials(getErrorMessage(error)) },
+          ),
+        },
+        Date.now(),
+      );
+      context.ui.reloadCommands();
+      return;
+    }
     context.ui.addItem(
       {
         type: MessageType.ERROR,
         text: t('Failed to install extension from "{{source}}": {{error}}', {
-          source,
-          error: getErrorMessage(error),
+          source: redactUrlCredentials(source),
+          error: redactUrlCredentials(getErrorMessage(error)),
         }),
       },
       Date.now(),
     );
     return;
   }
+  return undefined;
 }
 
 export async function completeExtensions(
@@ -216,6 +351,7 @@ const exploreExtensionsCommand: SlashCommand = {
     return t('Open extensions page in your browser');
   },
   kind: CommandKind.BUILT_IN,
+  supportedModes: ['interactive'] as const,
   action: exploreAction,
   completion: completeExtensionsExplore,
 };
@@ -226,7 +362,18 @@ const manageExtensionsCommand: SlashCommand = {
     return t('Manage installed extensions');
   },
   kind: CommandKind.BUILT_IN,
+  supportedModes: ['interactive'] as const,
   action: listAction,
+};
+
+const listExtensionsCommand: SlashCommand = {
+  name: 'list',
+  get description() {
+    return t('List installed extensions');
+  },
+  kind: CommandKind.BUILT_IN,
+  supportedModes: ['interactive', 'non_interactive', 'acp'] as const,
+  action: listTextAction,
 };
 
 const installCommand: SlashCommand = {
@@ -235,6 +382,7 @@ const installCommand: SlashCommand = {
     return t('Install an extension from a git repo or local path');
   },
   kind: CommandKind.BUILT_IN,
+  supportedModes: ['interactive'] as const,
   action: installAction,
 };
 
@@ -244,12 +392,18 @@ export const extensionsCommand: SlashCommand = {
     return t('Manage extensions');
   },
   kind: CommandKind.BUILT_IN,
+  supportedModes: ['interactive', 'non_interactive', 'acp'] as const,
   subCommands: [
+    listExtensionsCommand,
     manageExtensionsCommand,
     installCommand,
     exploreExtensionsCommand,
   ],
-  action: async (context, args) =>
-    // Default to list if no subcommand is provided
-    manageExtensionsCommand.action!(context, args),
+  action: async (context, args) => {
+    const executionMode = context.executionMode ?? 'interactive';
+    if (executionMode === 'interactive') {
+      return manageExtensionsCommand.action!(context, args);
+    }
+    return listTextAction(context, args);
+  },
 };

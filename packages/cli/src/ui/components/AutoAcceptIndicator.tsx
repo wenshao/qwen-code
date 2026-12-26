@@ -7,50 +7,34 @@
 import type React from 'react';
 import { Text } from 'ink';
 import { theme } from '../semantic-colors.js';
-import { ApprovalMode } from '@qwen-code/qwen-code-core';
-import { t } from '../../i18n/index.js';
+import type { ApprovalMode } from '@qwen-code/qwen-code-core/config/approval-mode.js';
+import {
+  getApprovalModeCycleHint,
+  getApprovalModeIndicatorColor,
+  getApprovalModeLabel,
+} from './approvalModeVisuals.js';
 
 interface AutoAcceptIndicatorProps {
   approvalMode: ApprovalMode;
+  showCycleHint?: boolean;
 }
 
 export const AutoAcceptIndicator: React.FC<AutoAcceptIndicatorProps> = ({
   approvalMode,
+  showCycleHint = true,
 }) => {
-  let textColor = '';
-  let textContent = '';
-  let subText = '';
-
-  const cycleText =
-    process.platform === 'win32'
-      ? ` ${t('(tab to cycle)')}`
-      : ` ${t('(shift + tab to cycle)')}`;
-
-  switch (approvalMode) {
-    case ApprovalMode.PLAN:
-      textColor = theme.status.success;
-      textContent = t('plan mode');
-      subText = cycleText;
-      break;
-    case ApprovalMode.AUTO_EDIT:
-      textColor = theme.status.warning;
-      textContent = t('auto-accept edits');
-      subText = cycleText;
-      break;
-    case ApprovalMode.YOLO:
-      textColor = theme.status.error;
-      textContent = t('YOLO mode');
-      subText = cycleText;
-      break;
-    case ApprovalMode.DEFAULT:
-    default:
-      break;
-  }
+  const textColor = getApprovalModeIndicatorColor(approvalMode) ?? '';
+  const textContent = getApprovalModeLabel(approvalMode);
 
   return (
     <Text color={textColor}>
       {textContent}
-      {subText && <Text color={theme.text.secondary}>{subText}</Text>}
+      {showCycleHint && (
+        <Text color={theme.text.secondary}>
+          {textContent && ' '}
+          {getApprovalModeCycleHint()}
+        </Text>
+      )}
     </Text>
   );
 };

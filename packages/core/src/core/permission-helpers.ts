@@ -8,11 +8,12 @@
  * Shared permission-evaluation and persistence helpers.
  *
  * These are used by both `coreToolScheduler` (CLI mode) and the ACP
- * `Session` (VS Code / webui mode) so that the L3→L4→L5 permission flow
+ * `Session` (VS Code / browser mode) so that the L3→L4→L5 permission flow
  * and the "Always Allow" persistence logic stay in sync.
  */
 
 import * as path from 'node:path';
+import type { Config } from '../config/config.js';
 import type { PermissionCheckContext } from '../permissions/types.js';
 import type { PermissionManager } from '../permissions/permission-manager.js';
 import type {
@@ -20,7 +21,13 @@ import type {
   ToolConfirmationPayload,
 } from '../tools/tools.js';
 import { ToolConfirmationOutcome } from '../tools/tools.js';
-import { buildPermissionRules } from '../permissions/rule-parser.js';
+import {
+  buildPermissionRules,
+  normalizeDomainHostname,
+} from '../permissions/rule-parser.js';
+import { createDebugLogger } from '../utils/debugLogger.js';
+
+const debugLogger = createDebugLogger('PERMISSIONS');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Context building
@@ -36,15 +43,33 @@ export function buildPermissionCheckContext(
   toolName: string,
   toolParams: Record<string, unknown>,
   targetDir: string,
+  toolAliases?: readonly string[],
+  mcpIdentity?: { serverName: string; serverToolName: string },
 ): PermissionCheckContext {
-  const command =
+  const rawCommand =
     'command' in toolParams ? String(toolParams['command']) : undefined;
+  // Monitor command normalization is handled by
+  // PermissionManager.normalizePermissionContext — single point of truth.
+  const command = rawCommand;
+  const cwd =
+    typeof toolParams['directory'] === 'string'
+      ? path.isAbsolute(toolParams['directory'])
+        ? toolParams['directory']
+        : path.resolve(targetDir, toolParams['directory'])
+      : undefined;
 
-  // Extract file path — tools use 'file_path' or 'path' (LS / grep / glob).
+  // Extract file path — tools use 'file_path', 'notebook_path', or
+  // 'path' (LS / grep / glob).
   let filePath =
     typeof toolParams['file_path'] === 'string'
       ? toolParams['file_path']
       : undefined;
+  if (
+    filePath === undefined &&
+    typeof toolParams['notebook_path'] === 'string'
+  ) {
+    filePath = toolParams['notebook_path'];
+  }
   if (filePath === undefined && typeof toolParams['path'] === 'string') {
     // LS uses absolute paths; grep/glob may be relative to targetDir.
     filePath = path.isAbsolute(toolParams['path'])
@@ -55,21 +80,37 @@ export function buildPermissionCheckContext(
   let domain: string | undefined;
   if (typeof toolParams['url'] === 'string') {
     try {
-      domain = new URL(toolParams['url']).hostname;
+      const normalizedDomain = normalizeDomainHostname(
+        new URL(toolParams['url']).hostname,
+      );
+      domain = normalizedDomain || undefined;
     } catch {
       // malformed URL — leave domain undefined
     }
   }
 
-  // Generic specifier for literal matching (Skill name, Task subagent type, etc.)
+  // Generic specifier for literal matching (Skill name, Task subagent type,
+  // read_mcp_resource server name, etc.)
   const specifier =
     typeof toolParams['skill'] === 'string'
       ? toolParams['skill']
       : typeof toolParams['subagent_type'] === 'string'
         ? toolParams['subagent_type']
-        : undefined;
+        : typeof toolParams['server_name'] === 'string'
+          ? toolParams['server_name']
+          : undefined;
 
-  return { toolName, command, filePath, domain, specifier };
+  return {
+    toolName,
+    toolAliases,
+    mcpIdentity,
+    command,
+    cwd,
+    filePath,
+    domain,
+    specifier,
+    toolParams,
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -86,6 +127,11 @@ export interface PermissionEvalResult {
    * higher-priority ask rule.
    */
   pmForcedAsk: boolean;
+  /**
+   * `true` when an explicit `allow` rule matched in PermissionManager (as
+   * opposed to a tool's intrinsic or read-only default `'allow'`).
+   */
+  pmExplicitAllow?: boolean;
 }
 
 /**
@@ -101,6 +147,7 @@ export async function evaluatePermissionRules(
 ): Promise<PermissionEvalResult> {
   let finalPermission = defaultPermission;
   let pmForcedAsk = false;
+  let pmExplicitAllow = false;
 
   if (pm && defaultPermission !== 'deny') {
     if (pm.hasRelevantRules(pmCtx)) {
@@ -111,12 +158,19 @@ export async function evaluatePermissionRules(
         // because ask has higher priority. Hide "Always allow" options.
         if (pmDecision === 'ask' && pm.hasMatchingAskRule(pmCtx)) {
           pmForcedAsk = true;
+        } else if (
+          pmDecision === 'allow' &&
+          (await pm.hasMatchingAllowRule?.(pmCtx))
+        ) {
+          pmExplicitAllow = true;
         }
       }
     }
   }
 
-  return { finalPermission, pmForcedAsk };
+  return pmExplicitAllow
+    ? { finalPermission, pmForcedAsk, pmExplicitAllow: true }
+    : { finalPermission, pmForcedAsk };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -172,8 +226,17 @@ export async function persistPermissionOutcome(
     | undefined,
   pm: PermissionManager | null | undefined,
   payload?: ToolConfirmationPayload,
+  isActive: () => boolean = () => true,
 ): Promise<void> {
   if (
+    confirmationDetails.type !== 'exec' &&
+    confirmationDetails.type !== 'mcp' &&
+    confirmationDetails.type !== 'info'
+  ) {
+    return;
+  }
+  if (
+    outcome !== ToolConfirmationOutcome.ProceedAlways &&
     outcome !== ToolConfirmationOutcome.ProceedAlwaysProject &&
     outcome !== ToolConfirmationOutcome.ProceedAlwaysUser
   ) {
@@ -181,9 +244,16 @@ export async function persistPermissionOutcome(
   }
 
   const scope =
-    outcome === ToolConfirmationOutcome.ProceedAlwaysProject
-      ? 'project'
-      : 'user';
+    outcome === ToolConfirmationOutcome.ProceedAlwaysUser ? 'user' : 'project';
+
+  // A legacy client can still submit an always-allow payload for a one-time prompt.
+  if (
+    (confirmationDetails.type === 'info' ||
+      confirmationDetails.hideAlwaysAllow) &&
+    confirmationDetails.permissionRules?.length === 0
+  ) {
+    return;
+  }
 
   // Read permissionRules from the stored confirmation details first,
   // falling back to payload for backward compatibility.
@@ -195,13 +265,103 @@ export async function persistPermissionOutcome(
 
   if (rules.length > 0) {
     for (const rule of rules) {
+      if (!isActive()) return;
       // 1. Persist to disk (settings.json)
       if (persistFn) {
         await persistFn(scope, 'allow', rule);
+        if (!isActive()) return;
       }
       // 2. Immediately update in-memory PermissionManager so the
       //    new rule takes effect without restart.
       pm?.addPersistentRule(rule, 'allow');
+    }
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PermissionRequest hook updates
+// ─────────────────────────────────────────────────────────────────────────────
+
+const HOOK_RULE_BEHAVIORS = ['allow', 'deny', 'ask'] as const;
+type HookRuleBehavior = (typeof HOOK_RULE_BEHAVIORS)[number];
+const HOOK_RULE_SCOPES = new Map<unknown, 'session' | 'project' | 'user'>([
+  ['session', 'session'],
+  ['projectSettings', 'project'],
+  ['localSettings', 'project'],
+  ['userSettings', 'user'],
+]);
+
+/**
+ * Apply the `updatedPermissions` entries an allowing PermissionRequest hook
+ * returned. Only `addRules` entries are applied: `session` adds in-memory
+ * rules, `projectSettings` and `localSettings` persist to the project scope
+ * (where "Always allow" for the project writes), and `userSettings` to the
+ * user scope. Other entries are skipped.
+ */
+export async function applyPermissionRequestHookUpdates(
+  updates: readonly unknown[],
+  config: Pick<
+    Config,
+    | 'getOnPersistPermissionRule'
+    | 'getPermissionManager'
+    | 'getSessionSourceType'
+  >,
+  signal: AbortSignal,
+): Promise<void> {
+  const persistFn = config.getOnPersistPermissionRule?.();
+  const pm = config.getPermissionManager?.();
+  for (const update of updates) {
+    const entry = (update ?? {}) as Record<string, unknown>;
+    const behavior = entry['behavior'] as HookRuleBehavior;
+    const scope = HOOK_RULE_SCOPES.get(entry['destination']);
+    if (
+      entry['type'] !== 'addRules' ||
+      !HOOK_RULE_BEHAVIORS.includes(behavior) ||
+      !scope ||
+      !Array.isArray(entry['rules'])
+    ) {
+      debugLogger.warn(
+        `Skipping unsupported PermissionRequest hook permission update: ${JSON.stringify(update)}`,
+      );
+      continue;
+    }
+    if (
+      scope === 'project' &&
+      config.getSessionSourceType?.() === 'standalone'
+    ) {
+      continue;
+    }
+    for (const rule of entry['rules'] as unknown[]) {
+      if (signal.aborted) return;
+      const { toolName, ruleContent } = (rule ?? {}) as Record<string, unknown>;
+      if (
+        typeof toolName !== 'string' ||
+        !toolName.trim() ||
+        /[()]/.test(toolName) ||
+        (ruleContent !== undefined &&
+          (typeof ruleContent !== 'string' || !ruleContent.trim()))
+      ) {
+        debugLogger.warn('Skipping malformed PermissionRequest hook rule.');
+        continue;
+      }
+      const raw =
+        ruleContent === undefined ? toolName : `${toolName}(${ruleContent})`;
+      if (scope === 'session') {
+        if (behavior === 'allow') pm?.addSessionAllowRule(raw);
+        else if (behavior === 'deny') pm?.addSessionDenyRule(raw);
+        else pm?.addSessionAskRule(raw);
+        continue;
+      }
+      try {
+        await persistFn?.(scope, behavior, raw);
+      } catch (error) {
+        debugLogger.warn(
+          `Could not persist PermissionRequest hook rule ${raw}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        continue;
+      }
+      if (signal.aborted) return;
+      pm?.addPersistentRule(raw, behavior);
     }
   }
 }

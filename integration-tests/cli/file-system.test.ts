@@ -4,14 +4,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
+import { join } from 'node:path';
 import {
+  canonicalToolName,
+  ToolNames,
+} from '@qwen-code/qwen-code-core/tools/tool-names.js';
+import {
+  runForcedToolCallScenario,
   TestRig,
   printDebugInfo,
   validateModelOutput,
 } from '../test-helper.js';
+import { fakeToolCall } from '../fake-openai-server.js';
 
 describe('file-system', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it('should be able to read a file', async () => {
     const rig = new TestRig();
     await rig.setup('should be able to read a file');
@@ -95,20 +106,26 @@ describe('file-system', () => {
     const rig = new TestRig();
     await rig.setup('should correctly handle file paths with spaces');
     const fileName = 'my test file.txt';
+    const filePath = join(rig.testDir!, fileName);
 
-    const result = await rig.run(`write "hello" to "${fileName}"`);
+    await runForcedToolCallScenario({
+      rig,
+      toolCall: fakeToolCall('write_file', {
+        file_path: filePath,
+        content: 'hello',
+      }),
+      prompt: `Use write_file to write exactly "hello" to "${fileName}".`,
+      finalResponse: 'Done.',
+    });
 
     const foundToolCall = await rig.waitForToolCall('write_file');
-    if (!foundToolCall) {
-      printDebugInfo(rig, result);
-    }
     expect(
       foundToolCall,
       'Expected to find a write_file tool call',
     ).toBeTruthy();
 
     const newFileContent = rig.readFile(fileName);
-    expect(newFileContent).toBe('hello');
+    expect(newFileContent.trimEnd()).toBe('hello');
   });
 
   it('should perform a read-then-write sequence', async () => {
@@ -126,11 +143,12 @@ describe('file-system', () => {
     const readCall = toolLogs.find(
       (log) => log.toolRequest.name === 'read_file',
     );
-    const writeCall = toolLogs.find(
-      (log) =>
-        log.toolRequest.name === 'write_file' ||
-        log.toolRequest.name === 'replace',
-    );
+    // Either write tool completes the task; canonicalToolName folds the
+    // edit tool's legacy alias ('replace') into its current name.
+    const writeCall = toolLogs.find((log) => {
+      const name = canonicalToolName(log.toolRequest.name ?? '');
+      return name === ToolNames.WRITE_FILE || name === ToolNames.EDIT;
+    });
 
     if (!readCall || !writeCall) {
       printDebugInfo(rig, result, { readCall, writeCall });
@@ -139,7 +157,7 @@ describe('file-system', () => {
     expect(readCall, 'Expected to find a read_file tool call').toBeDefined();
     expect(
       writeCall,
-      'Expected to find a write_file or replace tool call',
+      'Expected to find a write_file or edit tool call',
     ).toBeDefined();
 
     const newFileContent = rig.readFile(fileName);
@@ -202,7 +220,9 @@ describe('file-system', () => {
     const toolLogs = rig.readToolLogs();
 
     const readAttempt = toolLogs.find(
-      (log) => log.toolRequest.name === 'read_file',
+      (log) =>
+        log.toolRequest.name === 'read_file' &&
+        log.toolRequest.args?.includes(fileName),
     );
     const editAttempt = toolLogs.find(
       (log) => log.toolRequest.name === 'edit_file',

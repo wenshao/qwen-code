@@ -12,6 +12,7 @@
  */
 
 import type { Content, FunctionDeclaration } from '@google/genai';
+import type { ReasoningEffort } from '../../core/reasoning-effort.js';
 
 // ─── Agent Configuration ─────────────────────────────────────
 
@@ -21,13 +22,23 @@ import type { Content, FunctionDeclaration } from '@google/genai';
 export interface PromptConfig {
   /**
    * A single system prompt string that defines the agent's persona and instructions.
-   * Note: You should use either `systemPrompt` or `initialMessages`, but not both.
+   * Templated via ${var} substitution, optionally suffixed with non-interactive
+   * rules and user memory. Mutually exclusive with `renderedSystemPrompt`.
    */
   systemPrompt?: string;
 
   /**
-   * An array of user/model content pairs to seed the chat history for few-shot prompting.
-   * Note: You should use either `systemPrompt` or `initialMessages`, but not both.
+   * A pre-rendered system instruction consumed verbatim — no templating, no
+   * non-interactive suffix, no user-memory injection. Used by fork subagents
+   * to share the parent conversation's exact cache prefix. Mutually exclusive
+   * with `systemPrompt`.
+   */
+  renderedSystemPrompt?: string | Content;
+
+  /**
+   * Seed chat history. When set, fully replaces the default env bootstrap
+   * (the caller owns the full prior context, e.g. fork inheriting parent
+   * history). Can coexist with `systemPrompt` / `renderedSystemPrompt`.
    */
   initialMessages?: Content[];
 }
@@ -42,10 +53,16 @@ export interface ModelConfig {
    * TODO: In the future, this needs to support 'auto' or some other string to support routing use cases.
    */
   model?: string;
-  /** The temperature for the model's sampling process. */
-  temp?: number;
-  /** The top-p value for nucleus sampling. */
-  top_p?: number;
+
+  /**
+   * Reasoning effort for this agent alone, honored by
+   * `SubagentManager.createAgentHeadless`: written onto the agent's own
+   * content-generator config — never the session's — and limited to the tiers
+   * `/effort` offers for the agent's model. Spawn paths that build their own
+   * generator view (the in-process backend behind teammates and arena agents)
+   * do not read it.
+   */
+  reasoningEffort?: ReasoningEffort;
 }
 
 /**
@@ -63,15 +80,36 @@ export interface RunConfig {
   max_turns?: number;
 }
 
+export type AgentExternalInput =
+  | string
+  | {
+      kind: 'notification';
+      text: string;
+    };
+
 /**
  * Configures the tools available to an agent during its execution.
  */
 export interface ToolConfig {
   /**
    * A list of tool names (from the tool registry) or full function declarations
-   * that the agent is permitted to use.
+   * exposed to the model.
    */
   tools: Array<string | FunctionDeclaration>;
+
+  /**
+   * Optional execution-layer allowlist. Tool declarations remain unchanged,
+   * but calls outside this list are rejected before scheduling or approval.
+   * Supports exact tool names and MCP server-level patterns.
+   */
+  executionAllowedTools?: string[];
+
+  /**
+   * Optional list of tool names to exclude from the agent's tool pool.
+   * Applied after the allowlist and MCP bypass. Supports MCP server-level
+   * patterns (e.g., "mcp__server" blocks all tools from that server).
+   */
+  disallowedTools?: string[];
 }
 
 /**
@@ -87,10 +125,14 @@ export enum AgentTerminateMode {
   GOAL = 'GOAL',
   /** The agent's execution terminated because it exceeded the maximum number of turns. */
   MAX_TURNS = 'MAX_TURNS',
+  /** The agent's execution terminated after detecting a tool-call loop. */
+  LOOP_DETECTED = 'LOOP_DETECTED',
   /** The agent's execution was cancelled via an abort signal. */
   CANCELLED = 'CANCELLED',
   /** The agent was gracefully shut down (e.g., arena/team session ended). */
   SHUTDOWN = 'SHUTDOWN',
+  /** A tool hook returned `continue: false`. */
+  HOOK_STOPPED = 'HOOK_STOPPED',
 }
 
 // ─── Agent Status ────────────────────────────────────────────
@@ -145,6 +187,18 @@ export interface AgentInteractiveConfig {
   initialTask?: string;
   /** Max model round-trips per enqueued message (default: unlimited). */
   maxTurnsPerMessage?: number;
+  /**
+   * When true, the agent transitions to COMPLETED (terminal) instead of
+   * IDLE when its message queue empties — for truly one-shot agents that
+   * should not linger after finishing.
+   *
+   * Note: team teammates deliberately use `false` (the default). They
+   * settle to IDLE rather than COMPLETED so they stay alive to receive
+   * follow-up messages and auto-claim further tasks; the leader's wait
+   * loop relies on that (see `hasActiveTeammates` /
+   * `allTeammatesTerminated` in TeamManager).
+   */
+  completeOnIdle?: boolean;
   /** Max wall-clock minutes per enqueued message (default: unlimited). */
   maxTimeMinutesPerMessage?: number;
   /**
@@ -152,6 +206,11 @@ export interface AgentInteractiveConfig {
    * agent's chat with prior context.
    */
   chatHistory?: Content[];
+  /**
+   * Optional async context wrapper for every agent processing loop.
+   * Used by team agents to preserve teammate identity across follow-up messages.
+   */
+  runInContext?: <T>(fn: () => T) => T;
 }
 
 /**
@@ -182,6 +241,25 @@ export interface AgentMessage {
    * For role='assistant' with error: error=true
    */
   metadata?: Record<string, unknown>;
+}
+
+/**
+ * The last model-visible answer in a message history, or undefined
+ * when there is none. Scans most-recent-first; the first non-empty,
+ * non-thought assistant message wins. Shared by the team pre-attach
+ * recovery (TeamManager) and the arena final-text fallback
+ * (ArenaManager) so both apply the same selection rule.
+ */
+export function lastVisibleAnswer(
+  messages: readonly AgentMessage[],
+): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (message.role !== 'assistant' || message.thought) continue;
+    const text = message.content.trim();
+    if (text) return text;
+  }
+  return undefined;
 }
 
 /**

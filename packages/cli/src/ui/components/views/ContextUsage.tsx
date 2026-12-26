@@ -9,9 +9,11 @@ import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
 import type {
   ContextCategoryBreakdown,
-  ContextToolDetail,
   ContextMemoryDetail,
   ContextSkillDetail,
+  ContextThresholds,
+  ContextTier,
+  ContextToolDetail,
 } from '../../types.js';
 import { t } from '../../../i18n/index.js';
 
@@ -21,6 +23,12 @@ const BUFFER = '\u2592'; // ▒ - medium shade (autocompact buffer)
 const EMPTY = '\u2591'; // ░ - light shade (free space)
 
 const CONTENT_WIDTH = 56;
+/** Label column of a category row; a wider translated label wraps the row. */
+export const CATEGORY_LABEL_WIDTH = 24;
+/** Label column of a compaction-threshold row. */
+export const THRESHOLD_LABEL_WIDTH = 22;
+/** Label column of a loaded skill's body sub-row. */
+export const BODY_LOADED_LABEL_WIDTH = 30;
 
 interface ContextUsageProps {
   modelName: string;
@@ -29,6 +37,7 @@ interface ContextUsageProps {
   breakdown: ContextCategoryBreakdown;
   builtinTools: ContextToolDetail[];
   mcpTools: ContextToolDetail[];
+  instructionFiles?: ContextMemoryDetail[];
   memoryFiles: ContextMemoryDetail[];
   skills: ContextSkillDetail[];
   /** True when totalTokens is estimated (no API call yet) */
@@ -49,6 +58,10 @@ function truncateName(name: string, maxLen: number): string {
  * Format token count for display (e.g. 1234 -> "1.2k", 123456 -> "123.5k")
  */
 function formatTokens(tokens: number): string {
+  // 999,950 rounds to 1000.0k, so it belongs in the next unit.
+  if (tokens >= 999_950) {
+    return `${(tokens / 1_000_000).toFixed(1)}m`;
+  }
   if (tokens >= 1000) {
     return `${(tokens / 1000).toFixed(1)}k`;
   }
@@ -91,6 +104,18 @@ const ProgressBar: React.FC<{
 };
 
 /**
+ * Format percentage for display, showing ">100%" when exceeding limit.
+ */
+function formatPercentage(tokens: number, contextWindowSize: number): string {
+  if (contextWindowSize <= 0) return '0.0';
+  const percentage = (tokens / contextWindowSize) * 100;
+  if (percentage > 100) {
+    return '>100';
+  }
+  return percentage.toFixed(1);
+}
+
+/**
  * A row showing a category with its token count and percentage.
  */
 const CategoryRow: React.FC<{
@@ -99,24 +124,134 @@ const CategoryRow: React.FC<{
   tokens: number;
   contextWindowSize: number;
   symbolColor?: string;
-}> = ({ symbol, label, tokens, contextWindowSize, symbolColor }) => {
-  const percentage = ((tokens / contextWindowSize) * 100).toFixed(1);
-  const tokenStr = `${formatTokens(tokens)} ${t('tokens')} (${percentage}%)`;
+  isOverLimit?: boolean;
+}> = ({
+  symbol,
+  label,
+  tokens,
+  contextWindowSize,
+  symbolColor,
+  isOverLimit,
+}) => {
+  const percentageStr = formatPercentage(tokens, contextWindowSize);
+  const tokenStr = `${formatTokens(tokens)} ${t('tokens')} (${percentageStr}%)`;
 
   return (
     <Box width={CONTENT_WIDTH}>
       <Box width={2}>
         <Text color={symbolColor || theme.text.secondary}>{symbol}</Text>
       </Box>
-      <Box width={24}>
+      <Box width={CATEGORY_LABEL_WIDTH}>
         <Text color={theme.text.primary}>{label}</Text>
       </Box>
       <Box flexGrow={1} justifyContent="flex-end">
-        <Text color={theme.text.secondary}>{tokenStr}</Text>
+        <Text color={isOverLimit ? theme.status.error : theme.text.secondary}>
+          {tokenStr}
+        </Text>
       </Box>
     </Box>
   );
 };
+
+/**
+ * A row inside the "Compaction thresholds" section: label + token count, with
+ * a left-edge marker when the current usage has crossed this tier.
+ */
+const ThresholdRow: React.FC<{
+  label: string;
+  tokens: number;
+  isCurrent?: boolean;
+  hint?: string;
+}> = ({ label, tokens, isCurrent, hint }) => {
+  const tokenStr = `${formatTokens(tokens)} ${t('tokens')}`;
+  return (
+    <Box width={CONTENT_WIDTH}>
+      <Box width={2}>
+        <Text color={isCurrent ? theme.status.warning : theme.text.secondary}>
+          {isCurrent ? '▶' : ' '}
+        </Text>
+      </Box>
+      <Box width={THRESHOLD_LABEL_WIDTH}>
+        <Text color={theme.text.primary}>{label}</Text>
+      </Box>
+      <Box flexGrow={1} justifyContent="flex-end">
+        <Text color={theme.text.secondary}>
+          {tokenStr}
+          {hint ? `  ${hint}` : ''}
+        </Text>
+      </Box>
+    </Box>
+  );
+};
+
+/**
+ * Color associated with each compaction tier — green for safe, escalating to
+ * red for hard. Keep these aligned with how `theme.status.*` is used elsewhere
+ * so the tier badge feels native to the existing design.
+ */
+function tierColor(tier: ContextTier): string {
+  switch (tier) {
+    case 'safe':
+      return theme.status.success;
+    case 'warn':
+      return theme.status.warning;
+    case 'auto':
+      return theme.status.warning;
+    case 'hard':
+      return theme.status.error;
+    default:
+      return theme.text.secondary;
+  }
+}
+
+/**
+ * Renders the three-tier compaction threshold ladder (warn / auto / hard) with
+ * the effective window and a current-tier marker. Source of the data is
+ * `breakdown.thresholds` + `breakdown.currentTier`, which the context command
+ * derives from `computeThresholds()` in core.
+ */
+const CompactionThresholds: React.FC<{
+  thresholds: ContextThresholds;
+  currentTier: ContextTier;
+}> = ({ thresholds, currentTier }) => (
+  <Box flexDirection="column" marginTop={1}>
+    <Text bold color={theme.text.primary}>
+      {t('Compaction thresholds')}
+    </Text>
+    <ThresholdRow
+      label={t('Effective window')}
+      tokens={thresholds.effectiveWindow}
+    />
+    <ThresholdRow
+      label={t('Warn threshold')}
+      tokens={thresholds.warn}
+      isCurrent={currentTier === 'warn'}
+    />
+    <ThresholdRow
+      label={t('Auto threshold')}
+      tokens={thresholds.auto}
+      isCurrent={currentTier === 'auto'}
+    />
+    <ThresholdRow
+      label={t('Hard threshold')}
+      tokens={thresholds.hard}
+      isCurrent={currentTier === 'hard'}
+    />
+    <Box width={CONTENT_WIDTH}>
+      <Box width={2}>
+        <Text> </Text>
+      </Box>
+      <Box width={THRESHOLD_LABEL_WIDTH}>
+        <Text color={theme.text.primary}>{t('Current tier')}</Text>
+      </Box>
+      <Box flexGrow={1} justifyContent="flex-end">
+        <Text bold color={tierColor(currentTier)}>
+          {currentTier}
+        </Text>
+      </Box>
+    </Box>
+  </Box>
+);
 
 /**
  * A detail row for individual items (MCP tools, memory files, skills).
@@ -151,13 +286,18 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
   breakdown,
   builtinTools,
   mcpTools,
+  instructionFiles = [],
   memoryFiles,
   skills,
   isEstimated,
   showDetails = false,
 }) => {
+  const memoryLabel =
+    breakdown.instructionFiles === undefined ? 'Memory files' : 'Auto memory';
+  const hasTokenCount = totalTokens > 0;
   const percentage =
     contextWindowSize > 0 ? (totalTokens / contextWindowSize) * 100 : 0;
+  const isOverLimit = percentage > 100;
 
   // Sort detail items by token count (descending) for better readability
   const sortedBuiltinTools = [...builtinTools].sort(
@@ -169,7 +309,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
   );
   // Sort skills: loaded first, then by total token cost descending
   const sortedSkills = [...skills].sort((a, b) => {
-    if (a.loaded !== b.loaded) return a.loaded ? -1 : 1;
+    if (!a.loaded !== !b.loaded) return a.loaded ? -1 : 1;
     const aTotal = a.tokens + (a.bodyTokens ?? 0);
     const bTotal = b.tokens + (b.bodyTokens ?? 0);
     return bTotal - aTotal;
@@ -189,18 +329,25 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
       </Text>
       <Box height={1} />
 
-      {isEstimated ? (
+      {!hasTokenCount ? (
         <>
           {/* No API data yet — show hint instead of progress bar */}
           <Box marginBottom={1}>
             <Text color={theme.status.warning} italic>
-              {t('No API response yet. Send a message to see actual usage.')}
+              {breakdown.messages > 0
+                ? t(
+                    'No provider usage yet. These are local estimates, including the conversation.',
+                  )
+                : t('No API response yet. Send a message to see actual usage.')}
             </Text>
           </Box>
 
-          {/* Estimated overhead categories */}
+          {/* Estimated categories; they include the conversation after
+              /model, /restore or a resume (#12235). */}
           <Text bold color={theme.text.primary}>
-            {t('Estimated pre-conversation overhead')}
+            {breakdown.messages > 0
+              ? t('Estimated usage, including the conversation')
+              : t('Estimated pre-conversation overhead')}
           </Text>
           <Text color={theme.text.secondary}>
             {t('Model')}: {modelName}
@@ -224,6 +371,15 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
               </Text>
             </Box>
           </Box>
+          {isEstimated && (
+            <Box marginBottom={1}>
+              <Text color={theme.status.warning} italic>
+                {t(
+                  'Token usage is estimated until provider usage is received.',
+                )}
+              </Text>
+            </Box>
+          )}
           {/* Progress bar — three segments: used | free | buffer */}
           <Box width={CONTENT_WIDTH}>
             <ProgressBar
@@ -236,6 +392,14 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
               width={CONTENT_WIDTH}
             />
           </Box>
+          {/* Warning when context exceeds limit */}
+          {isOverLimit && (
+            <Box marginBottom={1}>
+              <Text color={theme.status.error}>
+                {t('Context exceeds limit! Use /compress or /clear to reduce.')}
+              </Text>
+            </Box>
+          )}
           <Box height={1} />
           {/* Legend — same layout as CategoryRow for alignment */}
           <CategoryRow
@@ -243,8 +407,19 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
             label={t('Used')}
             tokens={totalTokens}
             contextWindowSize={contextWindowSize}
-            symbolColor={theme.text.accent}
+            symbolColor={isOverLimit ? theme.status.error : theme.text.accent}
+            isOverLimit={isOverLimit}
           />
+          {/* Annotation, not a category: the cached prefix spans several categories. */}
+          {(breakdown.cachedTokens ?? 0) > 0 && (
+            <CategoryRow
+              symbol={FILLED}
+              label={t('Cached prefix')}
+              tokens={breakdown.cachedTokens!}
+              contextWindowSize={contextWindowSize}
+              symbolColor={theme.text.secondary}
+            />
+          )}
           <CategoryRow
             symbol={EMPTY}
             label={t('Free')}
@@ -291,9 +466,18 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
           symbolColor={theme.text.accent}
         />
       )}
+      {breakdown.instructionFiles !== undefined && (
+        <CategoryRow
+          symbol={FILLED}
+          label={t('Instruction files')}
+          tokens={breakdown.instructionFiles}
+          contextWindowSize={contextWindowSize}
+          symbolColor={theme.text.accent}
+        />
+      )}
       <CategoryRow
         symbol={FILLED}
-        label={t('Memory files')}
+        label={t(memoryLabel)}
         tokens={breakdown.memoryFiles}
         contextWindowSize={contextWindowSize}
         symbolColor={theme.text.accent}
@@ -305,14 +489,34 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
         contextWindowSize={contextWindowSize}
         symbolColor={theme.text.accent}
       />
-      {/* Only show Messages when we have real API data */}
-      {!isEstimated && (
+      {(breakdown.startupContext ?? 0) > 0 && (
+        <CategoryRow
+          symbol={FILLED}
+          label={t('Startup context')}
+          tokens={breakdown.startupContext!}
+          contextWindowSize={contextWindowSize}
+          symbolColor={theme.text.accent}
+        />
+      )}
+      {/* Show Messages whenever a token count is available, or when an
+          estimated history (after /model, /restore or a resume) drives the
+          tier. */}
+      {(hasTokenCount || breakdown.messages > 0) && (
         <CategoryRow
           symbol={FILLED}
           label={t('Messages')}
           tokens={breakdown.messages}
           contextWindowSize={contextWindowSize}
           symbolColor={theme.text.accent}
+        />
+      )}
+
+      {/* Three-tier compaction thresholds — visible even when isEstimated so
+          the user can see the auto-compact landscape before any API call. */}
+      {breakdown.thresholds && breakdown.currentTier && (
+        <CompactionThresholds
+          thresholds={breakdown.thresholds}
+          currentTier={breakdown.currentTier}
         />
       )}
 
@@ -350,11 +554,27 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
             </Box>
           )}
 
+          {instructionFiles.length > 0 && (
+            <Box flexDirection="column" marginTop={1}>
+              <Text bold color={theme.text.primary}>
+                {t('Instruction files')}
+              </Text>
+              {[...instructionFiles]
+                .sort((a, b) => b.tokens - a.tokens)
+                .map((file) => (
+                  <DetailRow
+                    key={file.path}
+                    name={file.path}
+                    tokens={file.tokens}
+                  />
+                ))}
+            </Box>
+          )}
           {/* Memory files detail */}
           {sortedMemoryFiles.length > 0 && (
             <Box flexDirection="column" marginTop={1}>
               <Text bold color={theme.text.primary}>
-                {t('Memory files')}
+                {t(memoryLabel)}
               </Text>
               {sortedMemoryFiles.map((file) => (
                 <DetailRow
@@ -380,9 +600,6 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
                       <Text color={theme.text.link}>
                         {truncateName(skill.name, DETAIL_NAME_MAX_LEN)}
                       </Text>
-                      {skill.loaded && (
-                        <Text color={theme.status.success}> {t('active')}</Text>
-                      )}
                     </Box>
                     <Box flexGrow={1} justifyContent="flex-end">
                       <Text color={theme.text.secondary}>
@@ -395,7 +612,7 @@ export const ContextUsage: React.FC<ContextUsageProps> = ({
                     skill.bodyTokens > 0 && (
                       <Box width={CONTENT_WIDTH} paddingLeft={4}>
                         <Text color={theme.text.secondary}>{'  \u2514'} </Text>
-                        <Box width={30}>
+                        <Box width={BODY_LOADED_LABEL_WIDTH}>
                           <Text color={theme.text.secondary} italic>
                             {t('body loaded')}
                           </Text>

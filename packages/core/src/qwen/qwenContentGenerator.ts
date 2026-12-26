@@ -12,14 +12,13 @@ import { type Config } from '../config/config.js';
 import type {
   GenerateContentParameters,
   GenerateContentResponse,
-  CountTokensParameters,
-  CountTokensResponse,
   EmbedContentParameters,
   EmbedContentResponse,
 } from '@google/genai';
 import type { ContentGeneratorConfig } from '../core/contentGenerator.js';
 import { DEFAULT_DASHSCOPE_BASE_URL } from '../core/openaiContentGenerator/constants.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
+import { retryContext } from '../utils/retryContext.js';
 
 /**
  * Qwen Content Generator that uses Qwen OAuth tokens with automatic refresh
@@ -61,7 +60,7 @@ export class QwenContentGenerator extends OpenAIContentGenerator {
     const suffix = '/v1';
 
     // Normalize the URL: add protocol if missing, ensure /v1 suffix
-    const normalizedUrl = baseEndpoint.startsWith('http')
+    const normalizedUrl = /^https?:\/\//i.test(baseEndpoint)
       ? baseEndpoint
       : `https://${baseEndpoint}`;
 
@@ -139,7 +138,7 @@ export class QwenContentGenerator extends OpenAIContentGenerator {
     try {
       return await attemptOperation();
     } catch (error) {
-      if (this.isAuthError(error)) {
+      if (!retryContext.getStore()?.singleAttempt && this.isAuthError(error)) {
         // Use SharedTokenManager to properly refresh and persist the token
         // This ensures the refreshed token is saved to oauth_creds.json
         await this.sharedManager.getValidCredentials(this.qwenClient, true);
@@ -171,15 +170,6 @@ export class QwenContentGenerator extends OpenAIContentGenerator {
     return this.executeWithCredentialManagement(() =>
       super.generateContentStream(request, userPromptId),
     );
-  }
-
-  /**
-   * Override to use dynamic token and endpoint with automatic retry
-   */
-  override async countTokens(
-    request: CountTokensParameters,
-  ): Promise<CountTokensResponse> {
-    return super.countTokens(request);
   }
 
   /**

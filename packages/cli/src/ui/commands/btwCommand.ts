@@ -10,100 +10,61 @@ import type {
   SlashCommandActionReturn,
 } from './types.js';
 import { CommandKind } from './types.js';
-import { MessageType } from '../types.js';
-import type { HistoryItemBtw } from '../types.js';
 import { t } from '../../i18n/index.js';
-import type { GeminiClient } from '@qwen-code/qwen-code-core';
-import type { Content } from '@google/genai';
+import { BTW_MAX_INPUT_LENGTH } from '@qwen-code/qwen-code-core/utils/btwUtils.js';
+import {
+  getBtwSession,
+  type BtwOutcome,
+} from '@qwen-code/qwen-code-core/agents/btw-session.js';
+import { formatBtwToolCallNotice, showBtwRequest } from '../utils/btw-view.js';
+import { recordBtwUse } from '../../services/tips/index.js';
 
-function makeBtwPromptId(sessionId: string): string {
-  return `${sessionId}########btw-${Date.now()}`;
+function formatBtwError(error: string): string {
+  return t('Failed to answer btw question: {{error}}', { error });
 }
 
-function formatBtwError(error: unknown): string {
-  return t('Failed to answer btw question: {{error}}', {
-    error:
-      error instanceof Error ? error.message : String(error || 'Unknown error'),
-  });
-}
-
-// Keep only the most recent history messages to limit token usage for side
-// questions. MAX_BTW_HISTORY_MESSAGES caps the number of history Content
-// entries included as context before the /btw question is appended.
-const MAX_BTW_HISTORY_MESSAGES = 20;
-
-function trimHistory(history: Content[]): Content[] {
-  if (history.length <= MAX_BTW_HISTORY_MESSAGES) {
-    return history;
+function outcomeToMessage(outcome: BtwOutcome): SlashCommandActionReturn {
+  switch (outcome.kind) {
+    case 'answered':
+      return {
+        type: 'message',
+        messageType: 'info',
+        content: outcome.response,
+      };
+    case 'tool-call':
+      return {
+        type: 'message',
+        messageType: 'info',
+        content: formatBtwToolCallNotice(outcome.toolName),
+      };
+    case 'empty':
+      return {
+        type: 'message',
+        messageType: 'info',
+        content: t('No response received.'),
+      };
+    case 'unavailable':
+      return {
+        type: 'message',
+        messageType: 'error',
+        content: formatBtwError(
+          t('No conversation context available for /btw'),
+        ),
+      };
+    case 'failed':
+      return {
+        type: 'message',
+        messageType: 'error',
+        content: formatBtwError(outcome.error),
+      };
+    case 'cancelled':
+    default:
+      return {
+        type: 'message',
+        messageType: 'error',
+        content: formatBtwError(t('Cancelled')),
+      };
   }
-  // Slice from the end, ensuring we start on a 'user' message so the
-  // alternating user/model pattern is preserved.
-  const sliced = history.slice(-MAX_BTW_HISTORY_MESSAGES);
-  if (sliced[0]?.role === 'model' && sliced.length > 1) {
-    return sliced.slice(1);
-  }
-  return sliced;
-}
-
-/**
- * Helper to make the ephemeral generateContent call and extract the answer.
- * Uses a snapshot of the current conversation history as context.
- */
-async function askBtw(
-  geminiClient: GeminiClient,
-  model: string,
-  question: string,
-  abortSignal: AbortSignal,
-  promptId: string,
-): Promise<string> {
-  const history = trimHistory(geminiClient.getHistory(true));
-
-  // Side-question guidance sent as a user message (not a system instruction).
-  // Inspired by Claude Code's design:
-  // - Emphasizes direct answering without tools
-  // - Clarifies the isolated nature of the side question
-  // - Prevents the model from promising actions it can't take
-  const response = await geminiClient.generateContent(
-    [
-      ...history,
-      {
-        role: 'user',
-        parts: [
-          {
-            text: `[This is a side question - answer directly and concisely.
-
-IMPORTANT:
-- You are a separate, lightweight agent spawned to answer this one question
-- The main conversation continues independently in the background
-- Do NOT reference being interrupted or what you were "previously doing"
-
-CRITICAL CONSTRAINTS:
-- You have NO tools available - you cannot read files, run commands, search, or take any actions
-- This is a one-off response in a single turn
-- You can ONLY provide information based on what you already know from the conversation context
-- NEVER say things like "Let me try...", "I'll now...", "Let me check...", or promise to take any action
-- If you don't know the answer, say so - do not offer to look it up or investigate
-
-Simply answer the question directly with the information you have.]
-
-${question}`,
-          },
-        ],
-      },
-    ],
-    {},
-    abortSignal,
-    model,
-    promptId,
-  );
-
-  const parts = response.candidates?.[0]?.content?.parts;
-  return (
-    parts
-      ?.map((part) => part.text)
-      .filter((text): text is string => typeof text === 'string')
-      .join('') || t('No response received.')
-  );
 }
 
 export const btwCommand: SlashCommand = {
@@ -114,15 +75,23 @@ export const btwCommand: SlashCommand = {
     );
   },
   kind: CommandKind.BUILT_IN,
+  supportedModes: ['interactive', 'acp'] as const,
   action: async (
     context: CommandContext,
     args: string,
   ): Promise<void | SlashCommandActionReturn> => {
     const question = args.trim();
-    const executionMode = context.executionMode ?? 'interactive';
-    const abortSignal = context.abortSignal ?? new AbortController().signal;
+    const { config } = context.services;
+    const interactive =
+      (context.executionMode ?? 'interactive') === 'interactive';
 
     if (!question) {
+      const session = config && interactive ? getBtwSession(config) : null;
+      const reopenId = session?.getReopenTargetId();
+      if (session && reopenId) {
+        showBtwRequest(context.ui, session, reopenId);
+        return;
+      }
       return {
         type: 'message',
         messageType: 'error',
@@ -130,8 +99,15 @@ export const btwCommand: SlashCommand = {
       };
     }
 
-    const { config } = context.services;
-    const { ui } = context;
+    if (question.length > BTW_MAX_INPUT_LENGTH) {
+      return {
+        type: 'message',
+        messageType: 'error',
+        content: t('Question too long (max {{max}} chars)', {
+          max: String(BTW_MAX_INPUT_LENGTH),
+        }),
+      };
+    }
 
     if (!config) {
       return {
@@ -141,11 +117,7 @@ export const btwCommand: SlashCommand = {
       };
     }
 
-    const geminiClient = config.getGeminiClient();
-    const model = config.getModel();
-    const sessionId = config.getSessionId();
-
-    if (!model) {
+    if (!config.getModel()) {
       return {
         type: 'message',
         messageType: 'error',
@@ -153,114 +125,16 @@ export const btwCommand: SlashCommand = {
       };
     }
 
-    // ACP mode: return a stream_messages async generator
-    if (executionMode === 'acp') {
-      const btwPromptId = makeBtwPromptId(sessionId);
-      const messages = async function* () {
-        try {
-          yield {
-            messageType: 'info' as const,
-            content: t('Thinking...'),
-          };
-
-          const answer = await askBtw(
-            geminiClient,
-            model,
-            question,
-            abortSignal,
-            btwPromptId,
-          );
-
-          yield {
-            messageType: 'info' as const,
-            content: `btw> ${question}\n${answer}`,
-          };
-        } catch (error) {
-          yield {
-            messageType: 'error' as const,
-            content: formatBtwError(error),
-          };
-        }
-      };
-
-      return { type: 'stream_messages', messages: messages() };
+    const session = getBtwSession(config);
+    if (!interactive) {
+      const { done } = session.ask(question, { signal: context.abortSignal });
+      return outcomeToMessage(await done);
     }
 
-    // Non-interactive mode: return a simple message result
-    if (executionMode === 'non_interactive') {
-      try {
-        const btwPromptId = makeBtwPromptId(sessionId);
-        const answer = await askBtw(
-          geminiClient,
-          model,
-          question,
-          abortSignal,
-          btwPromptId,
-        );
-        return {
-          type: 'message',
-          messageType: 'info',
-          content: `btw> ${question}\n${answer}`,
-        };
-      } catch (error) {
-        return {
-          type: 'message',
-          messageType: 'error',
-          content: formatBtwError(error),
-        };
-      }
-    }
-
-    // Interactive mode: use dedicated btwItem state for the fixed bottom area.
-    // This does NOT occupy pendingItem, so the main conversation is never blocked.
-
-    // Cancel any previous in-flight btw before starting a new one.
-    ui.cancelBtw();
-
-    const btwAbortController = new AbortController();
-    const btwSignal = btwAbortController.signal;
-    ui.btwAbortControllerRef.current = btwAbortController;
-
-    const pendingItem: HistoryItemBtw = {
-      type: MessageType.BTW,
-      btw: {
-        question,
-        answer: '',
-        isPending: true,
-      },
-    };
-    ui.setBtwItem(pendingItem);
-
-    // Fire-and-forget: run the API call in the background so the main
-    // conversation is not blocked while waiting for the btw answer.
-    const btwPromptId = makeBtwPromptId(sessionId);
-    void askBtw(geminiClient, model, question, btwSignal, btwPromptId)
-      .then((answer) => {
-        if (btwSignal.aborted) return;
-
-        ui.btwAbortControllerRef.current = null;
-        const completedItem: HistoryItemBtw = {
-          type: MessageType.BTW,
-          btw: {
-            question,
-            answer,
-            isPending: false,
-          },
-        };
-        ui.setBtwItem(completedItem);
-      })
-      .catch((error) => {
-        if (btwSignal.aborted) return;
-
-        ui.btwAbortControllerRef.current = null;
-        ui.setBtwItem(null);
-        ui.addItem(
-          {
-            type: MessageType.ERROR,
-            text: formatBtwError(error),
-          },
-          Date.now(),
-        );
-      });
+    // The request runs in the session store, so the main conversation is not
+    // blocked and a newer /btw does not cancel this one.
+    recordBtwUse();
+    const { id } = session.ask(question);
+    showBtwRequest(context.ui, session, id);
   },
 };

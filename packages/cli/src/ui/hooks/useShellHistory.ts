@@ -4,16 +4,34 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import * as fs from 'node:fs/promises';
-import * as path from 'node:path';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import { isNodeError } from '@qwen-code/qwen-code-core/utils/errors.js';
 import {
-  createDebugLogger,
-  isNodeError,
-  Storage,
-} from '@qwen-code/qwen-code-core';
+  appendShellHistoryFile,
+  parseShellHistoryText,
+  SHELL_HISTORY_MAX_ENTRIES,
+} from '../../utils/shell-history-file.js';
+import { registerCleanup } from '../../utils/cleanup.js';
 
-const MAX_HISTORY_LENGTH = 100;
+const pendingShellHistoryWrites = new Set<Promise<void>>();
+let unregisterExitDrain: (() => void) | undefined;
+
+function trackShellHistoryWrite(write: Promise<void>): void {
+  if (pendingShellHistoryWrites.size === 0) {
+    unregisterExitDrain = registerCleanup(async () => {
+      // Include writes that arrive while the exit drain is already active.
+      while (pendingShellHistoryWrites.size > 0) {
+        await Promise.all([...pendingShellHistoryWrites]);
+      }
+    });
+  }
+  pendingShellHistoryWrites.add(write);
+}
+
+const MAX_HISTORY_LENGTH = SHELL_HISTORY_MAX_ENTRIES;
 const debugLogger = createDebugLogger('SHELL_HISTORY');
 
 export interface UseShellHistoryReturn {
@@ -36,25 +54,7 @@ async function getHistoryFilePath(
 async function readHistoryFile(filePath: string): Promise<string[]> {
   try {
     const text = await fs.readFile(filePath, 'utf-8');
-    const result: string[] = [];
-    let cur = '';
-
-    for (const raw of text.split(/\r?\n/)) {
-      if (!raw.trim()) continue;
-      const line = raw;
-
-      const m = cur.match(/(\\+)$/);
-      if (m && m[1].length % 2) {
-        // odd number of trailing '\'
-        cur = cur.slice(0, -1) + ' ' + line;
-      } else {
-        if (cur) result.push(cur);
-        cur = line;
-      }
-    }
-
-    if (cur) result.push(cur);
-    return result;
+    return parseShellHistoryText(text);
   } catch (err) {
     if (isNodeError(err) && err.code === 'ENOENT') return [];
     debugLogger.error('Error reading history:', err);
@@ -62,13 +62,9 @@ async function readHistoryFile(filePath: string): Promise<string[]> {
   }
 }
 
-async function writeHistoryFile(
-  filePath: string,
-  history: string[],
-): Promise<void> {
+async function writeHistoryFile(filePath: string, command: string) {
   try {
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, history.join('\n'));
+    await appendShellHistoryFile(filePath, command);
   } catch (error) {
     debugLogger.error('Error writing shell history:', error);
   }
@@ -81,15 +77,25 @@ export function useShellHistory(
   const [history, setHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState(-1);
   const [historyFilePath, setHistoryFilePath] = useState<string | null>(null);
+  const writeQueuesRef = useRef(new Map<string, Promise<void>>());
 
   useEffect(() => {
+    let cancelled = false;
+
     async function loadHistory() {
       const filePath = await getHistoryFilePath(projectRoot, storage);
+      if (cancelled) return;
       setHistoryFilePath(filePath);
       const loadedHistory = await readHistoryFile(filePath);
-      setHistory(loadedHistory.reverse()); // Newest first
+      if (!cancelled) {
+        setHistory(loadedHistory.reverse()); // Newest first
+      }
     }
     loadHistory();
+
+    return () => {
+      cancelled = true;
+    };
   }, [projectRoot, storage]);
 
   const addCommandToHistory = useCallback(
@@ -101,8 +107,23 @@ export function useShellHistory(
         .slice(0, MAX_HISTORY_LENGTH)
         .filter(Boolean);
       setHistory(newHistory);
-      // Write to file in reverse order (oldest first)
-      writeHistoryFile(historyFilePath, [...newHistory].reverse());
+      const queues = writeQueuesRef.current;
+      const previous = queues.get(historyFilePath) ?? Promise.resolve();
+      const write = () => writeHistoryFile(historyFilePath, command);
+      const next = previous.then(write, write);
+      queues.set(historyFilePath, next);
+      trackShellHistoryWrite(next);
+      const cleanup = () => {
+        if (queues.get(historyFilePath) === next) {
+          queues.delete(historyFilePath);
+        }
+        pendingShellHistoryWrites.delete(next);
+        if (pendingShellHistoryWrites.size === 0) {
+          unregisterExitDrain?.();
+          unregisterExitDrain = undefined;
+        }
+      };
+      void next.then(cleanup, cleanup);
       setHistoryIndex(-1);
     },
     [history, historyFilePath],

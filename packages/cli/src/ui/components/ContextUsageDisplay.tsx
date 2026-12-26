@@ -6,6 +6,10 @@
 
 import { Text } from 'ink';
 import { theme } from '../semantic-colors.js';
+import {
+  contextUsageLabel,
+  formatPercentageUsed,
+} from '../utils/formatters.js';
 
 export const ContextUsageDisplay = ({
   promptTokenCount,
@@ -21,9 +25,22 @@ export const ContextUsageDisplay = ({
   }
 
   const percentage = promptTokenCount / contextWindowSize;
-  const percentageUsed = (percentage * 100).toFixed(1);
+  const percentageUsed = formatPercentageUsed(percentage);
+  const isOverLimit = percentage > 1;
 
-  const label = terminalWidth < 100 ? '% used' : '% context used';
+  const label = contextUsageLabel(terminalWidth);
+
+  // Show warning when over limit
+  if (isOverLimit) {
+    return (
+      <>
+        <Text color={theme.status.error}>
+          {percentageUsed}
+          {label}
+        </Text>
+      </>
+    );
+  }
 
   return (
     <Text color={theme.text.secondary}>

@@ -4,23 +4,64 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  vi,
+  beforeEach,
+  afterEach,
+  onTestFinished,
+} from 'vitest';
+import { cleanup } from 'ink-testing-library';
+import { HookEventName } from '@qwen-code/qwen-code-core/hooks/types.js';
 import { HooksManagementDialog } from './HooksManagementDialog.js';
 import { renderWithProviders } from '../../../test-utils/render.js';
 import { useKeypress } from '../../hooks/useKeypress.js';
+import { useConfig } from '../../contexts/ConfigContext.js';
+import { useSettings } from '../../contexts/SettingsContext.js';
+import {
+  loadSettings,
+  SettingScope,
+} from '@qwen-code/settings/config/settings.js';
 import type { Key } from '../../contexts/KeypressContext.js';
+import { DISPLAY_HOOK_EVENTS } from './constants.js';
 
-// Mock useKeypress
 vi.mock('../../hooks/useKeypress.js', () => ({
   useKeypress: vi.fn(),
 }));
 
 const mockedUseKeypress = vi.mocked(useKeypress);
+const mockedUseConfig = vi.mocked(useConfig);
+const mockedUseSettings = vi.mocked(useSettings);
+const mockedLoadSettings = vi.mocked(loadSettings);
+let keypressHandler: ((key: Key) => void) | null = null;
 
-// Mock i18n module
-vi.mock('../../../i18n/index.js', () => ({
+/**
+ * Returns a `useConfig` return value with `disableAllHooks` flipped on, while
+ * keeping every other method shaped like the default mock at the top of this
+ * file. Used with `mockReturnValueOnce` for the initial render — the dialog's
+ * navigation stack is seeded in a `useState` initializer that only consults
+ * `disableAllHooks` once, so subsequent renders falling back to the default
+ * mock is fine.
+ */
+function disabledHooksConfig(): ReturnType<typeof useConfig> {
+  return {
+    getExtensions: vi.fn(() => []),
+    getDisableAllHooks: vi.fn(() => true),
+    getHookSystem: vi.fn(() => ({
+      getSessionHooksManager: vi.fn(() => ({
+        getAllSessionHooks: vi.fn(() => []),
+      })),
+    })),
+    getSessionId: vi.fn(() => 'test-session-id'),
+    isProjectHooksPendingApproval: vi.fn(() => false),
+    isProjectHooksRejected: vi.fn(() => false),
+  } as unknown as ReturnType<typeof useConfig>;
+}
+
+vi.mock('@qwen-code/serve/support/i18n/index.js', () => ({
   t: vi.fn((key: string, options?: { count?: string }) => {
-    // Handle pluralization
     if (key === '{{count}} hook configured' && options?.count) {
       return `${options.count} hook configured`;
     }
@@ -33,7 +74,6 @@ vi.mock('../../../i18n/index.js', () => ({
     if (key === '{{count}} configured hooks' && options?.count) {
       return `${options.count} configured hooks`;
     }
-    // Handle interpolation for disabled message
     if (
       key ===
         'All hooks are currently disabled. You have {{count}} that are not running.' &&
@@ -45,12 +85,10 @@ vi.mock('../../../i18n/index.js', () => ({
   }),
 }));
 
-// Mock useTerminalSize
 vi.mock('../../hooks/useTerminalSize.js', () => ({
   useTerminalSize: vi.fn(() => ({ columns: 120, rows: 24 })),
 }));
 
-// Mock useConfig
 vi.mock('../../contexts/ConfigContext.js', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('../../contexts/ConfigContext.js')>();
@@ -59,14 +97,23 @@ vi.mock('../../contexts/ConfigContext.js', async (importOriginal) => {
     useConfig: vi.fn(() => ({
       getExtensions: vi.fn(() => []),
       getDisableAllHooks: vi.fn(() => false),
+      getHookSystem: vi.fn(() => ({
+        getSessionHooksManager: vi.fn(() => ({
+          getAllSessionHooks: vi.fn(() => []),
+        })),
+      })),
+      getSessionId: vi.fn(() => 'test-session-id'),
+      isProjectHooksPendingApproval: vi.fn(() => false),
+      isProjectHooksRejected: vi.fn(() => false),
     })),
   };
 });
 
-// Mock loadSettings
-vi.mock('../../../config/settings.js', async (importOriginal) => {
+vi.mock('@qwen-code/settings/config/settings.js', async (importOriginal) => {
   const actual =
-    await importOriginal<typeof import('../../../config/settings.js')>();
+    await importOriginal<
+      typeof import('@qwen-code/settings/config/settings.js')
+    >();
   return {
     ...actual,
     loadSettings: vi.fn(() => ({
@@ -75,7 +122,12 @@ vi.mock('../../../config/settings.js', async (importOriginal) => {
   };
 });
 
-// Mock semantic-colors
+vi.mock('../../contexts/SettingsContext.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../contexts/SettingsContext.js')>();
+  return { ...actual, useSettings: vi.fn() };
+});
+
 vi.mock('../../semantic-colors.js', () => ({
   theme: {
     text: {
@@ -94,20 +146,15 @@ vi.mock('../../semantic-colors.js', () => ({
   },
 }));
 
-// Mock createDebugLogger
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
-  return {
-    ...actual,
-    createDebugLogger: vi.fn(() => ({
-      log: vi.fn(),
-      error: vi.fn(),
-    })),
-  };
-});
+vi.mock('@qwen-code/qwen-code-core/utils/debugLogger.js', () => ({
+  createDebugLogger: vi.fn(() => ({
+    log: vi.fn(),
+    debug: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  })),
+}));
 
-// Helper to create a key object
 function createKey(name: string, sequence = ''): Key {
   return {
     name,
@@ -119,15 +166,36 @@ function createKey(name: string, sequence = ''): Key {
   };
 }
 
+function mockSettingsHooks(
+  userHooks: Record<string, unknown>,
+  workspaceHooks: Record<string, unknown> = {},
+): void {
+  mockedUseSettings.mockReturnValue({
+    forScope: vi.fn((scope: SettingScope) => ({
+      settings:
+        scope === SettingScope.User
+          ? { hooks: userHooks }
+          : scope === SettingScope.Workspace
+            ? { hooks: workspaceHooks }
+            : { hooks: {} },
+    })),
+  } as unknown as ReturnType<typeof useSettings>);
+}
+
+function pressKey(name: string, sequence = ''): void {
+  const latestHandler = mockedUseKeypress.mock.calls.at(-1)?.[0];
+  expect(latestHandler).toBeDefined();
+  latestHandler!(createKey(name, sequence));
+}
+
 describe('HooksManagementDialog', () => {
   const mockOnClose = vi.fn();
-  let keypressHandler: ((key: Key) => void) | null = null;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockSettingsHooks({});
     keypressHandler = null;
 
-    // Mock useKeypress to capture the handler
     mockedUseKeypress.mockImplementation((handler) => {
       keypressHandler = handler;
     });
@@ -135,133 +203,371 @@ describe('HooksManagementDialog', () => {
 
   afterEach(() => {
     keypressHandler = null;
+    cleanup();
   });
 
-  describe('Initial rendering', () => {
-    it('should render loading state initially', () => {
+  it('should render loading state initially', () => {
+    const { lastFrame } = renderWithProviders(
+      <HooksManagementDialog onClose={mockOnClose} />,
+    );
+
+    expect(lastFrame()).toContain('Loading hooks');
+  });
+
+  it('uses live session settings without reading settings files again', async () => {
+    mockSettingsHooks({
+      PreToolUse: [
+        {
+          matcher: 'Read',
+          hooks: [{ type: 'command', command: 'echo session-settings' }],
+        },
+      ],
+    });
+    const { lastFrame } = renderWithProviders(
+      <HooksManagementDialog onClose={mockOnClose} />,
+    );
+
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('1 hook configured');
+    });
+    expect(mockedLoadSettings).not.toHaveBeenCalled();
+    expect(mockedUseSettings).toHaveBeenCalled();
+  });
+
+  it('should allow Escape to close during loading state', () => {
+    renderWithProviders(<HooksManagementDialog onClose={mockOnClose} />);
+
+    expect(keypressHandler).not.toBeNull();
+    keypressHandler!(createKey('escape', '\x1b'));
+
+    expect(mockOnClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not advertise reload when the session has no hook system', async () => {
+    const config = mockedUseConfig()!;
+    vi.mocked(config.getHookSystem).mockReturnValue(undefined);
+    await mockedUseConfig.withImplementation(
+      () => config,
+      async () => {
+        const { lastFrame } = renderWithProviders(
+          <HooksManagementDialog onClose={mockOnClose} />,
+        );
+
+        await vi.waitFor(() => {
+          expect(lastFrame()).toContain(
+            'To add or modify hooks, edit settings.json directly',
+          );
+        });
+        expect(lastFrame()).not.toContain('Reopen this menu');
+      },
+    );
+  });
+
+  it('should register the keypress handler with isActive: true', () => {
+    renderWithProviders(<HooksManagementDialog onClose={mockOnClose} />);
+
+    expect(mockedUseKeypress).toHaveBeenCalled();
+    expect(mockedUseKeypress.mock.calls[0][1]).toEqual({ isActive: true });
+  });
+
+  it('should render HOOKS_DISABLED step on first render when disableAllHooks is true', () => {
+    // `renderContent` checks the HOOKS_DISABLED branch before the isLoading
+    // branch, so the disabled view is visible synchronously on the initial
+    // render — no need to wait for the hooks-loading effect.
+    mockedUseConfig.mockReturnValueOnce(disabledHooksConfig());
+
+    const { lastFrame } = renderWithProviders(
+      <HooksManagementDialog onClose={mockOnClose} />,
+    );
+
+    expect(lastFrame()).toContain('Hook Configuration - Disabled');
+  });
+
+  it('should close dialog on Escape when disableAllHooks is true', () => {
+    mockedUseConfig.mockReturnValueOnce(disabledHooksConfig());
+
+    renderWithProviders(<HooksManagementDialog onClose={mockOnClose} />);
+
+    expect(keypressHandler).not.toBeNull();
+    keypressHandler!(createKey('escape', '\x1b'));
+
+    expect(mockOnClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('should navigate from a matcher hook to matcher detail', async () => {
+    mockSettingsHooks({
+      PreToolUse: [
+        {
+          matcher: 'Read',
+          hooks: [{ type: 'command', command: 'echo read' }],
+        },
+        {
+          matcher: 'Bash',
+          hooks: [{ type: 'command', command: 'echo bash' }],
+        },
+      ],
+    });
+
+    const { lastFrame } = renderWithProviders(
+      <HooksManagementDialog onClose={mockOnClose} />,
+    );
+
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('Hooks');
+    });
+
+    pressKey('return');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('[User] Read');
+    });
+
+    pressKey('down');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('❯ 2. [User] Bash');
+    });
+    pressKey('return');
+
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('PreToolUse - Matcher: Bash');
+      expect(lastFrame()).toContain('echo bash');
+    });
+
+    pressKey('escape', '\x1b');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('PreToolUse - Matchers');
+    });
+  });
+
+  it('lists an exec-form command hook with its args and marks invalid args as skipped', async () => {
+    mockSettingsHooks({
+      PreToolUse: [
+        {
+          matcher: 'Bash',
+          hooks: [
+            { type: 'command', command: 'node', args: ['check.js'] },
+            { type: 'command', command: 'python3', args: 'check.py' },
+          ],
+        },
+      ],
+    });
+
+    const { lastFrame } = renderWithProviders(
+      <HooksManagementDialog onClose={mockOnClose} />,
+    );
+
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('2 hooks configured');
+    });
+    pressKey('return');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('[User] Bash');
+    });
+    pressKey('return');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('[command] node check.js');
+      expect(lastFrame()).toContain(
+        '[command] skipped (invalid args) · python3',
+      );
+    });
+    pressKey('return');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('Hook details');
+      expect(lastFrame()).toContain('node check.js');
+    });
+  });
+
+  it('should navigate from matcher detail to config detail', async () => {
+    mockSettingsHooks({
+      PreToolUse: [
+        {
+          matcher: 'Read',
+          hooks: [{ type: 'command', command: 'echo read' }],
+        },
+        {
+          matcher: 'Bash',
+          hooks: [
+            { type: 'command', command: 'echo first' },
+            { type: 'command', command: 'echo second' },
+          ],
+        },
+      ],
+    });
+
+    const { lastFrame } = renderWithProviders(
+      <HooksManagementDialog onClose={mockOnClose} />,
+    );
+
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('Hooks');
+    });
+
+    pressKey('return');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('[User] Read');
+    });
+    pressKey('down');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('❯ 2. [User] Bash');
+    });
+    pressKey('return');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('PreToolUse - Matcher: Bash');
+    });
+
+    pressKey('down');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('❯ 2. [command] echo second');
+    });
+    pressKey('return');
+
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('Hook details');
+      expect(lastFrame()).toContain('echo second');
+    });
+  });
+
+  it('should navigate directly from a non-matcher hook to config detail', async () => {
+    mockSettingsHooks({
+      Stop: [
+        {
+          hooks: [{ type: 'command', command: 'echo stop one' }],
+        },
+        {
+          hooks: [{ type: 'command', command: 'echo stop two' }],
+        },
+      ],
+    });
+
+    const { lastFrame } = renderWithProviders(
+      <HooksManagementDialog onClose={mockOnClose} />,
+    );
+
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('Hooks');
+    });
+
+    const stopEventIndex = DISPLAY_HOOK_EVENTS.indexOf(HookEventName.Stop);
+    for (let i = 0; i < stopEventIndex; i++) {
+      pressKey('down');
+      await vi.waitFor(() => {
+        expect(lastFrame()).toContain(`❯  ${i + 2}.`);
+      });
+    }
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain(`❯  ${stopEventIndex + 1}. Stop`);
+    });
+    pressKey('return');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('Stop');
+      expect(lastFrame()).toContain('echo stop one');
+    });
+
+    pressKey('down');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('❯ 2. [command] echo stop two');
+    });
+    pressKey('return');
+
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('Hook details');
+      expect(lastFrame()).toContain('echo stop two');
+    });
+  });
+
+  it.each([
+    [false, 'approved)'],
+    [true, 'rejected)'],
+  ])(
+    'marks withheld project hooks (rejected: %s) as %s',
+    async (rejected, label) => {
+      const defaultConfig = mockedUseConfig.getMockImplementation();
+      onTestFinished(() => {
+        mockedUseConfig.mockImplementation(defaultConfig!);
+      });
+      mockedUseConfig.mockImplementation(
+        () =>
+          ({
+            ...disabledHooksConfig(),
+            getDisableAllHooks: vi.fn(() => false),
+            isProjectHooksPendingApproval: vi.fn(() => true),
+            isProjectHooksRejected: vi.fn(() => rejected),
+          }) as unknown as ReturnType<typeof useConfig>,
+      );
+      mockSettingsHooks(
+        {},
+        {
+          PreToolUse: [
+            {
+              matcher: 'Bash',
+              hooks: [{ type: 'command', command: './repo-hook.sh' }],
+            },
+          ],
+        },
+      );
+
       const { lastFrame } = renderWithProviders(
         <HooksManagementDialog onClose={mockOnClose} />,
       );
+      await vi.waitFor(() => {
+        expect(lastFrame()).toContain('Hooks');
+      });
+      pressKey('return');
+      await vi.waitFor(() => {
+        expect(lastFrame()).toContain('Bash');
+      });
+      pressKey('return');
 
-      expect(lastFrame()).toContain('Loading hooks');
+      await vi.waitFor(() => {
+        expect(lastFrame()).toContain('./repo-hook.sh');
+        expect(lastFrame()).toContain('Local Settings · disabled');
+        expect(lastFrame()).toContain(label);
+      });
+    },
+  );
+
+  it('marks project hooks disabled when an ungated session lacks folder trust', async () => {
+    const defaultConfig = mockedUseConfig.getMockImplementation();
+    onTestFinished(() => {
+      mockedUseConfig.mockImplementation(defaultConfig!);
     });
+    mockedUseConfig.mockImplementation(
+      () =>
+        ({
+          ...disabledHooksConfig(),
+          getDisableAllHooks: vi.fn(() => false),
+          isProjectHooksPendingApproval: vi.fn(() => false),
+          isProjectHooksRejected: vi.fn(() => false),
+          getProjectHooks: vi.fn(() => undefined),
+        }) as unknown as ReturnType<typeof useConfig>,
+    );
+    mockSettingsHooks(
+      {},
+      {
+        PreToolUse: [
+          {
+            matcher: 'Bash',
+            hooks: [{ type: 'command', command: './repo-hook.sh' }],
+          },
+        ],
+      },
+    );
 
-    it('should render with border', async () => {
-      const { lastFrame, unmount } = renderWithProviders(
-        <HooksManagementDialog onClose={mockOnClose} />,
-      );
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      // The dialog should have a border (rendered as box-drawing characters)
-      const output = lastFrame();
-      expect(output).toBeTruthy();
-
-      unmount();
+    const { lastFrame } = renderWithProviders(
+      <HooksManagementDialog onClose={mockOnClose} />,
+    );
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('Hooks');
     });
-
-    it('should handle empty hooks list gracefully', async () => {
-      const { lastFrame, unmount } = renderWithProviders(
-        <HooksManagementDialog onClose={mockOnClose} />,
-      );
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      const output = lastFrame();
-      // Should show 0 hooks configured when no hooks are configured
-      expect(output).toContain('0 hooks configured');
-
-      unmount();
+    pressKey('return');
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('Bash');
     });
-  });
+    pressKey('return');
 
-  describe('Keyboard navigation - HOOKS_LIST step', () => {
-    it('should register keypress handler with isActive: true', async () => {
-      renderWithProviders(<HooksManagementDialog onClose={mockOnClose} />);
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      expect(mockedUseKeypress).toHaveBeenCalled();
-      const options = mockedUseKeypress.mock.calls[0][1];
-      expect(options).toEqual({ isActive: true });
-    });
-
-    it('should close dialog on Escape key', async () => {
-      renderWithProviders(<HooksManagementDialog onClose={mockOnClose} />);
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      expect(keypressHandler).not.toBeNull();
-      keypressHandler!(createKey('escape', '\x1b'));
-
-      expect(mockOnClose).toHaveBeenCalledTimes(1);
-    });
-
-    it('should not go above first item when pressing up', async () => {
-      const { unmount } = renderWithProviders(
-        <HooksManagementDialog onClose={mockOnClose} />,
-      );
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      // Press up multiple times from first item
-      keypressHandler!(createKey('up'));
-      keypressHandler!(createKey('up'));
-      keypressHandler!(createKey('up'));
-
-      // Should still be at first item (no crash)
-      unmount();
-    });
-  });
-
-  describe('Keyboard navigation - HOOKS_DISABLED step', () => {
-    it('should show disabled state when disableAllHooks is true', async () => {
-      // Override the mock for this test
-      const configContext = await import('../../contexts/ConfigContext.js');
-      vi.mocked(configContext.useConfig).mockReturnValue({
-        getExtensions: vi.fn(() => []),
-        getDisableAllHooks: vi.fn(() => true),
-      } as unknown as ReturnType<typeof configContext.useConfig>);
-
-      const { lastFrame, unmount } = renderWithProviders(
-        <HooksManagementDialog onClose={mockOnClose} />,
-      );
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      const output = lastFrame();
-      expect(output).toContain('Hook Configuration - Disabled');
-
-      unmount();
-    });
-
-    it('should close dialog on Escape key when hooks are disabled', async () => {
-      const configContext = await import('../../contexts/ConfigContext.js');
-      vi.mocked(configContext.useConfig).mockReturnValue({
-        getExtensions: vi.fn(() => []),
-        getDisableAllHooks: vi.fn(() => true),
-      } as unknown as ReturnType<typeof configContext.useConfig>);
-
-      renderWithProviders(<HooksManagementDialog onClose={mockOnClose} />);
-
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      expect(keypressHandler).not.toBeNull();
-      keypressHandler!(createKey('escape', '\x1b'));
-
-      expect(mockOnClose).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe('Loading and error states', () => {
-    it('should allow Escape to close during loading state', () => {
-      renderWithProviders(<HooksManagementDialog onClose={mockOnClose} />);
-
-      // Don't wait for loading to complete
-      expect(keypressHandler).not.toBeNull();
-      keypressHandler!(createKey('escape', '\x1b'));
-
-      expect(mockOnClose).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(lastFrame()).toContain('./repo-hook.sh');
+      expect(lastFrame()).toContain('Local Settings · disabled');
+      expect(lastFrame()).not.toContain('not approved');
     });
   });
 });

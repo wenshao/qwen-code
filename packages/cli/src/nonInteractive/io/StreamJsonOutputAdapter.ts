@@ -7,9 +7,12 @@
 import { randomUUID } from 'node:crypto';
 import type {
   Config,
+  ServerLlmStreamEvent,
   ToolCallRequestInfo,
   McpToolProgressData,
+  ShellProgressData,
 } from '@qwen-code/qwen-code-core';
+import { LlmEventType } from '@qwen-code/qwen-code-core/core/turn.js';
 import type {
   CLIAssistantMessage,
   CLIMessage,
@@ -26,6 +29,7 @@ import {
   type ResultOptions,
   type JsonOutputAdapterInterface,
 } from './BaseJsonOutputAdapter.js';
+import { observeHeadlessToolResultWire } from '../tool-result-boundary-diagnostics.js';
 
 /**
  * Stream JSON output adapter that emits messages immediately
@@ -37,16 +41,20 @@ export class StreamJsonOutputAdapter
   implements JsonOutputAdapterInterface
 {
   private mainTurnMessageStartEmitted = false;
+  private lastGoalStateSignature: string | undefined;
+  private readonly outputStream: NodeJS.WritableStream;
 
   constructor(
     config: Config,
     private readonly includePartialMessages: boolean,
+    outputStream?: NodeJS.WritableStream,
   ) {
     super(config);
+    this.outputStream = outputStream ?? process.stdout;
   }
 
   /**
-   * Emits message immediately to stdout (stream mode).
+   * Emits message immediately to the output stream (stream mode).
    */
   protected emitMessageImpl(message: CLIMessage | ControlMessage): void {
     // Track assistant messages for result generation
@@ -60,7 +68,19 @@ export class StreamJsonOutputAdapter
     }
 
     // Emit messages immediately in stream mode
-    process.stdout.write(`${JSON.stringify(message)}\n`);
+    const frame = `${JSON.stringify(message)}\n`;
+    if ('session_id' in message) {
+      observeHeadlessToolResultWire(message as CLIMessage, frame);
+    }
+    this.outputStream.write(frame);
+  }
+
+  /**
+   * Control-plane messages (control_request / control_response) share the
+   * same transport as data messages in stream mode.
+   */
+  protected override emitControlMessageImpl(message: ControlMessage): void {
+    this.outputStream.write(`${JSON.stringify(message)}\n`);
   }
 
   /**
@@ -73,6 +93,26 @@ export class StreamJsonOutputAdapter
   override startAssistantMessage(): void {
     this.mainTurnMessageStartEmitted = false;
     super.startAssistantMessage();
+  }
+
+  override restartAttempt(
+    preserveText: boolean,
+    discardedToolCalls: ToolCallRequestInfo[],
+  ): void {
+    if (preserveText && discardedToolCalls.length === 0) {
+      return;
+    }
+    // Stream frames cannot be retracted. Close the abandoned assistant first,
+    // then pair every flushed tool_use with a synthetic not-started result so
+    // transcript replay remains valid before the replacement attempt begins.
+    if (
+      this.mainAgentMessageState.messageStarted &&
+      !this.mainAgentMessageState.finalized
+    ) {
+      this.finalizeAssistantMessage();
+    }
+    this.emitDiscardedAttemptToolResults(discardedToolCalls);
+    super.restartAttempt(false, discardedToolCalls);
   }
 
   finalizeAssistantMessage(): CLIAssistantMessage {
@@ -109,6 +149,28 @@ export class StreamJsonOutputAdapter
 
   send(message: CLIMessage | ControlMessage): void {
     this.emitMessage(message);
+  }
+
+  override processEvent(event: ServerLlmStreamEvent): void {
+    if (event.type === LlmEventType.GoalState) {
+      const signature = JSON.stringify(event.value);
+      if (signature === this.lastGoalStateSignature) return;
+      this.lastGoalStateSignature = signature;
+      const partial: CLIPartialAssistantMessage = {
+        type: 'stream_event',
+        uuid: randomUUID(),
+        session_id: this.getSessionId(),
+        parent_tool_use_id: null,
+        event: {
+          type: 'goal_state',
+          goal_state: event.value,
+        },
+      };
+      this.emitMessageImpl(partial);
+      return;
+    }
+
+    super.processEvent(event);
   }
 
   /**
@@ -279,7 +341,7 @@ export class StreamJsonOutputAdapter
    */
   override emitToolProgress(
     request: ToolCallRequestInfo,
-    progress: McpToolProgressData,
+    progress: McpToolProgressData | ShellProgressData,
   ): void {
     if (!this.includePartialMessages) {
       return;

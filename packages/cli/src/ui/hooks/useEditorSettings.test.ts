@@ -3,6 +3,7 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+// @vitest-environment jsdom
 
 import {
   afterEach,
@@ -18,21 +19,17 @@ import { renderHook } from '@testing-library/react';
 import { useEditorSettings } from './useEditorSettings.js';
 import type { LoadedSettings } from '../../config/settings.js';
 import { SettingScope } from '../../config/settings.js';
-import { MessageType, type HistoryItem } from '../types.js';
+import { MessageType, type HistoryItemWithoutId } from '../types.js';
+import type { EditorType, Config } from '@qwen-code/qwen-code-core';
 import {
-  type EditorType,
   checkHasEditorType,
   allowEditorTypeInSandbox,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/utils/editor.js';
 
-vi.mock('@qwen-code/qwen-code-core', async () => {
-  const actual = await vi.importActual('@qwen-code/qwen-code-core');
-  return {
-    ...actual,
-    checkHasEditorType: vi.fn(() => true),
-    allowEditorTypeInSandbox: vi.fn(() => true),
-  };
-});
+vi.mock('@qwen-code/qwen-code-core/utils/editor.js', () => ({
+  checkHasEditorType: vi.fn(() => true),
+  allowEditorTypeInSandbox: vi.fn(() => true),
+}));
 
 const mockCheckHasEditorType = vi.mocked(checkHasEditorType);
 const mockAllowEditorTypeInSandbox = vi.mocked(allowEditorTypeInSandbox);
@@ -41,7 +38,7 @@ describe('useEditorSettings', () => {
   let mockLoadedSettings: LoadedSettings;
   let mockSetEditorError: MockedFunction<(error: string | null) => void>;
   let mockAddItem: MockedFunction<
-    (item: Omit<HistoryItem, 'id'>, timestamp: number) => void
+    (item: HistoryItemWithoutId, timestamp: number) => void
   >;
 
   beforeEach(() => {
@@ -95,8 +92,17 @@ describe('useEditorSettings', () => {
   });
 
   it('should handle editor selection successfully', () => {
+    const recordSlashCommand = vi.fn();
+    const config = {
+      getChatRecordingService: () => ({ recordSlashCommand }),
+    } as unknown as Config;
     const { result } = renderHook(() =>
-      useEditorSettings(mockLoadedSettings, mockSetEditorError, mockAddItem),
+      useEditorSettings(
+        mockLoadedSettings,
+        mockSetEditorError,
+        mockAddItem,
+        config,
+      ),
     );
 
     const editorType: EditorType = 'vscode';
@@ -120,6 +126,16 @@ describe('useEditorSettings', () => {
       },
       expect.any(Number),
     );
+    expect(recordSlashCommand).toHaveBeenCalledWith({
+      phase: 'result',
+      rawCommand: '/editor',
+      outputHistoryItems: [
+        {
+          type: MessageType.INFO,
+          text: 'Editor preference set to "vscode" in User settings.',
+        },
+      ],
+    });
 
     expect(mockSetEditorError).toHaveBeenCalledWith(null);
     expect(result.current.isEditorDialogOpen).toBe(false);

@@ -5,21 +5,24 @@
  */
 
 // File for 'gemini mcp' command
+import { commandMetadata } from './command-metadata.js';
 import type { CommandModule, Argv } from 'yargs';
 import { addCommand } from './mcp/add.js';
 import { removeCommand } from './mcp/remove.js';
 import { listCommand } from './mcp/list.js';
 import { reconnectCommand } from './mcp/reconnect.js';
+import { approveCommand, rejectCommand } from './mcp/approve.js';
 
 export const mcpCommand: CommandModule = {
-  command: 'mcp',
-  describe: 'Manage MCP servers',
+  ...commandMetadata.mcp,
   builder: (yargs: Argv) =>
     yargs
       .command(addCommand)
       .command(removeCommand)
       .command(listCommand)
       .command(reconnectCommand)
+      .command(approveCommand)
+      .command(rejectCommand)
       .demandCommand(1, 'You need at least one command before continuing.')
       .version(false),
   handler: () => {

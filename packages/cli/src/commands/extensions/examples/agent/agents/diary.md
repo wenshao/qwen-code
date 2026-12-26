@@ -10,8 +10,7 @@ tools:
   - ReadManyFiles
   - NotebookRead
   - WebFetch
-  - TodoWrite
-  - WebSearch
+  - TodoList
 modelConfig:
   model: qwen3-coder-plus
 ---

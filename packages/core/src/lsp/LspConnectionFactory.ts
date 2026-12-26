@@ -6,11 +6,39 @@
 
 import * as cp from 'node:child_process';
 import * as net from 'node:net';
+import { StringDecoder } from 'node:string_decoder';
 import { DEFAULT_LSP_REQUEST_TIMEOUT_MS } from './constants.js';
-import type { JsonRpcMessage } from './types.js';
+import type { JsonRpcMessage, LspProcessDiagnostics } from './types.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 
 const debugLogger = createDebugLogger('LSP');
+const MAX_STDERR_TAIL_BYTES = 8192;
+
+function trimTail(value: string, maxBytes: number): string {
+  const buffer = Buffer.from(value, 'utf8');
+  if (buffer.byteLength <= maxBytes) {
+    return value;
+  }
+  return buffer.subarray(buffer.byteLength - maxBytes).toString('utf8');
+}
+
+/**
+ * A JSON-RPC error reply from the server. The numeric `code` is kept because
+ * the message text alone cannot tell "this server does not implement the
+ * method" (-32601) apart from a request that was understood and failed, and
+ * callers must not excuse the second as they may the first. A reply that
+ * carries no numeric code yields `undefined` here, which matches no code and
+ * so keeps the caller's fail-closed behaviour.
+ */
+export class LspJsonRpcError extends Error {
+  constructor(
+    message: string,
+    readonly code: number | undefined,
+  ) {
+    super(message);
+    this.name = 'LspJsonRpcError';
+  }
+}
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -19,7 +47,7 @@ interface PendingRequest {
 }
 
 class JsonRpcConnection {
-  private buffer = '';
+  private buffer = Buffer.alloc(0);
   private nextId = 1;
   private disposed = false;
   private pendingRequests = new Map<string | number, PendingRequest>();
@@ -79,7 +107,11 @@ class JsonRpcConnection {
     }
     this.disposed = true;
     this.disposePending();
-    this.disposer?.();
+    try {
+      this.disposer?.();
+    } catch (error) {
+      debugLogger.warn('LSP disposer failed:', error);
+    }
   }
 
   private sendRequest(method: string, params: unknown): Promise<unknown> {
@@ -146,7 +178,10 @@ class JsonRpcConnection {
       return;
     }
 
-    this.buffer += chunk.toString('utf8');
+    // Content-Length counts UTF-8 bytes, so framing must stay in bytes: a
+    // string accumulator would compare UTF-16 code units against it and cut
+    // multi-byte characters at the wrong offset.
+    this.buffer = Buffer.concat([this.buffer, chunk]);
 
     while (true) {
       const headerEnd = this.buffer.indexOf('\r\n\r\n');
@@ -154,10 +189,10 @@ class JsonRpcConnection {
         break;
       }
 
-      const header = this.buffer.slice(0, headerEnd);
+      const header = this.buffer.subarray(0, headerEnd).toString('utf8');
       const lengthMatch = /Content-Length:\s*(\d+)/i.exec(header);
       if (!lengthMatch) {
-        this.buffer = this.buffer.slice(headerEnd + 4);
+        this.buffer = this.buffer.subarray(headerEnd + 4);
         continue;
       }
 
@@ -165,12 +200,14 @@ class JsonRpcConnection {
       const messageStart = headerEnd + 4;
       const messageEnd = messageStart + contentLength;
 
-      if (this.buffer.length < messageEnd) {
+      if (this.buffer.byteLength < messageEnd) {
         break;
       }
 
-      const body = this.buffer.slice(messageStart, messageEnd);
-      this.buffer = this.buffer.slice(messageEnd);
+      const body = this.buffer
+        .subarray(messageStart, messageEnd)
+        .toString('utf8');
+      this.buffer = this.buffer.subarray(messageEnd);
 
       try {
         const message = JSON.parse(body);
@@ -191,7 +228,10 @@ class JsonRpcConnection {
       this.pendingRequests.delete(message.id);
       if (message.error) {
         pending.reject(
-          new Error(message.error.message || 'LSP request failed'),
+          new LspJsonRpcError(
+            message.error.message || 'LSP request failed',
+            message.error.code,
+          ),
         );
       } else {
         pending.resolve(message.result);
@@ -221,7 +261,12 @@ class JsonRpcConnection {
     }
     const json = JSON.stringify(message);
     const header = `Content-Length: ${Buffer.byteLength(json, 'utf8')}\r\n\r\n`;
-    this.writer(header + json);
+    try {
+      this.writer(header + json);
+    } catch (error) {
+      debugLogger.warn('LSP write failed:', error);
+      this.end();
+    }
   }
 
   private disposePending(error?: Error): void {
@@ -236,6 +281,7 @@ class JsonRpcConnection {
 interface LspConnection {
   connection: JsonRpcConnection;
   process?: cp.ChildProcess;
+  processDiagnostics?: LspProcessDiagnostics;
   socket?: net.Socket;
 }
 
@@ -260,6 +306,9 @@ export class LspConnectionFactory {
         stdio: 'pipe',
         ...options,
       };
+      const processDiagnostics: LspProcessDiagnostics = {
+        stderrTail: '',
+      };
       const processInstance = cp.spawn(command, args, spawnOptions);
 
       const timeoutId = setTimeout(() => {
@@ -282,18 +331,51 @@ export class LspConnectionFactory {
           return;
         }
 
+        const stderrDecoder = new StringDecoder('utf8');
+        processInstance.stderr?.on('data', (chunk: Buffer) => {
+          processDiagnostics.stderrTail = trimTail(
+            processDiagnostics.stderrTail + stderrDecoder.write(chunk),
+            MAX_STDERR_TAIL_BYTES,
+          );
+        });
+        processInstance.stderr?.on('end', () => {
+          processDiagnostics.stderrTail = trimTail(
+            processDiagnostics.stderrTail + stderrDecoder.end(),
+            MAX_STDERR_TAIL_BYTES,
+          );
+        });
+        processInstance.stderr?.on('error', (err) => {
+          debugLogger.warn(`LSP stderr stream error for ${command}:`, err);
+        });
+
         const connection = new JsonRpcConnection(
           (payload) => processInstance.stdin?.write(payload),
           () => processInstance.stdin?.end(),
         );
 
+        processInstance.stdin.on('error', (err) => {
+          debugLogger.warn(`LSP stdin stream error for ${command}:`, err);
+          connection.end();
+        });
+
         connection.listen(processInstance.stdout);
-        processInstance.once('exit', () => connection.end());
-        processInstance.once('close', () => connection.end());
+        const recordProcessExit = (
+          code: number | null,
+          signal: NodeJS.Signals | null,
+        ) => {
+          processDiagnostics.exitCode = code;
+          processDiagnostics.exitSignal = signal;
+        };
+        processInstance.once('exit', recordProcessExit);
+        processInstance.once('close', (code, signal) => {
+          recordProcessExit(code, signal);
+          connection.end();
+        });
 
         resolve({
           connection,
           process: processInstance,
+          processDiagnostics,
         });
       });
     });

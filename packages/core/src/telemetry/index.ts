@@ -4,28 +4,67 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-export enum TelemetryTarget {
-  GCP = 'gcp',
-  LOCAL = 'local',
-  QWEN = 'qwen',
-}
-
-const DEFAULT_TELEMETRY_TARGET = TelemetryTarget.LOCAL;
-const DEFAULT_OTLP_ENDPOINT = 'http://localhost:4317';
-
-export { DEFAULT_TELEMETRY_TARGET, DEFAULT_OTLP_ENDPOINT };
+export {
+  TelemetryTarget,
+  DEFAULT_TELEMETRY_TARGET,
+  DEFAULT_OTLP_ENDPOINT,
+  DEFAULT_SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH,
+  SENSITIVE_SPAN_ATTRIBUTE_MAX_LENGTH_LIMIT,
+  isValidSensitiveSpanAttributeMaxLength,
+  MODEL_FAILURE_REASON_ATTRIBUTE,
+  MODEL_FAILURE_REASONS,
+  isModelFailureReason,
+  sanitizeModelFailureReason,
+} from './constants.js';
+export {
+  classifyModelFailureReason,
+  type ModelFailureReasonContext,
+} from './model-failure-reason.js';
 export {
   initializeTelemetry,
   shutdownTelemetry,
+  forceFlushMetrics,
+  forceFlushTraces,
+  refreshSessionContext,
   isTelemetrySdkInitialized,
 } from './sdk.js';
+export {
+  aggregatePerRequestTelemetry,
+  accumulateGenerationTiming,
+  classifyRequestFailureKind,
+  createEmptyRequestGenerationTotals,
+  DEFAULT_ATTEMPT_WINDOW_CAP,
+  DEFAULT_FAILURE_SAMPLE_CAP,
+  DEFAULT_TIMING_SAMPLE_CAP,
+  LEGACY_MIN_THROUGHPUT_WINDOW_MS,
+  managedModelTelemetryKey,
+  type AggregatedFailureSample,
+  type AggregatedModelFailures,
+  type AggregatedTimingSample,
+  type AggregatePerRequestTelemetryOptions,
+  type OtelLlmRequestOutcome,
+  type OtelLlmRequestRecord,
+  type OtelLlmRequestSource,
+  type PerRequestTelemetryAggregate,
+  type RequestGenerationTotals,
+} from './request-telemetry-aggregation.js';
+export {
+  isSafeSessionTelemetryId,
+  MAX_SESSION_RECORDS_ON_DISK,
+  readLocalSessionLlmRecords,
+  resolveSessionTelemetryFilePath,
+  type ReadLocalSessionLlmRecordsResult,
+} from './local-session-llm-store.js';
 export {
   resolveTelemetrySettings,
   parseBooleanEnvFlag,
   parseTelemetryTargetValue,
+  resolveUsageStatisticsEnabled,
+  resolveExtensionTelemetryProxy,
 } from './config.js';
 export {
   logStartSession,
+  logSessionEnd,
   logUserPrompt,
   logUserRetry,
   logToolCall,
@@ -34,6 +73,7 @@ export {
   logApiCancel,
   logApiResponse,
   logFlashFallback,
+  logGoalState,
   logSlashCommand,
   logConversationFinishedEvent,
   logKittySequenceOverflow,
@@ -45,15 +85,29 @@ export {
   logExtensionDisable,
   logExtensionUpdateEvent,
   logRipgrepFallback,
+  logRipgrepRuntimeRecovery,
   logNextSpeakerCheck,
   logAuth,
   logSkillLaunch,
+  recordSkillInvocation,
   logUserFeedback,
   logArenaSessionStarted,
   logArenaAgentCompleted,
   logArenaSessionEnded,
+  logMemoryExtract,
+  logMemoryDream,
+  logMemoryRecall,
+  logMemoryRecallDelivery,
+  logMemorySearch,
+  logMemoryMigration,
+  logMemoryRecallModeTransition,
 } from './loggers.js';
-export type { SlashCommandEvent, ChatCompressionEvent } from './types.js';
+export type {
+  SlashCommandEvent,
+  ChatCompressionEvent,
+  GoalStateEvent,
+  GoalStateEventCause,
+} from './types.js';
 export {
   SlashCommandStatus,
   EndSessionEvent,
@@ -70,6 +124,7 @@ export {
   KittySequenceOverflowEvent,
   ToolOutputTruncatedEvent,
   RipgrepFallbackEvent,
+  RipgrepRuntimeRecoveryEvent,
   NextSpeakerCheckEvent,
   AuthEvent,
   SkillLaunchEvent,
@@ -78,8 +133,24 @@ export {
   makeArenaSessionStartedEvent,
   makeArenaAgentCompletedEvent,
   makeArenaSessionEndedEvent,
+  MemoryExtractEvent,
+  MemoryDreamEvent,
+  MemoryRecallEvent,
+  MemoryRecallDeliveryEvent,
+  MemorySearchEvent,
+  MemoryMigrationEvent,
+  MemoryRecallModeTransitionEvent,
 } from './types.js';
-export { makeSlashCommandEvent, makeChatCompressionEvent } from './types.js';
+export {
+  makeSlashCommandEvent,
+  makeChatCompressionEvent,
+  makeGoalStateEvent,
+  GOAL_STATE_EVENT_CAUSES,
+} from './types.js';
+export {
+  goalStateEventFromSnapshot,
+  isGoalStateEventCause,
+} from './goal-events.js';
 export type {
   ArenaSessionStartedEvent,
   ArenaAgentCompletedEvent,
@@ -91,9 +162,11 @@ export type { TelemetryEvent } from './types.js';
 export { SpanStatusCode, ValueType } from '@opentelemetry/api';
 export { SemanticAttributes } from '@opentelemetry/semantic-conventions';
 export * from './uiTelemetry.js';
+export * from './api-activity-tracker.js';
 export {
   // Core metrics functions
   recordToolCallMetrics,
+  recordToolExecutionMetrics,
   recordTokenUsageMetrics,
   recordApiResponseMetrics,
   recordApiErrorMetrics,
@@ -101,6 +174,7 @@ export {
   recordInvalidChunk,
   recordContentRetry,
   recordContentRetryFailure,
+  recordApiRetry,
   // Performance monitoring functions
   recordStartupPerformance,
   recordMemoryUsage,
@@ -117,6 +191,13 @@ export {
   recordArenaSessionStartedMetrics,
   recordArenaAgentCompletedMetrics,
   recordArenaSessionEndedMetrics,
+  recordGoalStateMetrics,
+  // Auto-Memory metrics functions
+  recordMemoryExtractMetrics,
+  recordMemoryDreamMetrics,
+  recordMemoryRecallMetrics,
+  recordChannelMemoryRecallMetrics,
+  recordMemoryRecallDeliveryMetrics,
   // Performance monitoring types
   PerformanceMetricType,
   MemoryMetricType,
@@ -126,3 +207,149 @@ export {
 } from './metrics.js';
 export { QwenLogger } from './qwen-logger/qwen-logger.js';
 export { sanitizeHookName } from './sanitize.js';
+export {
+  startInteractionSpan,
+  endInteractionSpan,
+  withInteractionSpan,
+  startLLMRequestSpan,
+  endLLMRequestSpan,
+  startToolSpan,
+  setToolSpanApproval,
+  endToolSpan,
+  runInToolSpanContext,
+  startToolExecutionSpan,
+  endToolExecutionSpan,
+  startToolBlockedOnUserSpan,
+  endToolBlockedOnUserSpan,
+  startHookSpan,
+  endHookSpan,
+  startSubagentSpan,
+  endSubagentSpan,
+  runInSubagentSpanContext,
+  getActiveInteractionSpan,
+  recordInteractionActivity,
+  truncateSpanError,
+} from './session-tracing.js';
+export type {
+  InteractionSpanConfig,
+  StartInteractionOptions,
+  StartLLMRequestSpanOptions,
+  EndInteractionOptions,
+  InteractionSpanResultStatus,
+  LLMRequestMetadata,
+  ModelFailureReason,
+  ToolSpanMetadata,
+  ToolFailureKind,
+  ToolApprovalOutcome,
+  ToolApprovalSource,
+  ToolBlockedDecision,
+  ToolBlockedSource,
+  HookEvent,
+  StartHookSpanOptions,
+  HookSpanMetadata,
+  SubagentInvocationKind,
+  SubagentStatus,
+  StartSubagentSpanOptions,
+  SubagentSpanMetadata,
+} from './session-tracing.js';
+export type { TelemetryRuntimeConfig } from './runtime-config.js';
+export {
+  DAEMON_TRACEPARENT_META_KEY,
+  DAEMON_TRACESTATE_META_KEY,
+  addDaemonRequestAttribute,
+  captureDaemonTelemetryContext,
+  createDaemonBridgeTelemetry,
+  emitDaemonLog,
+  extractDaemonHttpTraceContext,
+  extractDaemonTraceContext,
+  extractInboundTraceId,
+  hashDaemonWorkspace,
+  injectDaemonTraceContext,
+  recordDaemonError,
+  recordDaemonHttpResponse,
+  runWithDaemonTelemetryContext,
+  withDaemonBridgeSpan,
+  withDaemonRequestSpan,
+  withDaemonSpan,
+  type DaemonBridgeTelemetryMetrics,
+  type DaemonRequestSpanOptions,
+} from './daemon-tracing.js';
+export {
+  initializeDaemonMetrics,
+  registerDaemonGaugeCallbacks,
+  recordDaemonHttpRequest,
+  recordDaemonSessionLifecycle,
+  recordDaemonChannelLifecycle,
+  recordDaemonPromptQueueWait,
+  recordDaemonPromptDuration,
+  recordDaemonBridgeError,
+  recordDaemonCancel,
+  recordDaemonPipeMessage,
+} from './daemon-metrics.js';
+export {
+  TURN_TIMING_REQUEST_META_KEY,
+  TURN_TIMING_META_KEY,
+  TURN_CRITICAL_PATH_CAPTURE,
+  TURN_CRITICAL_PATH_DURATION,
+  TURN_CRITICAL_PATH_COMPONENT,
+  TURN_MILESTONE_LATENCY,
+  initializeTurnTimingMetrics,
+  recordTurnTimingMetrics,
+  serializeTurnTimingSnapshot,
+  parseTurnTimingMeta,
+  resetTurnTimingMetricsForTesting,
+  type TurnTimingComponentDurationsMeta,
+  type TurnTimingMetaSummary,
+} from './turn-timing.js';
+export type {
+  DaemonGaugeCallbacks,
+  DaemonPipeDirection,
+} from './daemon-metrics.js';
+export {
+  subscribeModelRouteHealth,
+  hasModelRouteHealthListeners,
+  emitModelRouteHealthEvent,
+  extractSanitizedEndpointHost,
+  resolveModelRouteKey,
+  isModelRouteHealthStatus,
+  parseProviderModelHealthEntry,
+  parseProviderModelHealthPayload,
+  type ModelRouteHealthSource,
+  type ModelRouteHealthStatus,
+  type ModelRouteHealthError,
+  type ModelRouteHealthMetrics,
+  type ModelRouteHealthEvent,
+  type ProviderModelHealthReport,
+  type ModelRouteHealthListener,
+} from './model-route-health.js';
+export {
+  startEventLoopLagMonitor,
+  type EventLoopLagMonitor,
+  type EventLoopLagMonitorOptions,
+  type EventLoopLagSnapshot,
+} from './event-loop-lag.js';
+export {
+  registerDaemonEventLoopLagGauge,
+  registerAcpEventLoopLagGauge,
+} from './event-loop-lag-metrics.js';
+export {
+  addAgentInputMessageAttributes,
+  addAgentOutputMessageAttributes,
+  AgentOutputMessageCapture,
+  addUserPromptAttributes,
+  addSystemPromptAttributes,
+  addToolSchemaAttributes,
+  addModelOutputAttributes,
+  addToolInputAttributes,
+  addToolResultAttributes,
+  addToolArgumentsAttributes,
+  addToolCallResultAttributes,
+  areSensitiveSpanAttributesEnabled,
+  truncateContent,
+} from './detailed-span-attributes.js';
+export {
+  getTraceContext,
+  formatTraceparent,
+  getInternalTracePropagationHeaders,
+} from './trace-context.js';
+export type { TraceContext } from './trace-context.js';

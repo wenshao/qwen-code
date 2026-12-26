@@ -2,14 +2,94 @@ import OpenAI from 'openai';
 import type { GenerateContentConfig } from '@google/genai';
 import type { Config } from '../../../config/config.js';
 import type { ContentGeneratorConfig } from '../../contentGenerator.js';
-import { DEFAULT_TIMEOUT, DEFAULT_MAX_RETRIES } from '../constants.js';
+import { DEFAULT_MAX_RETRIES, resolveRequestTimeout } from '../constants.js';
 import type { OpenAICompatibleProvider } from './types.js';
+import type { OpenAIResponseParsingOptions } from '../responseParsingOptions.js';
 import { buildRuntimeFetchOptions } from '../../../utils/runtimeFetchOptions.js';
 import {
   tokenLimit,
-  CAPPED_DEFAULT_MAX_TOKENS,
   hasExplicitOutputLimit,
+  defaultOutputCeiling,
+  parsePositiveIntegerEnvValue,
 } from '../../tokenLimits.js';
+import type { ReasoningEffort } from '../../reasoning-effort.js';
+import {
+  REASONING_EFFORT_TIERS,
+  clampReasoningEffort,
+  getGptReasoningCapabilities,
+  isReasoningEffortPlaceholder,
+} from '../../reasoning-effort.js';
+import { isOpenRouterHostname } from './openrouter.js';
+import {
+  getEffectiveReasoning,
+  resolveReasoningDeclaration,
+  resolveReasoningForModel,
+} from '../../reasoning-overrides.js';
+import {
+  applyDeepSeekReasoningEffort,
+  getBuiltinDeepSeekReasoning,
+  isDeepSeekEstablishedHost,
+} from '../../deepseek-reasoning.js';
+import {
+  isQwen4NativeEffortModel,
+  isTieredEffortWireModel,
+} from '../../modalityDefaults.js';
+import { createDebugLogger } from '../../../utils/debugLogger.js';
+import { wrapFetchForRequestDispatch } from '../../loggingContentGenerator/request-dispatch.js';
+import { buildSessionAwareFetch } from '../../outbound-session-id.js';
+import { filterIsolatedModelOverrides } from './utils.js';
+
+const debugLogger = createDebugLogger('DefaultOpenAICompatibleProvider');
+
+/**
+ * Default tiers for an OpenAI-compatible endpoint without known model
+ * capabilities. Model-specific capabilities and provider subclasses can
+ * override this fallback, including support for `max`.
+ */
+const OPENAI_COMPATIBLE_EFFORTS: readonly ReasoningEffort[] = [
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+];
+
+const QWEN4_NATIVE_EFFORTS: readonly ReasoningEffort[] = [
+  'low',
+  'high',
+  'xhigh',
+];
+
+type AssistantMessageWithReasoningFields =
+  OpenAI.Chat.ChatCompletionAssistantMessageParam & {
+    reasoning_content?: string | null;
+    reasoning?: string | null;
+  };
+
+function isQwen3Model(model: string): boolean {
+  return model.toLowerCase().includes('qwen3');
+}
+
+function mirrorReasoningContentToReasoning(
+  message: OpenAI.Chat.ChatCompletionMessageParam,
+): OpenAI.Chat.ChatCompletionMessageParam {
+  if (message.role !== 'assistant') {
+    return message;
+  }
+
+  const assistant = message as AssistantMessageWithReasoningFields;
+  if (
+    typeof assistant.reasoning_content !== 'string' ||
+    assistant.reasoning_content.length === 0 ||
+    typeof assistant.reasoning === 'string'
+  ) {
+    return message;
+  }
+
+  return {
+    ...assistant,
+    reasoning: assistant.reasoning_content,
+  } as OpenAI.Chat.ChatCompletionMessageParam;
+}
 
 /**
  * Default provider for standard OpenAI-compatible APIs
@@ -19,6 +99,12 @@ export class DefaultOpenAICompatibleProvider
 {
   protected contentGeneratorConfig: ContentGeneratorConfig;
   protected cliConfig: Config;
+  /**
+   * Latch so an effort-clamp warning fires once per provider lifetime. Shared
+   * with subclasses that clamp on their own wire shape (see DashScope) so one
+   * provider instance never repeats the notice.
+   */
+  protected effortClampWarned = false;
 
   constructor(
     contentGeneratorConfig: ContentGeneratorConfig,
@@ -45,12 +131,13 @@ export class DefaultOpenAICompatibleProvider
     const {
       apiKey,
       baseUrl,
-      timeout = DEFAULT_TIMEOUT,
       maxRetries = DEFAULT_MAX_RETRIES,
     } = this.contentGeneratorConfig;
+    const timeout = resolveRequestTimeout(this.contentGeneratorConfig.timeout);
     const defaultHeaders = this.buildHeaders();
-    // Configure fetch options to ensure user-configured timeout works as expected
-    // bodyTimeout is always disabled (0) to let OpenAI SDK timeout control the request
+    // Configure fetch options for proxy support and timeout handling.
+    // With proxy, dispatcher timeouts are disabled so SDK timeout controls the
+    // request; without proxy, no custom dispatcher is installed.
     const runtimeOptions = buildRuntimeFetchOptions(
       'openai',
       this.cliConfig.getProxy(),
@@ -58,31 +145,228 @@ export class DefaultOpenAICompatibleProvider
     return new OpenAI({
       apiKey,
       baseURL: baseUrl,
+      ...(this.contentGeneratorConfig.isolatedRoute && {
+        organization: null,
+        project: null,
+      }),
       timeout,
       maxRetries,
       defaultHeaders,
       ...(runtimeOptions || {}),
+      fetch: wrapFetchForRequestDispatch(
+        buildSessionAwareFetch(
+          runtimeOptions?.fetch,
+          this.cliConfig,
+          this.contentGeneratorConfig.customHeaders,
+        ),
+      ),
     });
+  }
+
+  /**
+   * Effort tiers this endpoint accepts for `model`. Takes the wire model
+   * rather than reading the configured one, because a request may override it
+   * (`pipeline.ts` resolves `request.model || contentGeneratorConfig.model`),
+   * and a capability answered for the wrong model is how an unaccepted tier
+   * reaches the wire. Override in a subclass whose endpoint takes `max`; the
+   * clamp calls it through `this`, so a subclass answer applies even on the
+   * `super.buildRequest` path.
+   */
+  protected supportedReasoningEffortsFor(
+    model: string | undefined,
+  ): readonly ReasoningEffort[] {
+    const configured = this.getReasoningCapabilities(model);
+    if (!configured?.profile && !getGptReasoningCapabilities(model)) {
+      if (!configured && isQwen4NativeEffortModel(model)) {
+        return QWEN4_NATIVE_EFFORTS;
+      }
+      return OPENAI_COMPATIBLE_EFFORTS;
+    }
+    if (configured && !configured.toggleOnly) return configured.efforts;
+    return (
+      getGptReasoningCapabilities(model)?.efforts ?? OPENAI_COMPATIBLE_EFFORTS
+    );
+  }
+
+  protected getReasoningCapabilities(model?: string) {
+    return resolveReasoningForModel(
+      this.cliConfig,
+      this.contentGeneratorConfig,
+      model,
+    );
+  }
+
+  /**
+   * Cap the pipeline-injected `reasoning.effort` at what this endpoint accepts.
+   * The tier is configured once (`/effort`) and persisted, so an unaccepted
+   * value is not a one-off rejection: it 400s every later request in the
+   * session too.
+   *
+   * Only the pipeline-injected tier is capped. A `reasoning` object the user
+   * put in `samplingParams` ships verbatim. Unrelated GPT sampling options
+   * still receive the configured effort and need clamping. `extra_body`
+   * merges after this, so both explicit overrides survive unchanged.
+   */
+  protected clampConfiguredReasoningEffort<T extends object>(request: T): T {
+    if (
+      this.contentGeneratorConfig.samplingParams?.['reasoning'] !== undefined ||
+      this.getReasoningCapabilities((request as { model?: string }).model)
+        ?.profile
+    ) {
+      return request;
+    }
+    const loose = request as unknown as Record<string, unknown>;
+    const reasoning = loose['reasoning'] as { effort?: unknown } | undefined;
+    const effort = reasoning?.effort;
+    if (
+      typeof effort !== 'string' ||
+      !REASONING_EFFORT_TIERS.includes(effort as ReasoningEffort)
+    ) {
+      return request;
+    }
+    const clamped = clampReasoningEffort(
+      effort as ReasoningEffort,
+      this.supportedReasoningEffortsFor(
+        (loose['model'] as string | undefined) ??
+          this.contentGeneratorConfig.model,
+      ),
+    );
+    if (clamped === effort) {
+      return request;
+    }
+    if (!this.effortClampWarned) {
+      debugLogger.warn(
+        `reasoning.effort='${effort}' is not accepted by this ` +
+          `OpenAI-compatible endpoint; using '${clamped}'.`,
+      );
+      this.effortClampWarned = true;
+    }
+    return {
+      ...loose,
+      reasoning: { ...reasoning, effort: clamped },
+    } as unknown as T;
   }
 
   buildRequest(
     request: OpenAI.Chat.ChatCompletionCreateParams,
     _userPromptId: string,
   ): OpenAI.Chat.ChatCompletionCreateParams {
-    const extraBody = this.contentGeneratorConfig.extra_body;
+    const extraBody = filterIsolatedModelOverrides(
+      this.contentGeneratorConfig.extra_body,
+    );
 
     // Apply output token limits to ensure max_tokens is set appropriately
     // This prevents occupying too much context window with output reservation
-    const requestWithTokenLimits = this.applyOutputTokenLimit(request);
+    const requestWithTokenLimits = this.clampConfiguredReasoningEffort(
+      this.applyOutputTokenLimit(request),
+    );
+    const profile = this.getReasoningCapabilities(request.model)?.profile;
+    const messages =
+      (!profile && isQwen3Model(request.model)) ||
+      profile === 'qwen-chat-template'
+        ? requestWithTokenLimits.messages.map(mirrorReasoningContentToReasoning)
+        : requestWithTokenLimits.messages;
 
-    return {
+    const result = {
       ...requestWithTokenLimits,
+      messages,
       ...(extraBody ? extraBody : {}),
     };
+    this.flattenGptReasoningEffort(result);
+    return this.flattenDeepSeekReasoningEffort(result);
+  }
+
+  protected flattenDeepSeekReasoningEffort<T extends object>(body: T): T {
+    const model = (body as { model?: string }).model;
+    const resolved = this.getReasoningCapabilities(model);
+    if (
+      !getBuiltinDeepSeekReasoning({ ...this.contentGeneratorConfig, model }) ||
+      !resolved ||
+      resolved.toggleOnly ||
+      (resolved.profile !== undefined && resolved.profile !== 'deepseek-openai')
+    )
+      return body;
+    // On newly recognized routes (third-party hosts, or new aliases on
+    // established hosts) a profile-less declaration governs the wire shape:
+    // the built-in normalizer must not flatten or re-tier its declared or
+    // static effort. Established model/host pairs keep their shipped
+    // interaction.
+    if (
+      !isDeepSeekEstablishedHost(this.contentGeneratorConfig.baseUrl, model) &&
+      resolveReasoningDeclaration(
+        this.cliConfig,
+        this.contentGeneratorConfig,
+        model,
+      ) !== undefined
+    )
+      return body;
+    const reasoning = getEffectiveReasoning(
+      { ...this.contentGeneratorConfig, model },
+      resolved,
+    );
+    const result = applyDeepSeekReasoningEffort(
+      body,
+      this.contentGeneratorConfig.baseUrl,
+      (reasoning || undefined)?.effort,
+    );
+    const loose = result as Record<string, unknown>;
+    if (
+      resolved.canDisable !== false &&
+      (loose['reasoning_effort'] === 'none' ||
+        (resolved.disableField === 'thinking'
+          ? (loose['thinking'] as { type?: string } | undefined)?.type ===
+            'disabled'
+          : loose['enable_thinking'] === false))
+    ) {
+      if (resolved.disableField === 'thinking') {
+        loose['thinking'] = { type: 'disabled' };
+        delete loose['reasoning_effort'];
+      } else if (resolved.disableField === 'enable_thinking') {
+        loose['enable_thinking'] = false;
+        delete loose['reasoning_effort'];
+      }
+    }
+    return result;
+  }
+
+  protected flattenGptReasoningEffort(body: Record<string, unknown>): void {
+    const model = body['model'] as string | undefined;
+    const capabilities = this.getReasoningCapabilities(model);
+    const shouldFlatten =
+      Boolean(getGptReasoningCapabilities(model)) ||
+      (!capabilities && isTieredEffortWireModel(model));
+    if (
+      capabilities?.profile ||
+      !shouldFlatten ||
+      isOpenRouterHostname(this.contentGeneratorConfig) ||
+      this.contentGeneratorConfig.samplingParams?.['reasoning'] !== undefined ||
+      this.contentGeneratorConfig.extra_body?.['reasoning'] !== undefined
+    )
+      return;
+    const reasoning = body['reasoning'] as { effort?: unknown } | undefined;
+    if (typeof reasoning?.effort !== 'string' || !reasoning.effort) return;
+    if (isReasoningEffortPlaceholder(body['reasoning_effort'])) {
+      body['reasoning_effort'] = reasoning.effort;
+    }
+    const { effort: _drop, ...rest } = reasoning;
+    if (Object.keys(rest).length > 0) body['reasoning'] = rest;
+    else delete body['reasoning'];
   }
 
   getDefaultGenerationConfig(): GenerateContentConfig {
     return {};
+  }
+
+  getResponseParsingOptions(model?: string): OpenAIResponseParsingOptions {
+    // Hybrid-thinking models occasionally bypass the reasoning channel and
+    // emit their thinking as literal <think>/<thinking> tags inside content
+    // (observed in production on qwen3-class models, issue #6666).
+    return {
+      contentOnlyThinkingTagLeaks: true,
+      ...(model && isQwen3Model(model)
+        ? { taggedThinkingTagsAfterReasoning: true }
+        : {}),
+    };
   }
 
   /**
@@ -102,16 +386,16 @@ export class DefaultOpenAICompatibleProvider
    *      configured value entirely (backend may support larger limits)
    * 2. If user didn't configure max_tokens:
    *    - Check QWEN_CODE_MAX_OUTPUT_TOKENS env var first
-   *    - Otherwise use min(modelLimit, CAPPED_DEFAULT_MAX_TOKENS=8K)
-   *    - Requests hitting the 8K cap get one clean retry at 64K (geminiChat.ts)
+   *    - Otherwise use the model's output limit, clipped to
+   *      OUTPUT_TOKEN_CEILING (64K)
    * 3. If model has no specific limit (tokenLimit returns default):
-   *    - Still apply CAPPED_DEFAULT_MAX_TOKENS as safeguard
+   *    - Use DEFAULT_OUTPUT_TOKEN_LIMIT
    *
    * Examples:
    * - User sets 4K, known model limit 64K → uses 4K (respects user preference)
    * - User sets 100K, known model limit 64K → uses 64K (capped to avoid API error)
    * - User sets 100K, unknown model → uses 100K (respects user, backend may support it)
-   * - User not set, model limit 64K → uses 8K (capped default for slot optimization)
+   * - User not set, model limit 64K → uses 64K
    * - User not set, model limit 4K → uses 4K (model limit is lower)
    * - User not set, env QWEN_CODE_MAX_OUTPUT_TOKENS=16000 -> uses 16K
    *
@@ -121,6 +405,12 @@ export class DefaultOpenAICompatibleProvider
   protected applyOutputTokenLimit<
     T extends { max_tokens?: number | null; model: string },
   >(request: T): T {
+    // When samplingParams is set, it is the source of truth for the wire shape.
+    // Don't inject a max_tokens default — honor the user's explicit choice.
+    if (this.contentGeneratorConfig.samplingParams !== undefined) {
+      return request;
+    }
+
     const userMaxTokens = request.max_tokens;
 
     // Get model-specific output limit and check if model is known
@@ -141,17 +431,19 @@ export class DefaultOpenAICompatibleProvider
         effectiveMaxTokens = userMaxTokens;
       }
     } else {
-      // No explicit user config — check env var, then use capped default.
-      // Capped default (8K) reduces GPU slot over-reservation by ~4×.
-      // Requests hitting the cap get one clean retry at 64K (geminiChat.ts).
-      const envVal = process.env['QWEN_CODE_MAX_OUTPUT_TOKENS'];
-      const envMaxTokens = envVal ? parseInt(envVal, 10) : NaN;
-      if (!isNaN(envMaxTokens) && envMaxTokens > 0) {
+      // No explicit user config — check env var, then use the model limit
+      // clipped to the flat output ceiling (models advertising huge output
+      // limits must not request the whole window; users who need more set
+      // max_tokens explicitly).
+      const envMaxTokens = parsePositiveIntegerEnvValue(
+        process.env['QWEN_CODE_MAX_OUTPUT_TOKENS'],
+      );
+      if (envMaxTokens !== undefined) {
         effectiveMaxTokens = isKnownModel
           ? Math.min(envMaxTokens, modelLimit)
           : envMaxTokens;
       } else {
-        effectiveMaxTokens = Math.min(modelLimit, CAPPED_DEFAULT_MAX_TOKENS);
+        effectiveMaxTokens = defaultOutputCeiling(request.model);
       }
     }
 

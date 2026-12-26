@@ -15,11 +15,17 @@ LSP support in Qwen Code works by connecting to language servers that understand
 
 ## Quick Start
 
-LSP is an experimental feature in Qwen Code. To enable it, use the `--experimental-lsp` command line flag:
+LSP is an experimental feature in Qwen Code. To enable it, set `tools.lspEnabled` in your user `settings.json`:
 
-```bash
-qwen --experimental-lsp
+```json
+{
+  "tools": {
+    "lspEnabled": true
+  }
+}
 ```
+
+Hosts that take command line flags can use `--experimental-lsp` instead — the two are equivalent, and `QWEN_CODE_ENABLE_LSP=1` / `QWEN_CODE_DISABLE_LSP=1` override both (disable wins). Only the operator's environment or a home-scoped `.env` can set those two variables; a project `.env` or a `settings.env` value is ignored silently. The setting is read at startup only, so changing it needs a restart; it is honored from the user, system and system-defaults scopes, never from a workspace `.qwen/settings.json`, because enabling it lets a session spawn language servers with your own permissions. LSP is refused outright in safe mode (`--safe-mode` / `QWEN_CODE_SAFE_MODE=1`), bare mode, a read-only agent host, an SSH workspace and a provisional workspace, because those modes distrust the workspace content that declares the servers. Declaring servers stays a workspace/extension decision.
 
 LSP servers are configuration-driven. You must define them in `.lsp.json` (or via extensions) for Qwen Code to start them.
 
@@ -35,12 +41,13 @@ You need to have the language server for your programming language installed:
 | Rust                  | rust-analyzer              | [Installation guide](https://rust-analyzer.github.io/manual.html#installation) |
 | C/C++                 | clangd                     | Install LLVM/clangd via your package manager                                   |
 | Java                  | jdtls                      | Install JDTLS and a JDK                                                        |
+| C#                    | roslyn-language-server     | `dotnet tool install --global roslyn-language-server --prerelease` (.NET 10+)  |
 
 ## Configuration
 
 ### .lsp.json File
 
-You can configure language servers using a `.lsp.json` file in your project root. This uses the language-keyed format described in the [Claude Code plugin LSP configuration reference](https://code.claude.com/docs/en/plugins-reference#lsp-servers).
+You can configure language servers using a `.lsp.json` file in your project root. Each top-level key is a language identifier, and its value is the server configuration object.
 
 **Basic format:**
 
@@ -100,13 +107,58 @@ Example:
 }
 ```
 
+### C# (Roslyn) configuration
+
+Dependencies:
+
+- .NET 10 runtime or later (`dotnet --version`).
+- The `roslyn-language-server` global tool:
+  `dotnet tool install --global roslyn-language-server --prerelease`. See the
+  [Roslyn language server README](https://github.com/dotnet/roslyn/blob/main/src/LanguageServer/roslyn-language-server/README.md)
+  for current prerequisites and options.
+
+Example:
+
+```json
+{
+  "csharp": {
+    "command": "roslyn-language-server",
+    "args": ["--stdio", "--autoLoadProjects"],
+    "extensionToLanguage": {
+      ".cs": "csharp"
+    }
+  }
+}
+```
+
+On Windows the global tool is installed as a `cmd` shim under
+`%USERPROFILE%\.dotnet\tools`. Qwen Code starts servers without a shell, so a
+bare `roslyn-language-server` is found by `where` but fails to spawn. Use the
+shell form there:
+
+```json
+{
+  "csharp": {
+    "command": "cmd",
+    "args": ["/c", "roslyn-language-server", "--stdio", "--autoLoadProjects"],
+    "extensionToLanguage": {
+      ".cs": "csharp"
+    }
+  }
+}
+```
+
+An absolute path to the real executable under
+`%USERPROFILE%\.dotnet\tools\.store\roslyn-language-server\<version>\...`
+works as well.
+
 ### Configuration Options
 
 #### Required Fields
 
-| Option    | Type   | Description                                       |
-| --------- | ------ | ------------------------------------------------- |
-| `command` | string | Command to start the LSP server (must be in PATH) |
+| Option    | Type   | Description                                                                                                                                       |
+| --------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `command` | string | Command to start the LSP server. Supports bare command names resolved via `PATH` (e.g. `clangd`) and absolute paths (e.g. `/opt/llvm/bin/clangd`) |
 
 #### Optional Fields
 
@@ -147,6 +199,8 @@ For servers that use TCP or Unix socket transport:
 ## Available LSP Operations
 
 Qwen Code exposes LSP functionality through the unified `lsp` tool. Here are the available operations:
+
+Location-based operations (`goToDefinition`, `findReferences`, `hover`, `goToImplementation`, and `prepareCallHierarchy`) require an exact `filePath` + `line` + `character` position. If you do not know the exact position, use `workspaceSymbol` or `documentSymbol` first to locate the symbol.
 
 ### Code Navigation
 
@@ -308,18 +362,18 @@ Code action kinds:
 
 ## Security
 
-LSP servers are only started in trusted workspaces by default. This is because language servers run with your user permissions and can execute code.
+Language servers run with your user permissions and can execute code. Servers configured by a workspace's `.lsp.json` require **explicit folder trust**, including their executable availability probes and hot reloads. Enable `security.folderTrust.enabled` in user settings and trust the directory, or grant workspace trust through your IDE. Disabling folder trust does not authorize workspace LSP configurations, including in YOLO mode.
 
 ### Trust Controls
 
-- **Trusted Workspace**: LSP servers start if configured
-- **Untrusted Workspace**: LSP servers won't start unless `trustRequired: false` is set in the server configuration
+- **Explicitly Trusted Workspace**: Workspace LSP servers start if configured.
+- **No Explicit Trust**: Workspace `.lsp.json` servers are skipped. The repository cannot override this by setting `trustRequired: false` or declaring an extension source.
 
-To mark a workspace as trusted, use the `/trust` command or configure trusted folders in settings.
+After enabling folder trust in user settings, use the startup trust dialog or `/trust` to trust the directory. Restart after changing the CLI's trust decision.
 
 ### Per-Server Trust Override
 
-You can override trust requirements for specific servers in their configuration:
+Installed extensions retain their existing trust policy. An extension can declare `trustRequired: false` when the host permits LSP discovery in untrusted workspaces. This override is ignored in workspace `.lsp.json`:
 
 ```json
 {
@@ -338,11 +392,12 @@ You can override trust requirements for specific servers in their configuration:
 
 ### Server Not Starting
 
-1. **Check if the server is installed**: Run the command manually to verify
-2. **Check the PATH**: Ensure the server binary is in your system PATH
-3. **Check workspace trust**: The workspace must be trusted for LSP
-4. **Check logs**: Look for error messages in the console output
-5. **Verify --experimental-lsp flag**: Make sure you're using the flag when starting Qwen Code
+1. **Verify LSP is enabled**: Use the `tools.lspEnabled` setting (user, system or system-defaults scope) or the `--experimental-lsp` flag; `QWEN_CODE_ENABLE_LSP=1` / `QWEN_CODE_DISABLE_LSP=1` override both (disable wins). Safe mode (`--safe-mode`, `QWEN_CODE_SAFE_MODE=1`) and `--bare` refuse LSP, and `/lsp` is not registered there
+2. **Check if the server is installed**: Run the command manually (e.g. `clangd --version`) to verify
+3. **Check the command**: The server binary must be in your system `PATH`, or specified as an absolute path (e.g. `/opt/llvm/bin/clangd`). Relative paths that escape the workspace are blocked
+4. **Check workspace trust**: A workspace-declared server starts only in an explicitly trusted folder — enable `security.folderTrust.enabled` and trust the folder with `/trust`, or connect an IDE that reports the workspace as trusted. An IDE report of an untrusted workspace (VS Code Restricted Mode) skips it too, and with folder trust off and no IDE trust the server is skipped rather than admitted. The IDE check is re-evaluated when `.lsp.json` changes, and the skip appears only in the `--debug` log as `requires trusted workspace, skipping`
+5. **Check logs**: Start Qwen Code with `--debug`, then search for LSP-related entries in the debug log (see Debugging section below)
+6. **Check the process**: Run `ps aux | grep <server-name>` to verify the server process is running
 
 ### Slow Performance
 
@@ -351,41 +406,93 @@ You can override trust requirements for specific servers in their configuration:
 
 ### No Results
 
-1. **Server not ready**: The server may still be indexing
+1. **Server not ready**: The server may still be indexing. For C/C++ projects with clangd, ensure `--background-index` is in the args and a `compile_commands.json` (or `compile_flags.txt`) exists in the project root or a parent directory. Use `--compile-commands-dir=<path>` if it is in a build subdirectory
 2. **File not saved**: Save your file for the server to pick up changes
 3. **Wrong language**: Check if the correct server is running for your language
+4. **Check the process**: Run `ps aux | grep <server-name>` to verify the server is actually running
 
 ### Debugging
 
-Enable debug logging to see LSP communication:
+LSP does not have a separate debug flag. Enable LSP through the setting (or the flag), then turn on Qwen Code's normal debug mode:
 
 ```bash
-DEBUG=lsp* qwen --experimental-lsp
+qwen --debug
 ```
 
-Or check the LSP debugging guide at `packages/cli/LSP_DEBUGGING_GUIDE.md`.
+Debug logs are written to the session debug log directory. To check LSP-related entries:
 
-## Claude Code Compatibility
+```bash
+# Default runtime directory
+rg "LSP|Native LSP|clangd|connection closed" ~/.qwen/debug/latest
+# Or, without ripgrep:
+grep -E "LSP|Native LSP|clangd|connection closed" ~/.qwen/debug/latest
 
-Qwen Code supports Claude Code-style `.lsp.json` configuration files in the language-keyed format defined in the [Claude Code plugins reference](https://code.claude.com/docs/en/plugins-reference#lsp-servers). If you're migrating from Claude Code, use the language-as-key layout in your configuration.
+# If QWEN_RUNTIME_DIR is configured
+rg "LSP|Native LSP|clangd|connection closed" "$QWEN_RUNTIME_DIR/debug/latest"
+```
 
-### Configuration Format
+Useful entries include:
 
-The recommended format follows Claude Code's specification:
+- `[LSP] ...`: Logs emitted by the native LSP service and server manager.
+- `[CONFIG] Native LSP status after discovery: ...`: LSP server configuration discovered for the session.
+- `[CONFIG] Native LSP status after startup: ...`: Server startup result, including ready/failed counts.
+- `[STATUS] LSP status snapshot for /status: ...`: Status snapshot printed when running `/status` in debug mode.
+
+You can also run `/status` in the CLI to see a short LSP summary:
+
+```text
+LSP: disabled
+LSP: enabled, 1/1 ready
+LSP: enabled, 0/1 ready (1 failed)
+LSP: enabled, no servers configured
+LSP: enabled, status unavailable
+```
+
+For per-server details, run `/lsp`:
+
+```text
+**LSP Server Status**
+
+| Server | Command | Languages | Status |
+|--------|---------|-----------|--------|
+| clangd | `clangd` | c, cpp | READY |
+| pyright | `pyright-langserver` | python | FAILED - startup failed |
+```
+
+Common error messages to look for:
+
+```text
+command path is unsafe        -> relative path escapes workspace, use absolute path or add to PATH
+command not found             -> server binary not installed or not in PATH
+requires trusted workspace    -> run /trust first
+LSP connection closed         -> server started but exited or closed stdio before replying to initialize
+```
+
+For clangd startup failures, verify the server directly from the project root:
+
+```bash
+clangd --version
+clangd --check=/path/to/file.cpp --log=verbose
+```
+
+C/C++ projects should usually provide a `compile_commands.json` or `compile_flags.txt`. If the compile database is in a build directory, pass it to clangd:
 
 ```json
 {
-  "go": {
-    "command": "gopls",
-    "args": ["serve"],
-    "extensionToLanguage": {
-      ".go": "go"
-    }
+  "cpp": {
+    "command": "clangd",
+    "args": ["--background-index", "--compile-commands-dir=build"]
   }
 }
 ```
 
-Claude Code LSP plugins can also supply `lspServers` in `plugin.json` (or a referenced `.lsp.json`). Qwen Code loads those configs when the extension is enabled, and they must use the same language-keyed format.
+```bash
+ps aux | grep clangd   # or typescript-language-server, jdtls, etc.
+```
+
+## Extension LSP Configuration
+
+Extensions can provide LSP server configurations through the `lspServers` field in their `plugin.json`. This can be either an inline object or a path to a `.lsp.json` file. Qwen Code loads these configs when the extension is enabled. The format is the same language-keyed layout used in project `.lsp.json` files.
 
 ## Best Practices
 
@@ -398,15 +505,34 @@ Claude Code LSP plugins can also supply `lspServers` in `plugin.json` (or a refe
 
 ### Q: How do I enable LSP?
 
-Use the `--experimental-lsp` flag when starting Qwen Code:
+Use the `tools.lspEnabled` setting (user, system or system-defaults scope) or the `--experimental-lsp` flag. `QWEN_CODE_ENABLE_LSP=1` and `QWEN_CODE_DISABLE_LSP=1` override both (disable wins); workspace-scoped values are ignored.
 
-```bash
-qwen --experimental-lsp
+```jsonc
+// ~/.qwen/settings.json (user scope)
+{ "tools": { "lspEnabled": true } }
 ```
 
 ### Q: How do I know which language servers are running?
 
-Use the `/lsp status` command to see all configured and running language servers.
+Start Qwen Code with LSP enabled (setting or flag) and debug mode on:
+
+```bash
+qwen --debug
+```
+
+Then run `/status` for a short summary, `/lsp` for per-server status, or inspect the debug log:
+
+```bash
+# Default runtime directory
+rg "LSP|Native LSP|<server-name>" ~/.qwen/debug/latest
+# Or:
+grep -E "LSP|Native LSP|<server-name>" ~/.qwen/debug/latest
+
+# If QWEN_RUNTIME_DIR is configured
+rg "LSP|Native LSP|<server-name>" "$QWEN_RUNTIME_DIR/debug/latest"
+```
+
+LSP uses Qwen Code's normal `--debug` mode; there is no separate LSP debug flag.
 
 ### Q: Can I use multiple language servers for the same file type?
 

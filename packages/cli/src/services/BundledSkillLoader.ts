@@ -6,15 +6,27 @@
 
 import type { Config } from '@qwen-code/qwen-code-core';
 import {
-  createDebugLogger,
-  appendToLastTextPart,
-} from '@qwen-code/qwen-code-core';
+  buildSkillLlmContent,
+  applySkillSideEffects,
+  buildMcpDependencyWarning,
+} from '@qwen-code/qwen-code-core/tools/skill-utils.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import { appendToLastTextPart } from '@qwen-code/qwen-code-core/utils/partUtils.js';
+import { dirname } from 'node:path';
 import type { ICommandLoader } from './types.js';
 import type {
   SlashCommand,
   SlashCommandActionReturn,
 } from '../ui/commands/types.js';
 import { CommandKind } from '../ui/commands/types.js';
+import { t } from '../i18n/index.js';
+import {
+  writeSkillArgs,
+  clearSkillArgs,
+  staleArgsWarning,
+  skillArgsNote,
+  skillArgsPath,
+} from './skill-args-file.js';
 
 const debugLogger = createDebugLogger('BUNDLED_SKILL_LOADER');
 
@@ -26,6 +38,11 @@ export class BundledSkillLoader implements ICommandLoader {
   constructor(private readonly config: Config | null) {}
 
   async loadCommands(_signal: AbortSignal): Promise<SlashCommand[]> {
+    if (this.config?.getBareMode?.()) {
+      debugLogger.debug('Bare mode enabled, skipping bundled skills');
+      return [];
+    }
+
     const skillManager = this.config?.getSkillManager();
     if (!skillManager) {
       debugLogger.debug('SkillManager not available, skipping bundled skills');
@@ -37,7 +54,7 @@ export class BundledSkillLoader implements ICommandLoader {
 
       // Hide skills whose allowedTools require cron when cron is disabled
       const cronEnabled = this.config?.isCronEnabled() ?? false;
-      const skills = allSkills.filter((skill) => {
+      const cronVisible = allSkills.filter((skill) => {
         if (
           !cronEnabled &&
           skill.allowedTools?.some((t) => t.startsWith('cron_'))
@@ -50,19 +67,91 @@ export class BundledSkillLoader implements ICommandLoader {
         return true;
       });
 
+      // Apply user-controlled `skills.disabled` filter HERE so disabling a
+      // bundled skill cannot accidentally hide a same-named built-in
+      // command or MCP prompt (which would happen if we routed this
+      // through `CommandService`'s global denylist instead).
+      const disabled =
+        this.config?.getDisabledSkillNames() ?? new Set<string>();
+      const skills = cronVisible.filter(
+        (skill) => !disabled.has(skill.name.toLowerCase()),
+      );
+
       debugLogger.debug(
-        `Loaded ${skills.length} bundled skill(s) as slash commands`,
+        `Loaded ${skills.length} bundled skill(s) as slash commands; ${cronVisible.length - skills.length} hidden by skills.disabled`,
       );
 
       return skills.map((skill) => ({
         name: skill.name,
         description: skill.description,
+        modelDescription: skill.description,
         kind: CommandKind.SKILL,
+        source: 'bundled-skill' as const,
+        sourceLabel: t('Skill'),
+        userInvocable: skill.userInvocable ?? true,
+        modelInvocable: !skill.disableModelInvocation,
+        argumentHint: skill.argumentHint,
+        whenToUse: skill.whenToUse,
+        skillDetail: {
+          name: skill.name,
+          description: skill.description,
+          level: skill.level,
+        },
         action: async (context, _args): Promise<SlashCommandActionReturn> => {
+          if (skill.userInvocable === false) {
+            return {
+              type: 'message',
+              messageType: 'error',
+              content: `Skill "${skill.name}" is unavailable in this turn.`,
+            };
+          }
+          if (this.config?.getShellExecutionSandbox?.()) {
+            return {
+              type: 'message',
+              messageType: 'error',
+              content:
+                'Skill commands are not yet supported with tools.executionSandbox.',
+            };
+          }
+          // Re-check enabledness here, not just in the load-time filter above:
+          // `skills.disabled` can change after the command registry was built,
+          // and a stale command must not install a disabled skill's side
+          // effects. `SkillCommandLoader` refuses the same way.
+          if (this.config && !this.config.isSkillEnabled(skill)) {
+            return {
+              type: 'message',
+              messageType: 'error',
+              content: `Skill "${skill.name}" is disabled.`,
+            };
+          }
+          // Read the body before applying side effects so a damaged installed
+          // skill cannot arm grants/hooks/workflows when its instructions fail.
+          let selectedBody: string;
+          try {
+            selectedBody = skill.body;
+          } catch (error) {
+            return {
+              type: 'message',
+              messageType: 'error',
+              content: `Skill "${skill.name}" could not be loaded: ${error instanceof Error ? error.message : String(error)}`,
+            };
+          }
+          // Apply the skill's declared side effects — allowedTools and
+          // frontmatter hooks — before its body is submitted, matching the
+          // Skill tool's model-invocation path (#11067).
+          await applySkillSideEffects(this.config, skill);
+
           // Resolve template variables in skill body
-          let body = skill.body;
+          let body = selectedBody;
           const modelId = this.config?.getModel()?.trim() || '';
-          if (body.includes('{{model}}') || body.includes('YOUR_MODEL_ID')) {
+          const cliVersion = this.config?.getCliVersion()?.trim() || 'unknown';
+          if (skill.level === 'bundled') {
+            body = body.replaceAll('{{cliVersion}}', cliVersion);
+          }
+          if (
+            skill.level === 'bundled' &&
+            (body.includes('{{model}}') || body.includes('YOUR_MODEL_ID'))
+          ) {
             body = body.replaceAll('{{model}}', modelId);
             body = body.replaceAll('YOUR_MODEL_ID', modelId);
             // Prepend model identity as a top-level declaration so the LLM
@@ -72,9 +161,51 @@ export class BundledSkillLoader implements ICommandLoader {
             }
           }
 
-          const content = context.invocation?.args
-            ? appendToLastTextPart([{ text: body }], context.invocation.raw)
-            : [{ text: body }];
+          const skillPrompt = buildSkillLlmContent(
+            dirname(skill.filePath),
+            body,
+            skill,
+            this.config,
+          );
+
+          // Write the arguments down before the model gets a say in them. A
+          // skill that needs them as data used to ask the model to copy them
+          // into a file, and `/review 6771` was duly copied as `--effort high`
+          // — an example lifted out of the skill's own docs. The parser then did
+          // its job perfectly on the wrong input, reviewed the local working
+          // tree instead of the pull request, found it clean, and reported
+          // "no changes to review".
+          const rawArgs = context.invocation?.args ?? '';
+          let content;
+          if (rawArgs) {
+            content = appendToLastTextPart(
+              [{ text: skillPrompt }],
+              context.invocation!.raw +
+                (writeSkillArgs(skill.name, rawArgs)
+                  ? skillArgsNote(skillArgsPath(skill.name), rawArgs)
+                  : ''),
+            );
+          } else {
+            // A bare invocation records no arguments — and must erase any record
+            // an earlier argument-bearing run left, or that run's posting
+            // authority is inherited by this one. If the erase FAILS, the stale
+            // record is still on disk and `submit` will still trust it, so the
+            // skill is told: silence here would let a `/review 6771 --comment`
+            // from earlier in the session authorise this bare run's post.
+            content = [{ text: skillPrompt }];
+            if (!clearSkillArgs(skill.name)) {
+              content = appendToLastTextPart(content, staleArgsWarning());
+            }
+          }
+          // Same MCP dependency warning the Skill tool emits, so a
+          // user-invoked bundled activation also learns before the first
+          // tool call fails opaquely (#17323 F3).
+          const mcpWarning = this.config
+            ? buildMcpDependencyWarning(this.config, skill)
+            : '';
+          if (mcpWarning) {
+            content = appendToLastTextPart(content, mcpWarning);
+          }
 
           return {
             type: 'submit_prompt',

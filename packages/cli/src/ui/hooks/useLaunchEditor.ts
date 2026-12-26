@@ -1,58 +1,27 @@
 import { useCallback } from 'react';
 import { useStdin } from 'ink';
-import type { EditorType } from '@qwen-code/qwen-code-core';
-import {
-  editorCommands,
-  commandExists as coreCommandExists,
-} from '@qwen-code/qwen-code-core';
+import type { EditorType } from '@qwen-code/qwen-code-core/utils/editor.js';
+import { getEditorExecutable } from '@qwen-code/qwen-code-core/utils/editor.js';
 import { spawnSync } from 'child_process';
 import { useSettings } from '../contexts/SettingsContext.js';
-
-/**
- * Cache for command existence checks to avoid repeated execSync calls.
- */
-const commandExistsCache = new Map<string, boolean>();
-
-/**
- * Check if a command exists in the system with caching.
- * Results are cached to improve performance in test environments.
- */
-function commandExists(cmd: string): boolean {
-  if (commandExistsCache.has(cmd)) {
-    return commandExistsCache.get(cmd)!;
-  }
-
-  const exists = coreCommandExists(cmd);
-  commandExistsCache.set(cmd, exists);
-  return exists;
-}
-/**
- * Get the actual executable command for an editor type.
- */
-function getExecutableCommand(editorType: EditorType): string {
-  const commandConfig = editorCommands[editorType];
-  const commands =
-    process.platform === 'win32' ? commandConfig.win32 : commandConfig.default;
-
-  const availableCommand = commands.find((cmd) => commandExists(cmd));
-
-  if (!availableCommand) {
-    throw new Error(
-      `No available editor command found for ${editorType}. ` +
-        `Tried: ${commands.join(', ')}. ` +
-        `Please install one of these editors or set a different preferredEditor in settings.`,
-    );
-  }
-
-  return availableCommand;
-}
+import {
+  releaseProgramStatus,
+  restoreProgramStatus,
+} from '../../utils/program-status.js';
 
 /**
  * Determines the editor command to use based on user preferences and platform.
  */
 function getEditorCommand(preferredEditor?: EditorType): string {
   if (preferredEditor) {
-    return getExecutableCommand(preferredEditor);
+    const execCmd = getEditorExecutable(preferredEditor);
+    if (!execCmd) {
+      throw new Error(
+        `No available editor found for ${preferredEditor}. ` +
+          `Please install a supported editor or set a different preferredEditor in settings.`,
+      );
+    }
+    return execCmd;
   }
 
   // Platform-specific defaults with UI preference for macOS
@@ -99,6 +68,7 @@ export function useLaunchEditor() {
       const wasRaw = stdin?.isRaw ?? false;
       try {
         setRawMode?.(false);
+        releaseProgramStatus();
 
         // On Windows, .cmd and .bat files need shell: true
         const needsShell =
@@ -115,6 +85,8 @@ export function useLaunchEditor() {
           throw new Error(`Editor exited with status ${status}`);
         }
       } finally {
+        // Before the raw-mode restore, which can throw.
+        restoreProgramStatus();
         if (wasRaw) setRawMode?.(true);
       }
     },

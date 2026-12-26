@@ -8,9 +8,24 @@ import type { Attributes, Meter, Counter, Histogram } from '@opentelemetry/api';
 import { diag, metrics, ValueType } from '@opentelemetry/api';
 import { SERVICE_NAME, EVENT_CHAT_COMPRESSION } from './constants.js';
 import type { Config } from '../config/config.js';
-import type { ModelSlashCommandEvent } from './types.js';
+import type { TelemetryRuntimeConfig } from './runtime-config.js';
+import type { GoalLimitKind, GoalStatus } from '../goals/goal-protocol.js';
+import type {
+  ToolResultSizeEvent,
+  GoalStateEvent,
+  GoalStateEventCause,
+  ModelSlashCommandEvent,
+  MemoryRecallDeliveryPhase,
+  MemoryRecallDeliveryPoint,
+  MemoryRecallDiscardReason,
+  MemoryRecallStrategy,
+} from './types.js';
+import type { ToolExecutionStatus } from '../core/turn.js';
 
+const TOOL_RESULT_CHARS = `${SERVICE_NAME}.tool.result.chars`;
+const TOOL_RESULT_TOKENS = `${SERVICE_NAME}.tool.result.tokens`;
 const TOOL_CALL_COUNT = `${SERVICE_NAME}.tool.call.count`;
+const TOOL_EXECUTION_COUNT = `${SERVICE_NAME}.tool.execution.count`;
 const TOOL_CALL_LATENCY = `${SERVICE_NAME}.tool.call.latency`;
 const API_REQUEST_COUNT = `${SERVICE_NAME}.api.request.count`;
 const API_REQUEST_LATENCY = `${SERVICE_NAME}.api.request.latency`;
@@ -20,8 +35,29 @@ const FILE_OPERATION_COUNT = `${SERVICE_NAME}.file.operation.count`;
 const INVALID_CHUNK_COUNT = `${SERVICE_NAME}.chat.invalid_chunk.count`;
 const CONTENT_RETRY_COUNT = `${SERVICE_NAME}.chat.content_retry.count`;
 const CONTENT_RETRY_FAILURE_COUNT = `${SERVICE_NAME}.chat.content_retry_failure.count`;
+// Phase 4b — Counts HTTP-status retries emitted by `retryWithBackoff` at LLM
+// call sites. Tagged by `model` so operators can graph per-model retry rate.
+const API_RETRY_COUNT = `${SERVICE_NAME}.api.retry.count`;
 const MODEL_SLASH_COMMAND_CALL_COUNT = `${SERVICE_NAME}.slash_command.model.call_count`;
 export const SUBAGENT_EXECUTION_COUNT = `${SERVICE_NAME}.subagent.execution.count`;
+
+// Goal Metrics
+const GOAL_TRANSITION_COUNT = `${SERVICE_NAME}.goal.transition.count`;
+const GOAL_TOKENS_USED = `${SERVICE_NAME}.goal.tokens_used`;
+const GOAL_TURN_COUNT = `${SERVICE_NAME}.goal.turn_count`;
+
+/** The Goal stops a user reads as the end of a run. */
+type GoalOutcomeCause = Extract<
+  GoalStateEventCause,
+  'complete' | 'blocked' | 'usage_limited'
+>;
+function isGoalOutcomeCause(
+  cause: GoalStateEventCause,
+): cause is GoalOutcomeCause {
+  return (
+    cause === 'complete' || cause === 'blocked' || cause === 'usage_limited'
+  );
+}
 
 // Arena Metrics
 const ARENA_SESSION_COUNT = `${SERVICE_NAME}.arena.session.count`;
@@ -44,22 +80,56 @@ const REGRESSION_DETECTION = `${SERVICE_NAME}.performance.regression`;
 const REGRESSION_PERCENTAGE_CHANGE = `${SERVICE_NAME}.performance.regression.percentage_change`;
 const BASELINE_COMPARISON = `${SERVICE_NAME}.performance.baseline.comparison`;
 
+// Auto-Memory Metrics
+const MEMORY_EXTRACT_COUNT = `${SERVICE_NAME}.memory.extract.count`;
+const MEMORY_EXTRACT_DURATION = `${SERVICE_NAME}.memory.extract.duration`;
+const MEMORY_DREAM_COUNT = `${SERVICE_NAME}.memory.dream.count`;
+const MEMORY_DREAM_DURATION = `${SERVICE_NAME}.memory.dream.duration`;
+const MEMORY_RECALL_COUNT = `${SERVICE_NAME}.memory.recall.count`;
+const MEMORY_RECALL_DURATION = `${SERVICE_NAME}.memory.recall.duration`;
+const CHANNEL_MEMORY_RECALL_COUNT = `${SERVICE_NAME}.channel.memory.recall.count`;
+const CHANNEL_MEMORY_RECALL_DURATION = `${SERVICE_NAME}.channel.memory.recall.duration`;
+const CHANNEL_MEMORY_RECALL_SELECTED_COUNT = `${SERVICE_NAME}.channel.memory.recall.selected_count`;
+const MEMORY_RECALL_DELIVERY_COUNT = `${SERVICE_NAME}.memory.recall.delivery.count`;
+const MEMORY_RECALL_DELIVERY_LATENCY = `${SERVICE_NAME}.memory.recall.delivery.latency`;
+
 const baseMetricDefinition = {
-  getCommonAttributes: (config: Config): Attributes => ({
-    'session.id': config.getSessionId(),
-  }),
+  // session.id on metrics is opt-in: each session is a new value, so
+  // attaching it by default would create unbounded time-series fan-out on
+  // every metric backend. Operators who need session-level metric slicing
+  // can enable QWEN_TELEMETRY_METRICS_INCLUDE_SESSION_ID or
+  // telemetry.metrics.includeSessionId. Spans and logs always carry
+  // session.id for trace/log correlation.
+  getCommonAttributes: (config: TelemetryRuntimeConfig): Attributes => {
+    const out: Attributes = {};
+    if (config.getTelemetryMetricsIncludeSessionId()) {
+      out['session.id'] = config.getSessionId();
+    }
+    return out;
+  },
 };
 
 const COUNTER_DEFINITIONS = {
   [TOOL_CALL_COUNT]: {
-    description: 'Counts tool calls, tagged by function name and success.',
+    description:
+      'Counts tool calls, tagged by function name and terminal status.',
     valueType: ValueType.INT,
     assign: (c: Counter) => (toolCallCounter = c),
     attributes: {} as {
       function_name: string;
       success: boolean;
+      status?: 'success' | 'error' | 'cancelled';
       decision?: 'accept' | 'reject' | 'modify' | 'auto_accept';
       tool_type?: 'native' | 'mcp';
+    },
+  },
+  [TOOL_EXECUTION_COUNT]: {
+    description: 'Counts tool execution outcomes.',
+    valueType: ValueType.INT,
+    assign: (c: Counter) => (toolExecutionCounter = c),
+    attributes: {} as {
+      execution_status: ToolExecutionStatus | 'unknown';
+      tool_type: 'native' | 'mcp';
     },
   },
   [API_REQUEST_COUNT]: {
@@ -78,7 +148,7 @@ const COUNTER_DEFINITIONS = {
     assign: (c: Counter) => (tokenUsageCounter = c),
     attributes: {} as {
       model: string;
-      type: 'input' | 'output' | 'thought' | 'cache' | 'tool';
+      type: 'input' | 'output' | 'thought' | 'cache';
     },
   },
   [SESSION_COUNT]: {
@@ -117,6 +187,15 @@ const COUNTER_DEFINITIONS = {
     assign: (c: Counter) => (contentRetryFailureCounter = c),
     attributes: {} as Record<string, never>,
   },
+  [API_RETRY_COUNT]: {
+    description:
+      'Counts HTTP-status retries (429/5xx) at LLM call sites, emitted by retryWithBackoff onRetry callback.',
+    valueType: ValueType.INT,
+    assign: (c: Counter) => (apiRetryCounter = c),
+    attributes: {} as {
+      model: string;
+    },
+  },
   [MODEL_SLASH_COMMAND_CALL_COUNT]: {
     description: 'Counts model slash command calls.',
     valueType: ValueType.INT,
@@ -134,9 +213,44 @@ const COUNTER_DEFINITIONS = {
       tokens_after: number;
     },
   },
+  [GOAL_TRANSITION_COUNT]: {
+    description:
+      'Counts Goal state transitions, tagged by cause, resulting status, and limit kind.',
+    valueType: ValueType.INT,
+    assign: (c: Counter) => (goalTransitionCounter = c),
+    attributes: {} as {
+      cause: GoalStateEventCause;
+      status?: GoalStatus;
+      limit_kind?: GoalLimitKind;
+    },
+  },
 } as const;
 
 const HISTOGRAM_DEFINITIONS = {
+  [TOOL_RESULT_CHARS]: {
+    description: 'Raw and injected textual tool-result characters per call.',
+    unit: '{character}',
+    valueType: ValueType.INT,
+    assign: (h: Histogram) => (toolResultCharsHistogram = h),
+    attributes: {} as {
+      function_name: string;
+      tool_type: 'native' | 'mcp';
+      truncated?: boolean;
+      phase: 'raw' | 'injected';
+    },
+  },
+  [TOOL_RESULT_TOKENS]: {
+    description: 'Estimated raw and injected tool-result tokens per call.',
+    unit: '{token}',
+    valueType: ValueType.INT,
+    assign: (h: Histogram) => (toolResultTokensHistogram = h),
+    attributes: {} as {
+      function_name: string;
+      tool_type: 'native' | 'mcp';
+      truncated?: boolean;
+      phase: 'raw' | 'injected';
+    },
+  },
   [TOOL_CALL_LATENCY]: {
     description: 'Latency of tool calls in milliseconds.',
     unit: 'ms',
@@ -153,6 +267,39 @@ const HISTOGRAM_DEFINITIONS = {
     assign: (h: Histogram) => (apiRequestLatencyHistogram = h),
     attributes: {} as {
       model: string;
+    },
+  },
+  [GOAL_TOKENS_USED]: {
+    description:
+      'Tokens a Goal had spent when it completed, was blocked, or reached a usage limit.',
+    unit: '{token}',
+    valueType: ValueType.INT,
+    advice: {
+      explicitBucketBoundaries: [
+        1_000, 10_000, 100_000, 500_000, 1_000_000, 5_000_000, 10_000_000,
+        30_000_000, 100_000_000, 300_000_000, 600_000_000,
+      ] as number[],
+    },
+    assign: (h: Histogram) => (goalTokensUsedHistogram = h),
+    attributes: {} as {
+      cause: GoalOutcomeCause;
+      limit_kind?: GoalLimitKind;
+    },
+  },
+  [GOAL_TURN_COUNT]: {
+    description:
+      'Turns a Goal had finished when it completed, was blocked, or reached a usage limit.',
+    unit: '{turn}',
+    valueType: ValueType.INT,
+    advice: {
+      explicitBucketBoundaries: [
+        1, 5, 10, 25, 50, 100, 250, 500, 1_000, 5_000, 10_000, 25_000, 50_000,
+      ] as number[],
+    },
+    assign: (h: Histogram) => (goalTurnCountHistogram = h),
+    attributes: {} as {
+      cause: GoalOutcomeCause;
+      limit_kind?: GoalLimitKind;
     },
   },
 } as const;
@@ -328,6 +475,9 @@ export enum ApiRequestPhase {
 
 let cliMeter: Meter | undefined;
 let toolCallCounter: Counter | undefined;
+let toolExecutionCounter: Counter | undefined;
+let toolResultCharsHistogram: Histogram | undefined;
+let toolResultTokensHistogram: Histogram | undefined;
 let toolCallLatencyHistogram: Histogram | undefined;
 let apiRequestCounter: Counter | undefined;
 let apiRequestLatencyHistogram: Histogram | undefined;
@@ -338,7 +488,11 @@ let chatCompressionCounter: Counter | undefined;
 let invalidChunkCounter: Counter | undefined;
 let contentRetryCounter: Counter | undefined;
 let contentRetryFailureCounter: Counter | undefined;
+let apiRetryCounter: Counter | undefined;
 let subagentExecutionCounter: Counter | undefined;
+let goalTransitionCounter: Counter | undefined;
+let goalTokensUsedHistogram: Histogram | undefined;
+let goalTurnCountHistogram: Histogram | undefined;
 let modelSlashCommandCallCounter: Counter | undefined;
 
 // Performance Monitoring Metrics
@@ -361,6 +515,19 @@ let arenaAgentDurationHistogram: Histogram | undefined;
 let arenaAgentTokensCounter: Counter | undefined;
 let arenaResultSelectedCounter: Counter | undefined;
 
+// Auto-Memory Metrics
+let memoryExtractCounter: Counter | undefined;
+let memoryExtractDurationHistogram: Histogram | undefined;
+let memoryDreamCounter: Counter | undefined;
+let memoryDreamDurationHistogram: Histogram | undefined;
+let memoryRecallCounter: Counter | undefined;
+let memoryRecallDurationHistogram: Histogram | undefined;
+let channelMemoryRecallCounter: Counter | undefined;
+let channelMemoryRecallDurationHistogram: Histogram | undefined;
+let channelMemoryRecallSelectedCountHistogram: Histogram | undefined;
+let memoryRecallDeliveryCounter: Counter | undefined;
+let memoryRecallDeliveryLatencyHistogram: Histogram | undefined;
+
 let isMetricsInitialized = false;
 let isPerformanceMonitoringEnabled = false;
 
@@ -371,7 +538,7 @@ export function getMeter(): Meter | undefined {
   return cliMeter;
 }
 
-export function initializeMetrics(config: Config): void {
+export function initializeMetrics(config: TelemetryRuntimeConfig): void {
   if (isMetricsInitialized) return;
 
   const meter = getMeter();
@@ -420,19 +587,135 @@ export function initializeMetrics(config: Config): void {
     valueType: ValueType.INT,
   });
 
-  Object.entries(HISTOGRAM_DEFINITIONS).forEach(
-    ([name, { description, unit, valueType, assign }]) => {
-      assign(meter.createHistogram(name, { description, unit, valueType }));
-    },
-  );
+  Object.entries(HISTOGRAM_DEFINITIONS).forEach(([name, definition]) => {
+    const { description, unit, valueType, assign } = definition;
+    assign(
+      meter.createHistogram(name, {
+        description,
+        unit,
+        valueType,
+        ...('advice' in definition ? { advice: definition.advice } : {}),
+      }),
+    );
+  });
 
   // Increment session counter after all metrics are initialized
   sessionCounter?.add(1, baseMetricDefinition.getCommonAttributes(config));
 
+  // Auto-Memory metrics
+  memoryExtractCounter = meter.createCounter(MEMORY_EXTRACT_COUNT, {
+    description:
+      'Counts auto-memory extraction runs, tagged by trigger and status.',
+    valueType: ValueType.INT,
+  });
+  memoryExtractDurationHistogram = meter.createHistogram(
+    MEMORY_EXTRACT_DURATION,
+    {
+      description: 'Duration of auto-memory extraction in milliseconds.',
+      unit: 'ms',
+      valueType: ValueType.INT,
+    },
+  );
+  memoryDreamCounter = meter.createCounter(MEMORY_DREAM_COUNT, {
+    description:
+      'Counts auto-memory dream (consolidation) runs, tagged by trigger and status.',
+    valueType: ValueType.INT,
+  });
+  memoryDreamDurationHistogram = meter.createHistogram(MEMORY_DREAM_DURATION, {
+    description: 'Duration of auto-memory dream runs in milliseconds.',
+    unit: 'ms',
+    valueType: ValueType.INT,
+  });
+  memoryRecallCounter = meter.createCounter(MEMORY_RECALL_COUNT, {
+    description: 'Counts auto-memory recall operations, tagged by strategy.',
+    valueType: ValueType.INT,
+  });
+  memoryRecallDurationHistogram = meter.createHistogram(
+    MEMORY_RECALL_DURATION,
+    {
+      description: 'Duration of auto-memory recall operations in milliseconds.',
+      unit: 'ms',
+      valueType: ValueType.INT,
+    },
+  );
+  channelMemoryRecallCounter = meter.createCounter(
+    CHANNEL_MEMORY_RECALL_COUNT,
+    {
+      description:
+        'Counts channel memory recall attempts by cache path and bounded result.',
+      valueType: ValueType.INT,
+    },
+  );
+  channelMemoryRecallDurationHistogram = meter.createHistogram(
+    CHANNEL_MEMORY_RECALL_DURATION,
+    {
+      description: 'Duration of channel memory recall attempts.',
+      unit: 'ms',
+      valueType: ValueType.DOUBLE,
+      advice: {
+        explicitBucketBoundaries: [0.1, 0.5, 1, 2, 5, 10, 25, 50, 100, 250],
+      },
+    },
+  );
+  channelMemoryRecallSelectedCountHistogram = meter.createHistogram(
+    CHANNEL_MEMORY_RECALL_SELECTED_COUNT,
+    {
+      description: 'Number of channel memory entries selected per attempt.',
+      valueType: ValueType.INT,
+    },
+  );
+  memoryRecallDeliveryCounter = meter.createCounter(
+    MEMORY_RECALL_DELIVERY_COUNT,
+    {
+      description:
+        'Counts auto-memory recall delivery outcomes, tagged by phase and delivery point.',
+      valueType: ValueType.INT,
+    },
+  );
+  memoryRecallDeliveryLatencyHistogram = meter.createHistogram(
+    MEMORY_RECALL_DELIVERY_LATENCY,
+    {
+      description:
+        'Latency from auto-memory recall prefetch start to delivery or discard.',
+      unit: 'ms',
+      valueType: ValueType.INT,
+    },
+  );
   // Initialize performance monitoring metrics if enabled
   initializePerformanceMonitoring(config);
 
   isMetricsInitialized = true;
+}
+
+/**
+ * Counts a Goal transition and, on the three outcomes a user reads as the end
+ * of a run, records what the Goal had spent getting there.
+ *
+ * The Goal id and revision stay on the log record: every Goal is a new value,
+ * the same unbounded time-series fan-out the opt-in `session.id` guards
+ * against.
+ */
+export function recordGoalStateMetrics(
+  config: Config,
+  event: GoalStateEvent,
+): void {
+  if (!goalTransitionCounter || !isMetricsInitialized) return;
+  const common = baseMetricDefinition.getCommonAttributes(config);
+  const limitKind = event.limit_kind ? { limit_kind: event.limit_kind } : {};
+  goalTransitionCounter.add(1, {
+    ...common,
+    cause: event.cause,
+    ...(event.status ? { status: event.status } : {}),
+    ...limitKind,
+  });
+  if (!isGoalOutcomeCause(event.cause)) return;
+  const outcome = { ...common, cause: event.cause, ...limitKind };
+  if (event.tokens_used !== undefined) {
+    goalTokensUsedHistogram?.record(event.tokens_used, outcome);
+  }
+  if (event.turn_count !== undefined) {
+    goalTurnCountHistogram?.record(event.turn_count, outcome);
+  }
 }
 
 export function recordChatCompressionMetrics(
@@ -443,6 +726,37 @@ export function recordChatCompressionMetrics(
   chatCompressionCounter.add(1, {
     ...baseMetricDefinition.getCommonAttributes(config),
     ...attributes,
+  });
+}
+
+export function recordToolResultSizeMetrics(
+  config: Config,
+  event: ToolResultSizeEvent,
+): void {
+  if (!isMetricsInitialized) return;
+  const attributes = {
+    ...baseMetricDefinition.getCommonAttributes(config),
+    function_name: event.function_name,
+    tool_type: event.tool_type,
+    ...(event.truncated !== undefined ? { truncated: event.truncated } : {}),
+  };
+  if (event.raw_content_length !== undefined)
+    toolResultCharsHistogram?.record(event.raw_content_length, {
+      ...attributes,
+      phase: 'raw',
+    });
+  if (event.raw_estimated_tokens !== undefined)
+    toolResultTokensHistogram?.record(event.raw_estimated_tokens, {
+      ...attributes,
+      phase: 'raw',
+    });
+  toolResultCharsHistogram?.record(event.injected_content_length, {
+    ...attributes,
+    phase: 'injected',
+  });
+  toolResultTokensHistogram?.record(event.injected_estimated_tokens, {
+    ...attributes,
+    phase: 'injected',
   });
 }
 
@@ -457,11 +771,23 @@ export function recordToolCallMetrics(
   const metricAttributes: Attributes = {
     ...baseMetricDefinition.getCommonAttributes(config),
     ...attributes,
+    status: attributes.status ?? (attributes.success ? 'success' : 'error'),
   };
   toolCallCounter.add(1, metricAttributes);
   toolCallLatencyHistogram.record(durationMs, {
     ...baseMetricDefinition.getCommonAttributes(config),
     function_name: attributes.function_name,
+  });
+}
+
+export function recordToolExecutionMetrics(
+  config: TelemetryRuntimeConfig,
+  attributes: MetricDefinitions[typeof TOOL_EXECUTION_COUNT]['attributes'],
+): void {
+  if (!toolExecutionCounter || !isMetricsInitialized) return;
+  toolExecutionCounter.add(1, {
+    ...baseMetricDefinition.getCommonAttributes(config),
+    ...attributes,
   });
 }
 
@@ -564,6 +890,23 @@ export function recordContentRetryFailure(config: Config): void {
   );
 }
 
+/**
+ * Phase 4b — Records a metric for an HTTP-status retry at an LLM call site.
+ * Tagged by `model` so operators can graph per-model retry rate. Called from
+ * `logApiRetry` in loggers.ts which is wired to `retryWithBackoff`'s `onRetry`
+ * callback at the 4 LLM call sites.
+ */
+export function recordApiRetry(
+  config: Config,
+  attributes: MetricDefinitions[typeof API_RETRY_COUNT]['attributes'],
+): void {
+  if (!apiRetryCounter || !isMetricsInitialized) return;
+  apiRetryCounter.add(1, {
+    ...baseMetricDefinition.getCommonAttributes(config),
+    ...attributes,
+  });
+}
+
 export function recordModelSlashCommand(
   config: Config,
   event: ModelSlashCommandEvent,
@@ -577,7 +920,9 @@ export function recordModelSlashCommand(
 
 // Performance Monitoring Functions
 
-export function initializePerformanceMonitoring(config: Config): void {
+export function initializePerformanceMonitoring(
+  config: TelemetryRuntimeConfig,
+): void {
   const meter = getMeter();
   if (!meter) return;
 
@@ -875,4 +1220,134 @@ export function recordArenaSessionEndedMetrics(
       model_id: winnerModelId,
     });
   }
+}
+
+// ─── Auto-Memory Metric Recording Functions ─────────────────────────────────
+
+export function recordMemoryExtractMetrics(
+  config: Config,
+  durationMs: number,
+  attrs: {
+    trigger: 'auto' | 'manual' | 'flush';
+    status: 'completed' | 'skipped' | 'failed';
+    patches_count: number;
+  },
+): void {
+  if (!isMetricsInitialized) return;
+  const common = baseMetricDefinition.getCommonAttributes(config);
+  memoryExtractCounter?.add(1, {
+    ...common,
+    trigger: attrs.trigger,
+    status: attrs.status,
+  });
+  memoryExtractDurationHistogram?.record(durationMs, {
+    ...common,
+    trigger: attrs.trigger,
+    status: attrs.status,
+  });
+}
+
+export function recordMemoryDreamMetrics(
+  config: Config,
+  durationMs: number,
+  attrs: {
+    trigger: 'auto' | 'manual';
+    scope?: 'project' | 'user';
+    status: 'updated' | 'noop' | 'failed' | 'cancelled';
+    deduped_entries: number;
+  },
+): void {
+  if (!isMetricsInitialized) return;
+  const common = baseMetricDefinition.getCommonAttributes(config);
+  memoryDreamCounter?.add(1, {
+    ...common,
+    trigger: attrs.trigger,
+    scope: attrs.scope ?? 'project',
+    status: attrs.status,
+  });
+  memoryDreamDurationHistogram?.record(durationMs, {
+    ...common,
+    trigger: attrs.trigger,
+    scope: attrs.scope ?? 'project',
+    status: attrs.status,
+  });
+}
+
+export function recordMemoryRecallMetrics(
+  config: Config,
+  durationMs: number,
+  attrs: {
+    strategy: MemoryRecallStrategy;
+    docs_selected: number;
+    /**
+     * Attached only when defined: the `selector_skipped` dimension belongs to
+     * the #13003 skip-selector experiment, so callers pass it solely while
+     * that experiment is enabled. An existing series must not gain the
+     * dimension — not even as a constant `false` — on deployments where the
+     * experiment is off, or every deployment would split the time series.
+     */
+    selector_skipped?: boolean;
+  },
+): void {
+  if (!isMetricsInitialized) return;
+  const common = baseMetricDefinition.getCommonAttributes(config);
+  const selectorSkippedAttr =
+    attrs.selector_skipped === undefined
+      ? {}
+      : { selector_skipped: attrs.selector_skipped };
+  memoryRecallCounter?.add(1, {
+    ...common,
+    strategy: attrs.strategy,
+    ...selectorSkippedAttr,
+  });
+  memoryRecallDurationHistogram?.record(durationMs, {
+    ...common,
+    strategy: attrs.strategy,
+    ...selectorSkippedAttr,
+  });
+}
+
+export function recordChannelMemoryRecallMetrics(observation: {
+  durationMs: number;
+  cache: 'hit' | 'miss' | 'bypass';
+  result: 'selected' | 'empty' | 'stale' | 'read_error' | 'revision_unstable';
+  selectedCount: number;
+}): void {
+  if (!isMetricsInitialized) return;
+  const attributes = {
+    cache: observation.cache,
+    result: observation.result,
+  };
+  channelMemoryRecallCounter?.add(1, attributes);
+  channelMemoryRecallDurationHistogram?.record(
+    observation.durationMs,
+    attributes,
+  );
+  channelMemoryRecallSelectedCountHistogram?.record(
+    observation.selectedCount,
+    attributes,
+  );
+}
+
+export function recordMemoryRecallDeliveryMetrics(
+  config: Config,
+  latencyMs: number,
+  attrs: {
+    phase: MemoryRecallDeliveryPhase;
+    delivery_point: MemoryRecallDeliveryPoint;
+    discard_reason?: MemoryRecallDiscardReason;
+    strategy: 'none' | 'heuristic' | 'model';
+  },
+): void {
+  if (!isMetricsInitialized) return;
+  const common = baseMetricDefinition.getCommonAttributes(config);
+  const metricAttributes = {
+    ...common,
+    phase: attrs.phase,
+    delivery_point: attrs.delivery_point,
+    strategy: attrs.strategy,
+    ...(attrs.discard_reason ? { discard_reason: attrs.discard_reason } : {}),
+  };
+  memoryRecallDeliveryCounter?.add(1, metricAttributes);
+  memoryRecallDeliveryLatencyHistogram?.record(latencyMs, metricAttributes);
 }

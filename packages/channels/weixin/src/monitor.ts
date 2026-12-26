@@ -6,6 +6,7 @@
 import { getUpdates } from './api.js';
 import { MessageType, MessageItemType } from './types.js';
 import type { WeixinMessage } from './types.js';
+import { extractWeixinInboundText } from './weixin-protocol.js';
 import { getStateDir } from './accounts.js';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -50,6 +51,11 @@ export interface ParsedMessage {
   file?: FileCdnRef;
   /** Text of the referenced (replied-to) message. */
   refText?: string;
+  /**
+   * `text` is the placeholder this module synthesized for a caption-less
+   * image or file, not something the user typed.
+   */
+  syntheticText?: true;
 }
 
 export type OnMessageCallback = (msg: ParsedMessage) => Promise<void>;
@@ -148,17 +154,13 @@ async function processMessage(
   }
 
   // Extract text, image, file CDN references, and referenced message
-  let textContent = '';
+  const textContent = extractWeixinInboundText(msg);
   let image: CdnRef | undefined;
   let file: FileCdnRef | undefined;
   let refText: string | undefined;
 
   if (msg.item_list) {
     for (const item of msg.item_list) {
-      if (item.type === MessageItemType.TEXT && item.text_item?.text) {
-        textContent += (textContent ? '\n' : '') + item.text_item.text;
-      }
-
       // Extract referenced message text
       if (item.ref_msg) {
         const refItem = item.ref_msg.message_item;
@@ -197,6 +199,7 @@ async function processMessage(
     fromUserId,
     messageId: String(msg.message_id || ''),
     text: textContent || (file ? `(file: ${file.fileName})` : '(image)'),
+    ...(textContent ? {} : { syntheticText: true as const }),
     image,
     file,
     refText,

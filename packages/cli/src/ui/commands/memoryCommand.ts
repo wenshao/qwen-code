@@ -4,349 +4,232 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  getErrorMessage,
-  getAllGeminiMdFilenames,
-  loadServerHierarchicalMemory,
-  QWEN_DIR,
-} from '@qwen-code/qwen-code-core';
-import path from 'node:path';
-import os from 'node:os';
-import fs from 'node:fs/promises';
-import { MessageType } from '../types.js';
-import type { SlashCommand, SlashCommandActionReturn } from './types.js';
+import type {
+  CommandContext,
+  MessageActionReturn,
+  SlashCommand,
+} from './types.js';
 import { CommandKind } from './types.js';
 import { t } from '../../i18n/index.js';
+import { MessageType } from '../types.js';
+import { sanitizeTerminalLine } from '../utils/textUtils.js';
 
-/**
- * Read all existing memory files from the configured filenames in a directory.
- * Returns an array of found files with their paths and contents.
- */
-async function findAllExistingMemoryFiles(
-  dir: string,
-): Promise<Array<{ filePath: string; content: string }>> {
-  const results: Array<{ filePath: string; content: string }> = [];
-  for (const filename of getAllGeminiMdFilenames()) {
-    const filePath = path.join(dir, filename);
-    try {
-      const content = await fs.readFile(filePath, 'utf-8');
-      if (content.trim().length > 0) {
-        results.push({ filePath, content });
-      }
-    } catch {
-      // File doesn't exist, try next
-    }
+const MIGRATE_WORKTREE = 'migrate-worktree';
+
+function migrationMessage(
+  content: string,
+  messageType: MessageActionReturn['messageType'] = 'info',
+): MessageActionReturn {
+  return { type: 'message', messageType, content };
+}
+
+async function migrateWorktree(
+  context: CommandContext,
+  source: string,
+): Promise<MessageActionReturn> {
+  if (!source) {
+    return migrationMessage(
+      t(
+        'Enter one old checkout or memory directory with /memory migrate-worktree <path>.',
+      ),
+    );
   }
-  return results;
+  const config = context.services.config;
+  const signal = context.abortSignal;
+  const errorMessageType =
+    context.executionMode === 'acp' ? 'warning' : 'error';
+  if (
+    !config?.isManagedMemoryAvailable() ||
+    !config.isTrustedFolder() ||
+    config.isProvisionalWorkspace() ||
+    config.getExecutionEnvironment() ||
+    !context.confirmAction ||
+    !signal
+  ) {
+    return migrationMessage(
+      t(
+        'Worktree memory migration requires a trusted session with managed memory and interactive confirmation.',
+      ),
+      errorMessageType,
+    );
+  }
+
+  try {
+    const { prepareWorktreeMemoryMigration } = await import(
+      '@qwen-code/qwen-code-core/memory/worktree-migration.js'
+    );
+    const plan = await prepareWorktreeMemoryMigration(config, source, signal);
+    const conflicts = plan.conflicts.map((conflict) =>
+      t('Conflict: {{conflict}}', {
+        conflict: sanitizeTerminalLine(conflict),
+      }),
+    );
+    if (plan.topics.length === 0) {
+      if (plan.conflicts.length === 0 && plan.acknowledgeReconciled) {
+        await plan.acknowledgeReconciled();
+        const { refreshMemoryInstruction } = await import(
+          '@qwen-code/qwen-code-core/memory/refresh.js'
+        );
+        await refreshMemoryInstruction(config, {
+          logContext: 'worktree migration',
+        });
+      }
+      return migrationMessage(
+        [t('No project memory changes were proposed.'), ...conflicts].join(
+          '\n',
+        ),
+      );
+    }
+
+    const preview = [
+      ...plan.sources.map((sourcePath) =>
+        t('Source memory directory: {{path}}', {
+          path: sanitizeTerminalLine(sourcePath),
+        }),
+      ),
+      t('Target memory directory: {{path}}', {
+        path: sanitizeTerminalLine(plan.target),
+      }),
+      '',
+      ...plan.topics.map(({ filename, summary, update }) =>
+        update
+          ? t('Update {{filename}}: {{summary}}', {
+              filename,
+              summary: sanitizeTerminalLine(summary),
+            })
+          : t('Add {{filename}}: {{summary}}', {
+              filename,
+              summary: sanitizeTerminalLine(summary),
+            }),
+      ),
+      ...conflicts,
+    ].join('\n');
+    const title = t('Apply these project memory changes?');
+    const interactive = context.executionMode === 'interactive';
+    if (interactive) {
+      context.ui.addItem({ type: MessageType.INFO, text: preview }, Date.now());
+    }
+    const confirmed = await context.confirmAction(
+      interactive
+        ? `${title}\n\n${t('Use Page Up or Page Down to review the preview above.')}`
+        : title,
+      preview,
+    );
+    if (!confirmed || signal.aborted || context.beginCommit?.() === false) {
+      return migrationMessage(t('Worktree memory migration cancelled.'));
+    }
+
+    await plan.apply();
+    const { refreshMemoryInstruction } = await import(
+      '@qwen-code/qwen-code-core/memory/refresh.js'
+    );
+    await refreshMemoryInstruction(config, {
+      logContext: 'worktree migration',
+    });
+    return migrationMessage(
+      t('Applied project memory changes to {{count}} topic file(s).', {
+        count: String(plan.topics.length),
+      }),
+    );
+  } catch (error) {
+    if (signal.aborted) {
+      return migrationMessage(t('Worktree memory migration cancelled.'));
+    }
+    if (
+      error instanceof Error &&
+      (error as NodeJS.ErrnoException).code === 'ESTALE'
+    ) {
+      return migrationMessage(
+        t(
+          'Project memory conflict. A topic changed after the plan was prepared. Prepare a new migration plan.',
+        ),
+        errorMessageType,
+      );
+    }
+    return migrationMessage(
+      t('Worktree memory migration failed: {{message}}', {
+        message: sanitizeTerminalLine(
+          error instanceof Error ? error.message : String(error),
+        ),
+      }),
+      errorMessageType,
+    );
+  }
 }
 
 export const memoryCommand: SlashCommand = {
   name: 'memory',
+  argumentHint: '[migrate-team | migrate-worktree <path>]',
   get description() {
-    return t('Commands for interacting with memory.');
+    return t('Open the memory manager.');
   },
   kind: CommandKind.BUILT_IN,
-  subCommands: [
-    {
-      name: 'show',
-      get description() {
-        return t('Show the current memory contents.');
-      },
-      kind: CommandKind.BUILT_IN,
-      action: async (context) => {
-        const memoryContent = context.services.config?.getUserMemory() || '';
-        const fileCount = context.services.config?.getGeminiMdFileCount() || 0;
-
-        const messageContent =
-          memoryContent.length > 0
-            ? `${t('Current memory content from {{count}} file(s):', { count: String(fileCount) })}\n\n---\n${memoryContent}\n---`
-            : t('Memory is currently empty.');
-
-        context.ui.addItem(
-          {
-            type: MessageType.INFO,
-            text: messageContent,
-          },
-          Date.now(),
-        );
-      },
-      subCommands: [
-        {
-          name: '--project',
-          get description() {
-            return t('Show project-level memory contents.');
-          },
-          kind: CommandKind.BUILT_IN,
-          action: async (context) => {
-            const workingDir =
-              context.services.config?.getWorkingDir?.() ?? process.cwd();
-            const results = await findAllExistingMemoryFiles(workingDir);
-
-            if (results.length > 0) {
-              const combined = results
-                .map((r) =>
-                  t(
-                    'Project memory content from {{path}}:\n\n---\n{{content}}\n---',
-                    { path: r.filePath, content: r.content },
-                  ),
-                )
-                .join('\n\n');
-              context.ui.addItem(
-                {
-                  type: MessageType.INFO,
-                  text: combined,
-                },
-                Date.now(),
-              );
-            } else {
-              context.ui.addItem(
-                {
-                  type: MessageType.INFO,
-                  text: t(
-                    'Project memory file not found or is currently empty.',
-                  ),
-                },
-                Date.now(),
-              );
-            }
-          },
-        },
-        {
-          name: '--global',
-          get description() {
-            return t('Show global memory contents.');
-          },
-          kind: CommandKind.BUILT_IN,
-          action: async (context) => {
-            const globalDir = path.join(os.homedir(), QWEN_DIR);
-            const results = await findAllExistingMemoryFiles(globalDir);
-
-            if (results.length > 0) {
-              const combined = results
-                .map((r) =>
-                  t('Global memory content:\n\n---\n{{content}}\n---', {
-                    content: r.content,
-                  }),
-                )
-                .join('\n\n');
-              context.ui.addItem(
-                {
-                  type: MessageType.INFO,
-                  text: combined,
-                },
-                Date.now(),
-              );
-            } else {
-              context.ui.addItem(
-                {
-                  type: MessageType.INFO,
-                  text: t(
-                    'Global memory file not found or is currently empty.',
-                  ),
-                },
-                Date.now(),
-              );
-            }
-          },
-        },
-      ],
-    },
-    {
-      name: 'add',
-      get description() {
-        return t(
-          'Add content to the memory. Use --global for global memory or --project for project memory.',
-        );
-      },
-      kind: CommandKind.BUILT_IN,
-      action: (context, args): SlashCommandActionReturn | void => {
-        if (!args || args.trim() === '') {
-          return {
-            type: 'message',
-            messageType: 'error',
-            content: t(
-              'Usage: /memory add [--global|--project] <text to remember>',
-            ),
-          };
-        }
-
-        const trimmedArgs = args.trim();
-        let scope: 'global' | 'project' | undefined;
-        let fact: string;
-
-        // Check for scope flags
-        if (trimmedArgs.startsWith('--global ')) {
-          scope = 'global';
-          fact = trimmedArgs.substring('--global '.length).trim();
-        } else if (trimmedArgs.startsWith('--project ')) {
-          scope = 'project';
-          fact = trimmedArgs.substring('--project '.length).trim();
-        } else if (trimmedArgs === '--global' || trimmedArgs === '--project') {
-          // Flag provided but no text after it
-          return {
-            type: 'message',
-            messageType: 'error',
-            content: t(
-              'Usage: /memory add [--global|--project] <text to remember>',
-            ),
-          };
-        } else {
-          // No scope specified, will be handled by the tool
-          fact = trimmedArgs;
-        }
-
-        if (!fact || fact.trim() === '') {
-          return {
-            type: 'message',
-            messageType: 'error',
-            content: t(
-              'Usage: /memory add [--global|--project] <text to remember>',
-            ),
-          };
-        }
-
-        const scopeText = scope ? `(${scope})` : '';
-        context.ui.addItem(
-          {
-            type: MessageType.INFO,
-            text: t('Attempting to save to memory {{scope}}: "{{fact}}"', {
-              scope: scopeText,
-              fact,
-            }),
-          },
-          Date.now(),
-        );
-
-        return {
-          type: 'tool',
-          toolName: 'save_memory',
-          toolArgs: scope ? { fact, scope } : { fact },
-        };
-      },
-      subCommands: [
-        {
-          name: '--project',
-          get description() {
-            return t('Add content to project-level memory.');
-          },
-          kind: CommandKind.BUILT_IN,
-          action: (context, args): SlashCommandActionReturn | void => {
-            if (!args || args.trim() === '') {
-              return {
-                type: 'message',
-                messageType: 'error',
-                content: t('Usage: /memory add --project <text to remember>'),
-              };
-            }
-
-            context.ui.addItem(
-              {
-                type: MessageType.INFO,
-                text: t('Attempting to save to project memory: "{{text}}"', {
-                  text: args.trim(),
-                }),
-              },
-              Date.now(),
-            );
-
-            return {
-              type: 'tool',
-              toolName: 'save_memory',
-              toolArgs: { fact: args.trim(), scope: 'project' },
-            };
-          },
-        },
-        {
-          name: '--global',
-          get description() {
-            return t('Add content to global memory.');
-          },
-          kind: CommandKind.BUILT_IN,
-          action: (context, args): SlashCommandActionReturn | void => {
-            if (!args || args.trim() === '') {
-              return {
-                type: 'message',
-                messageType: 'error',
-                content: t('Usage: /memory add --global <text to remember>'),
-              };
-            }
-
-            context.ui.addItem(
-              {
-                type: MessageType.INFO,
-                text: t('Attempting to save to global memory: "{{text}}"', {
-                  text: args.trim(),
-                }),
-              },
-              Date.now(),
-            );
-
-            return {
-              type: 'tool',
-              toolName: 'save_memory',
-              toolArgs: { fact: args.trim(), scope: 'global' },
-            };
-          },
-        },
-      ],
-    },
-    {
-      name: 'refresh',
-      get description() {
-        return t('Refresh the memory from the source.');
-      },
-      kind: CommandKind.BUILT_IN,
-      action: async (context) => {
-        context.ui.addItem(
-          {
-            type: MessageType.INFO,
-            text: t('Refreshing memory from source files...'),
-          },
-          Date.now(),
-        );
-
-        try {
-          const config = context.services.config;
-          if (config) {
-            const { memoryContent, fileCount } =
-              await loadServerHierarchicalMemory(
-                config.getWorkingDir(),
-                config.shouldLoadMemoryFromIncludeDirectories()
-                  ? config.getWorkspaceContext().getDirectories()
-                  : [],
-                config.getFileService(),
-                config.getExtensionContextFilePaths(),
-                config.getFolderTrust(),
-                context.services.settings.merged.context?.importFormat ||
-                  'tree', // Use setting or default to 'tree'
-              );
-            config.setUserMemory(memoryContent);
-            config.setGeminiMdFileCount(fileCount);
-
-            const successMessage =
-              memoryContent.length > 0
-                ? `Memory refreshed successfully. Loaded ${memoryContent.length} characters from ${fileCount} file(s).`
-                : 'Memory refreshed successfully. No memory content found.';
-
-            context.ui.addItem(
-              {
-                type: MessageType.INFO,
-                text: successMessage,
-              },
-              Date.now(),
-            );
-          }
-        } catch (error) {
-          const errorMessage = getErrorMessage(error);
-          context.ui.addItem(
-            {
-              type: MessageType.ERROR,
-              text: `Error refreshing memory: ${errorMessage}`,
-            },
-            Date.now(),
-          );
-        }
-      },
-    },
-  ],
+  supportedModes: ['interactive', 'acp'] as const,
+  action: async (context, args) => {
+    const action = args.trim();
+    const [subcommand] = action.split(/\s+/, 1);
+    if (subcommand === MIGRATE_WORKTREE) {
+      const source = action.slice(MIGRATE_WORKTREE.length).trim();
+      return migrateWorktree(
+        context,
+        source.replace(/^(["'])([\s\S]*)\1$/, '$2'),
+      );
+    }
+    if (!action && context.executionMode !== 'acp') {
+      return { type: 'dialog', dialog: 'memory' };
+    }
+    if (context.executionMode === 'acp') {
+      return migrationMessage(t('Usage: /memory migrate-worktree <path>'));
+    }
+    if (action !== 'migrate-team') {
+      return {
+        type: 'message',
+        messageType: 'error',
+        content: t(
+          'Usage: /memory migrate-team or /memory migrate-worktree <path>',
+        ),
+      };
+    }
+    const config = context.services.config;
+    if (!config) {
+      return {
+        type: 'message',
+        messageType: 'error',
+        content: t('Config not loaded.'),
+      };
+    }
+    if (!config.getTeamMemoryEnabled() || !config.isTrustedFolder()) {
+      return {
+        type: 'message',
+        messageType: 'error',
+        content: t(
+          'Team memory migration requires enabled team memory in a trusted project.',
+        ),
+      };
+    }
+    const result = await config.getMemoryManager().scheduleMetadataMigration({
+      projectRoot: config.getProjectRoot(),
+      scope: 'team',
+      config,
+    });
+    if (result.status === 'skipped') {
+      return {
+        type: 'message',
+        messageType: 'info',
+        content:
+          result.skippedReason === 'complete'
+            ? t('Team memory metadata is already complete.')
+            : t('Team memory migration was not started: {{reason}}', {
+                reason: result.skippedReason ?? 'unknown',
+              }),
+      };
+    }
+    return {
+      type: 'message',
+      messageType: 'info',
+      content: t('Team memory migration started (task {{taskId}}).', {
+        taskId: result.taskId ?? 'unknown',
+      }),
+    };
+  },
 };

@@ -3,20 +3,22 @@
  * Copyright 2025 Qwen Team
  * SPDX-License-Identifier: Apache-2.0
  */
+import { logger } from '../utils/logger.js';
 import { AcpConnection } from './acpConnection.js';
 import type {
   ModelInfo,
   AvailableCommand,
   ContentBlock,
-  RequestPermissionRequest,
   SessionNotification,
 } from '@agentclientprotocol/sdk';
 import type {
   AuthenticateUpdateNotification,
-  AskUserQuestionRequest,
+  SlashCommandNotification,
 } from '../types/acpTypes.js';
 import type { ApprovalModeValue } from '../types/approvalModeValueTypes.js';
+import type { PromptSubmissionOptions } from '../types/connectionTypes.js';
 import { QwenSessionReader, type QwenSession } from './qwenSessionReader.js';
+import { qwenContentToText, qwenRecordToText } from './qwenTranscriptText.js';
 import { QwenSessionManager } from './qwenSessionManager.js';
 import type {
   ChatMessage,
@@ -39,6 +41,7 @@ import {
 import { isAuthenticationRequiredError } from '../utils/authErrors.js';
 import { getErrorMessage } from '../utils/errorMessage.js';
 import { handleAuthenticateUpdate } from '../utils/authNotificationHandler.js';
+import { isInternalCodeModeToolResult } from '@qwen-code/qwen-code-core/transcriptRecords';
 
 export type { ChatMessage, PlanEntry, ToolCallUpdateData };
 
@@ -82,6 +85,7 @@ interface AgentConnectOptions {
 }
 interface AgentSessionOptions {
   autoAuthenticate?: boolean;
+  forceNew?: boolean;
 }
 
 export class QwenAgentManager {
@@ -123,6 +127,11 @@ export class QwenAgentManager {
 
     // Set ACP connection callbacks
     this.connection.onSessionUpdate = (data: SessionNotification) => {
+      // Forward the raw notification verbatim for consumers that reduce the
+      // transcript themselves (WebShell transcript UI). This runs before the
+      // rehydration branch so history replay and live streaming are both
+      // captured with the same shape the daemon SSE envelope would carry.
+      this.callbacks.onTranscriptUpdate?.(data);
       // If we are rehydrating a loaded session, map message chunks into
       // discrete messages for the UI instead of streaming behavior.
       // During rehydration the webview is NOT in streaming mode, so
@@ -211,48 +220,23 @@ export class QwenAgentManager {
           // the webview can process independently of streaming state.
         }
       } catch (err) {
-        console.warn('[QwenAgentManager] Rehydration routing failed:', err);
+        logger.warn('[QwenAgentManager] Rehydration routing failed:', err);
       }
 
       // Default handling path
       this.sessionUpdateHandler.handleSessionUpdate(data);
     };
 
-    this.connection.onPermissionRequest = async (
-      data: RequestPermissionRequest,
-    ) => {
-      if (this.callbacks.onPermissionRequest) {
-        const optionId = await this.callbacks.onPermissionRequest(data);
-        return {
-          optionId:
-            this.resolvePermissionOptionId(data, optionId) ||
-            this.resolvePermissionOptionId(data) ||
-            '',
-        };
-      }
-      return { optionId: this.resolvePermissionOptionId(data) || '' };
-    };
-
-    this.connection.onAskUserQuestion = async (
-      data: AskUserQuestionRequest,
-    ) => {
-      if (this.callbacks.onAskUserQuestion) {
-        const result = await this.callbacks.onAskUserQuestion(data);
-        return result;
-      }
-      return { optionId: 'cancel' };
-    };
-
-    this.connection.onEndTurn = (reason?: string) => {
+    this.connection.onEndTurn = (reason?: string, source?: string) => {
       try {
         if (this.callbacks.onEndTurn) {
-          this.callbacks.onEndTurn(reason);
+          this.callbacks.onEndTurn(reason, source);
         } else if (this.callbacks.onStreamChunk) {
           // Fallback: send a zero-length chunk then rely on streamEnd elsewhere
           this.callbacks.onStreamChunk('');
         }
       } catch (err) {
-        console.warn('[QwenAgentManager] onEndTurn callback error:', err);
+        logger.warn('[QwenAgentManager] onEndTurn callback error:', err);
       }
     };
 
@@ -263,11 +247,17 @@ export class QwenAgentManager {
         // Handle authentication update notifications by showing VS Code notification
         handleAuthenticateUpdate(data);
       } catch (err) {
-        console.warn(
+        logger.warn(
           '[QwenAgentManager] onAuthenticateUpdate callback error:',
           err,
         );
       }
+    };
+
+    this.connection.onSlashCommandNotification = (
+      data: SlashCommandNotification,
+    ) => {
+      this.callbacks.onSlashCommandNotification?.(data);
     };
 
     // Initialize callback to surface available modes and current mode to UI
@@ -276,9 +266,9 @@ export class QwenAgentManager {
         const obj = (init || {}) as Record<string, unknown>;
         const modes = obj['modes'] as
           | {
-              currentModeId?: 'plan' | 'default' | 'auto-edit' | 'yolo';
+              currentModeId?: ApprovalModeValue;
               availableModes?: Array<{
-                id: 'plan' | 'default' | 'auto-edit' | 'yolo';
+                id: ApprovalModeValue;
                 name: string;
                 description: string;
               }>;
@@ -291,7 +281,7 @@ export class QwenAgentManager {
           });
         }
       } catch (err) {
-        console.warn('[QwenAgentManager] onInitialized parse error:', err);
+        logger.warn('[QwenAgentManager] onInitialized parse error:', err);
       }
     };
 
@@ -299,7 +289,7 @@ export class QwenAgentManager {
       code: number | null,
       signal: string | null,
     ) => {
-      console.log(
+      logger.log(
         `[QwenAgentManager] Process disconnected (code: ${code}, signal: ${signal})`,
       );
       this.callbacks.onDisconnected?.(code, signal);
@@ -331,7 +321,7 @@ export class QwenAgentManager {
     // Emit available models from connect result
     if (res.availableModels && res.availableModels.length > 0) {
       this.baselineAvailableModels = res.availableModels;
-      console.log(
+      logger.log(
         '[QwenAgentManager] Emitting availableModels from connect():',
         res.availableModels.map((m) => m.modelId),
       );
@@ -365,7 +355,7 @@ export class QwenAgentManager {
     cliEntryPath: string,
     options?: AgentConnectOptions,
   ): Promise<QwenConnectionResult> {
-    console.log('[QwenAgentManager] Attempting reconnection...');
+    logger.log('[QwenAgentManager] Attempting reconnection...');
     try {
       this.connection.disconnect();
     } catch (_e) {
@@ -379,8 +369,21 @@ export class QwenAgentManager {
    *
    * @param message - Message content
    */
-  async sendMessage(message: string | ContentBlock[]): Promise<void> {
-    await this.connection.sendPrompt(message);
+  async sendMessage(
+    message: string | ContentBlock[],
+    options?: PromptSubmissionOptions,
+  ): Promise<void> {
+    await this.connection.sendPrompt(message, options);
+  }
+
+  async rewindSession(
+    targetTurnIndex: number,
+  ): Promise<{ historyBeforeRewind?: unknown[] }> {
+    return this.connection.rewindSession(targetTurnIndex);
+  }
+
+  async restoreSessionHistory(history: unknown[]): Promise<void> {
+    await this.connection.restoreSessionHistory(history);
   }
 
   /**
@@ -397,7 +400,7 @@ export class QwenAgentManager {
       this.callbacks.onModeChanged?.(confirmed);
       return confirmed;
     } catch (err) {
-      console.error('[QwenAgentManager] Failed to set mode:', err);
+      logger.error('[QwenAgentManager] Failed to set mode:', err);
       throw err;
     }
   }
@@ -419,9 +422,18 @@ export class QwenAgentManager {
       this.callbacks.onModelChanged?.(modelInfo);
       return modelInfo;
     } catch (err) {
-      console.error('[QwenAgentManager] Failed to set model:', err);
+      logger.error('[QwenAgentManager] Failed to set model:', err);
       throw err;
     }
+  }
+
+  async getAccountInfo(): Promise<{
+    authType: string | null;
+    model: string | null;
+    baseUrl: string | null;
+    apiKeyEnvKey: string | null;
+  }> {
+    return this.connection.getAccountInfo();
   }
 
   /**
@@ -450,7 +462,7 @@ export class QwenAgentManager {
 
       return sessionExists;
     } catch (error) {
-      console.warn('[QwenAgentManager] Session validation failed:', error);
+      logger.warn('[QwenAgentManager] Session validation failed:', error);
       // If we can't validate, assume session is invalid
       return false;
     }
@@ -463,25 +475,19 @@ export class QwenAgentManager {
    * @returns Session list
    */
   async getSessionList(): Promise<Array<Record<string, unknown>>> {
-    console.log(
+    logger.log(
       '[QwenAgentManager] Getting session list with version-aware strategy',
     );
 
     try {
-      console.log(
+      logger.log(
         '[QwenAgentManager] Attempting to get session list via ACP method',
       );
       const response = await this.connection.listSessions();
-      console.log('[QwenAgentManager] ACP session list response:', response);
 
       const res: unknown = response;
       const items = extractSessionListItems(res);
 
-      console.log(
-        '[QwenAgentManager] Sessions retrieved via ACP:',
-        res,
-        items.length,
-      );
       if (items.length > 0) {
         const sessions = items.map((item) => ({
           id: item.sessionId || item.id,
@@ -496,14 +502,14 @@ export class QwenAgentManager {
           cwd: item.cwd,
         }));
 
-        console.log(
+        logger.log(
           '[QwenAgentManager] Sessions retrieved via ACP:',
           sessions.length,
         );
         return sessions;
       }
     } catch (error) {
-      console.warn(
+      logger.warn(
         '[QwenAgentManager] ACP session list failed, falling back to file system method:',
         error,
       );
@@ -511,9 +517,9 @@ export class QwenAgentManager {
 
     // Always fall back to file system method
     try {
-      console.log('[QwenAgentManager] Getting session list from file system');
+      logger.log('[QwenAgentManager] Getting session list from file system');
       const sessions = await this.sessionReader.getAllSessions(undefined, true);
-      console.log(
+      logger.log(
         '[QwenAgentManager] Session list from file system (all projects):',
         sessions.length,
       );
@@ -533,13 +539,13 @@ export class QwenAgentManager {
         }),
       );
 
-      console.log(
+      logger.log(
         '[QwenAgentManager] Sessions retrieved from file system:',
         result.length,
       );
       return result;
     } catch (error) {
-      console.error(
+      logger.error(
         '[QwenAgentManager] Failed to get session list from file system:',
         error,
       );
@@ -553,11 +559,11 @@ export class QwenAgentManager {
    * Falls back to file system scan with equivalent pagination semantics.
    */
   async getSessionListPaged(params?: {
-    cursor?: number;
+    cursor?: number | string;
     size?: number;
   }): Promise<{
     sessions: Array<Record<string, unknown>>;
-    nextCursor?: number;
+    nextCursor?: number | string;
     hasMore: boolean;
   }> {
     const size = params?.size ?? 20;
@@ -584,24 +590,23 @@ export class QwenAgentManager {
         cwd: item.cwd,
       }));
 
-      // SDK returns nextCursor as string; convert to numeric cursor for paging
-      let nextCursorNum: number | undefined;
+      // Keep the daemon's cursor verbatim: the composite "<mtime>|<name>" form
+      // would become NaN under Number() and read as "no more pages".
+      let nextCursorValue: number | string | undefined;
       if (typeof res === 'object' && res !== null && 'nextCursor' in res) {
         const raw = (res as { nextCursor?: unknown }).nextCursor;
         if (typeof raw === 'number') {
-          nextCursorNum = raw;
-        } else if (typeof raw === 'string') {
+          nextCursorValue = raw;
+        } else if (typeof raw === 'string' && raw !== '') {
           const parsed = Number(raw);
-          if (!Number.isNaN(parsed)) {
-            nextCursorNum = parsed;
-          }
+          nextCursorValue = Number.isNaN(parsed) ? raw : parsed;
         }
       }
-      const hasMore = nextCursorNum !== undefined;
+      const hasMore = nextCursorValue !== undefined;
 
-      return { sessions: mapped, nextCursor: nextCursorNum, hasMore };
+      return { sessions: mapped, nextCursor: nextCursorValue, hasMore };
     } catch (error) {
-      console.warn('[QwenAgentManager] Paged ACP session list failed:', error);
+      logger.warn('[QwenAgentManager] Paged ACP session list failed:', error);
       // fall through to file system
     }
 
@@ -616,10 +621,13 @@ export class QwenAgentManager {
         raw: s,
         mtime: new Date(s.lastUpdated).getTime(),
       }));
-      const filtered =
-        cursor !== undefined
-          ? allWithMtime.filter((x) => x.mtime < cursor)
-          : allWithMtime;
+      // A cursor may arrive in the composite "<mtime>|<name>" form the daemon
+      // emits; only its mtime prefix can filter this file-system listing.
+      const cursorMtime =
+        typeof cursor === 'number' ? cursor : Number(cursor?.split('|')[0]);
+      const filtered = Number.isFinite(cursorMtime)
+        ? allWithMtime.filter((x) => x.mtime < cursorMtime)
+        : allWithMtime;
       const page = filtered.slice(0, size);
       const sessions = page.map((x) => ({
         id: x.raw.sessionId,
@@ -638,7 +646,7 @@ export class QwenAgentManager {
       const hasMore = filtered.length > size;
       return { sessions, nextCursor: nextCursorVal, hasMore };
     } catch (error) {
-      console.error('[QwenAgentManager] File system paged list failed:', error);
+      logger.error('[QwenAgentManager] File system paged list failed:', error);
       return { sessions: [], hasMore: false };
     }
   }
@@ -656,7 +664,7 @@ export class QwenAgentManager {
         const item = list.find(
           (s) => s.sessionId === sessionId || s.id === sessionId,
         );
-        console.log(
+        logger.log(
           '[QwenAgentManager] Session list item for filePath lookup:',
           item,
         );
@@ -672,7 +680,7 @@ export class QwenAgentManager {
           return messages;
         }
       } catch (e) {
-        console.warn('[QwenAgentManager] JSONL read path lookup failed:', e);
+        logger.warn('[QwenAgentManager] JSONL read path lookup failed:', e);
       }
 
       // Fallback: legacy JSON session files
@@ -691,11 +699,34 @@ export class QwenAgentManager {
         }),
       );
     } catch (error) {
-      console.error(
-        '[QwenAgentManager] Failed to get session messages:',
-        error,
-      );
+      logger.error('[QwenAgentManager] Failed to get session messages:', error);
       return [];
+    }
+  }
+
+  /**
+   * Delete a session by ID via ACP.
+   */
+  async deleteSession(sessionId: string): Promise<boolean> {
+    try {
+      const res = await this.connection.deleteSession(sessionId);
+      return res.success;
+    } catch (error) {
+      logger.error('[QwenAgentManager] Failed to delete session:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Rename a session via ACP.
+   */
+  async renameSession(sessionId: string, title: string): Promise<boolean> {
+    try {
+      const res = await this.connection.renameSession(sessionId, title);
+      return res.success;
+    } catch (error) {
+      logger.error('[QwenAgentManager] Failed to rename session:', error);
+      return false;
     }
   }
 
@@ -726,7 +757,7 @@ export class QwenAgentManager {
         }
       }
       // Simple linear reconstruction: filter user/assistant and sort by timestamp
-      console.log(
+      logger.log(
         '[QwenAgentManager] JSONL records read:',
         records.length,
         filePath,
@@ -764,7 +795,10 @@ export class QwenAgentManager {
           msgs.push({
             role:
               r.type === 'user' ? ('user' as const) : ('assistant' as const),
-            content: this.contentToText(r.message),
+            content:
+              r.type === 'user'
+                ? qwenRecordToText(r)
+                : qwenContentToText(r.message),
             timestamp: new Date(r.timestamp).getTime(),
           });
         }
@@ -780,9 +814,12 @@ export class QwenAgentManager {
             });
           }
         }
-        // Handle tool result records
+        // Handle tool result records. Internal Code Mode results have no
+        // model-emitted call partner, so rendering them adds rows for calls
+        // the model never made.
         else if (
           r.type === 'tool_result' &&
+          !isInternalCodeModeToolResult(r) &&
           r.toolCallResult &&
           typeof r.toolCallResult === 'object'
         ) {
@@ -813,6 +850,13 @@ export class QwenAgentManager {
               uiEvent?: Record<string, unknown>;
             }
           ).uiEvent as Record<string, unknown>;
+          if (
+            uiEvent['event.name'] === 'request_lifecycle' ||
+            uiEvent['event.name'] === 'tool_lifecycle' ||
+            uiEvent['event.name'] === 'hook_lifecycle'
+          ) {
+            continue;
+          }
           let telemetryText = '';
 
           if (
@@ -885,13 +929,13 @@ export class QwenAgentManager {
         // Handle other types if needed
       }
 
-      console.log(
+      logger.log(
         '[QwenAgentManager] JSONL messages reconstructed:',
         msgs.length,
       );
       return msgs;
     } catch (err) {
-      console.warn('[QwenAgentManager] Failed to read JSONL messages:', err);
+      logger.warn('[QwenAgentManager] Failed to read JSONL messages:', err);
       return [];
     }
   }
@@ -978,38 +1022,6 @@ export class QwenAgentManager {
     return String(value);
   }
 
-  // Extract plain text from Content (genai Content)
-  private contentToText(message: unknown): string {
-    try {
-      // Type guard for message
-      if (typeof message !== 'object' || message === null) {
-        return '';
-      }
-
-      // Cast to a more specific type for easier handling
-      const typedMessage = message as Record<string, unknown>;
-
-      const parts = Array.isArray(typedMessage.parts) ? typedMessage.parts : [];
-      const texts: string[] = [];
-      for (const p of parts) {
-        // Type guard for part
-        if (typeof p !== 'object' || p === null) {
-          continue;
-        }
-
-        const typedPart = p as Record<string, unknown>;
-        if (typeof typedPart.text === 'string') {
-          texts.push(typedPart.text);
-        } else if (typeof typedPart.data === 'string') {
-          texts.push(typedPart.data);
-        }
-      }
-      return texts.join('\n');
-    } catch {
-      return '';
-    }
-  }
-
   /**
    * Try to load session via ACP session/load method
    * This method will only be used if CLI version supports it
@@ -1024,11 +1036,11 @@ export class QwenAgentManager {
     try {
       // Route upcoming session/update messages as discrete messages for replay
       this.rehydratingSessionId = sessionId;
-      console.log(
+      logger.log(
         '[QwenAgentManager] Rehydration start for session:',
         sessionId,
       );
-      console.log(
+      logger.log(
         '[QwenAgentManager] Attempting session/load via ACP for session:',
         sessionId,
       );
@@ -1036,9 +1048,9 @@ export class QwenAgentManager {
         sessionId,
         cwdOverride,
       );
-      console.log(
-        '[QwenAgentManager] Session load succeeded. Response:',
-        JSON.stringify(response).substring(0, 200),
+      logger.log(
+        '[QwenAgentManager] Session load succeeded for session:',
+        sessionId,
       );
       this.applySessionStateFromResult(response);
       this.restoreBaselineSessionStateAfterLoad(response);
@@ -1046,12 +1058,12 @@ export class QwenAgentManager {
       return response;
     } catch (error) {
       const errorMessage = getErrorMessage(error);
-      console.error(
+      logger.error(
         '[QwenAgentManager] Session load via ACP failed for session:',
         sessionId,
       );
-      console.error('[QwenAgentManager] Error type:', error?.constructor?.name);
-      console.error('[QwenAgentManager] Error message:', errorMessage);
+      logger.error('[QwenAgentManager] Error type:', error?.constructor?.name);
+      logger.error('[QwenAgentManager] Error message:', errorMessage);
 
       // Check if error is from ACP response
       if (error && typeof error === 'object') {
@@ -1061,24 +1073,24 @@ export class QwenAgentManager {
             error?: { code?: number; message?: string };
           };
           if (acpError.error) {
-            console.error(
+            logger.error(
               '[QwenAgentManager] ACP error code:',
               acpError.error.code,
             );
-            console.error(
+            logger.error(
               '[QwenAgentManager] ACP error message:',
               acpError.error.message,
             );
           }
         } else {
-          console.error('[QwenAgentManager] Non-ACPIf error details:', error);
+          logger.error('[QwenAgentManager] Non-ACPIf error details:', error);
         }
       }
 
       throw error;
     } finally {
       // End rehydration routing regardless of outcome
-      console.log('[QwenAgentManager] Rehydration end for session:', sessionId);
+      logger.log('[QwenAgentManager] Rehydration end for session:', sessionId);
       this.rehydratingSessionId = null;
     }
   }
@@ -1091,22 +1103,22 @@ export class QwenAgentManager {
    * @returns Loaded session messages or null
    */
   async loadSession(sessionId: string): Promise<ChatMessage[] | null> {
-    console.log(
+    logger.log(
       '[QwenAgentManager] Loading session with version-aware strategy:',
       sessionId,
     );
 
     try {
-      console.log(
+      logger.log(
         '[QwenAgentManager] Attempting to load session via ACP method',
       );
       await this.loadSessionViaAcp(sessionId);
-      console.log('[QwenAgentManager] Session loaded successfully via ACP');
+      logger.log('[QwenAgentManager] Session loaded successfully via ACP');
 
       // After loading via ACP, we still need to get messages from file system
       // In future, we might get them directly from the ACP response
     } catch (error) {
-      console.warn(
+      logger.warn(
         '[QwenAgentManager] ACP session load failed, falling back to file system method:',
         error,
       );
@@ -1114,16 +1126,16 @@ export class QwenAgentManager {
 
     // Always fall back to file system method
     try {
-      console.log(
+      logger.log(
         '[QwenAgentManager] Loading session messages from file system',
       );
       const messages = await this.loadSessionMessagesFromFile(sessionId);
-      console.log(
+      logger.log(
         '[QwenAgentManager] Session messages loaded successfully from file system',
       );
       return messages;
     } catch (error) {
-      console.error(
+      logger.error(
         '[QwenAgentManager] Failed to load session messages from file system:',
         error,
       );
@@ -1141,7 +1153,7 @@ export class QwenAgentManager {
     sessionId: string,
   ): Promise<ChatMessage[] | null> {
     try {
-      console.log(
+      logger.log(
         '[QwenAgentManager] Loading session from file system:',
         sessionId,
       );
@@ -1153,7 +1165,7 @@ export class QwenAgentManager {
       );
 
       if (!session) {
-        console.log(
+        logger.log(
           '[QwenAgentManager] Session not found in file system:',
           sessionId,
         );
@@ -1169,7 +1181,7 @@ export class QwenAgentManager {
 
       return messages;
     } catch (error) {
-      console.error(
+      logger.error(
         '[QwenAgentManager] Session load from file system failed:',
         error,
       );
@@ -1190,9 +1202,11 @@ export class QwenAgentManager {
     options?: AgentSessionOptions,
   ): Promise<string | null> {
     const autoAuthenticate = options?.autoAuthenticate ?? true;
-    // Reuse existing session if present
-    if (this.connection.currentSessionId) {
-      console.log(
+    const forceNew = options?.forceNew ?? false;
+    // Reuse the current session for implicit session bootstrap paths.
+    // Explicit "new session" actions must bypass this and call session/new.
+    if (!forceNew && this.connection.currentSessionId) {
+      logger.log(
         '[QwenAgentManager] createNewSession: reusing existing session',
         this.connection.currentSessionId,
       );
@@ -1200,48 +1214,52 @@ export class QwenAgentManager {
     }
     // Deduplicate concurrent session/new attempts
     if (this.sessionCreateInFlight) {
-      console.log(
+      logger.log(
         '[QwenAgentManager] createNewSession: session creation already in flight',
       );
-      return this.sessionCreateInFlight;
+      if (!forceNew) {
+        return this.sessionCreateInFlight;
+      }
+      await this.sessionCreateInFlight;
     }
 
-    console.log('[QwenAgentManager] Creating new session...');
+    logger.log('[QwenAgentManager] Creating new session...');
 
     this.sessionCreateInFlight = (async () => {
       try {
         let newSessionResult: unknown;
         // Try to create a new ACP session. If Qwen asks for auth, let it handle authentication.
         try {
-          newSessionResult = await this.connection.newSession(workingDir);
-          console.log(
-            '[QwenAgentManager] newSession returned:',
-            JSON.stringify(newSessionResult, null, 2),
+          const createdSession = await this.connection.newSession(workingDir);
+          newSessionResult = createdSession;
+          logger.log(
+            '[QwenAgentManager] newSession returned session:',
+            createdSession.sessionId,
           );
         } catch (err) {
           const requiresAuth = isAuthenticationRequiredError(err);
 
           if (requiresAuth) {
             if (!autoAuthenticate) {
-              console.warn(
+              logger.warn(
                 '[QwenAgentManager] session/new requires authentication but auto-auth is disabled. Deferring until user logs in.',
               );
               throw err;
             }
-            console.warn(
+            logger.warn(
               '[QwenAgentManager] session/new requires authentication. Retrying with authenticate...',
             );
             try {
               // Let CLI handle authentication - it's the single source of truth
               await this.connection.authenticate(authMethod);
-              console.log(
+              logger.log(
                 '[QwenAgentManager] createNewSession Authentication successful. Retrying session/new...',
               );
               // Add a slight delay to ensure auth state is settled
               await new Promise((resolve) => setTimeout(resolve, 300));
               newSessionResult = await this.connection.newSession(workingDir);
             } catch (reauthErr) {
-              console.error(
+              logger.error(
                 '[QwenAgentManager] Re-authentication failed:',
                 reauthErr,
               );
@@ -1255,7 +1273,7 @@ export class QwenAgentManager {
         this.applySessionStateFromResult(newSessionResult);
 
         const newSessionId = this.connection.currentSessionId;
-        console.log(
+        logger.log(
           '[QwenAgentManager] New session created with ID:',
           newSessionId,
         );
@@ -1281,7 +1299,7 @@ export class QwenAgentManager {
    * Cancel current prompt
    */
   async cancelCurrentPrompt(): Promise<void> {
-    console.log('[QwenAgentManager] Cancelling current prompt');
+    logger.log('[QwenAgentManager] Cancelling current prompt');
     await this.connection.cancelSession();
   }
 
@@ -1336,37 +1354,11 @@ export class QwenAgentManager {
   }
 
   /**
-   * Register permission request callback
-   *
-   * @param callback - Permission request callback function
-   */
-  onPermissionRequest(
-    callback: (request: RequestPermissionRequest) => Promise<string>,
-  ): void {
-    this.callbacks.onPermissionRequest = callback;
-    this.sessionUpdateHandler.updateCallbacks(this.callbacks);
-  }
-
-  /**
-   * Register ask user question callback
-   *
-   * @param callback - Ask user question callback function
-   */
-  onAskUserQuestion(
-    callback: (
-      request: AskUserQuestionRequest,
-    ) => Promise<{ optionId: string; answers?: Record<string, string> }>,
-  ): void {
-    this.callbacks.onAskUserQuestion = callback;
-    this.sessionUpdateHandler.updateCallbacks(this.callbacks);
-  }
-
-  /**
    * Register end-of-turn callback
    *
    * @param callback - Called when ACP stopReason is reported
    */
-  onEndTurn(callback: (reason?: string) => void): void {
+  onEndTurn(callback: (reason?: string, source?: string) => void): void {
     this.callbacks.onEndTurn = callback;
     this.sessionUpdateHandler.updateCallbacks(this.callbacks);
   }
@@ -1376,9 +1368,9 @@ export class QwenAgentManager {
    */
   onModeInfo(
     callback: (info: {
-      currentModeId?: 'plan' | 'default' | 'auto-edit' | 'yolo';
+      currentModeId?: ApprovalModeValue;
       availableModes?: Array<{
-        id: 'plan' | 'default' | 'auto-edit' | 'yolo';
+        id: ApprovalModeValue;
         name: string;
         description: string;
       }>;
@@ -1391,9 +1383,7 @@ export class QwenAgentManager {
   /**
    * Register mode changed callback
    */
-  onModeChanged(
-    callback: (modeId: 'plan' | 'default' | 'auto-edit' | 'yolo') => void,
-  ): void {
+  onModeChanged(callback: (modeId: ApprovalModeValue) => void): void {
     this.callbacks.onModeChanged = callback;
     this.sessionUpdateHandler.updateCallbacks(this.callbacks);
   }
@@ -1431,11 +1421,39 @@ export class QwenAgentManager {
   }
 
   /**
+   * Register callback for available skills updates (from ACP available_skills_update)
+   */
+  onAvailableSkills(callback: (skills: string[]) => void): void {
+    this.callbacks.onAvailableSkills = callback;
+    this.sessionUpdateHandler.updateCallbacks(this.callbacks);
+  }
+
+  /**
    * Register callback for available models updates (from session/new response)
    */
   onAvailableModels(callback: (models: ModelInfo[]) => void): void {
     this.callbacks.onAvailableModels = callback;
     this.sessionUpdateHandler.updateCallbacks(this.callbacks);
+  }
+
+  onSlashCommandNotification(
+    callback: (event: SlashCommandNotification) => void,
+  ): void {
+    this.callbacks.onSlashCommandNotification = callback;
+    this.sessionUpdateHandler.updateCallbacks(this.callbacks);
+  }
+
+  /**
+   * Register a handler for raw ACP session/update notifications. Unlike the
+   * dedicated callbacks (onStreamChunk, onToolCall, ...) this is emitted
+   * verbatim from {@link onSessionUpdate} before any rehydration/streaming
+   * shaping, so transcript-reducing consumers see the same shape the daemon
+   * SSE envelope would carry.
+   */
+  onTranscriptUpdate(
+    callback: (notification: SessionNotification) => void,
+  ): void {
+    this.callbacks.onTranscriptUpdate = callback;
   }
 
   /**
@@ -1518,34 +1536,5 @@ export class QwenAgentManager {
         this.callbacks.onAvailableModels?.(this.baselineAvailableModels);
       }
     }
-  }
-
-  private resolvePermissionOptionId(
-    request: RequestPermissionRequest,
-    preferredOptionId?: string,
-  ): string | undefined {
-    // Keep this mapping aligned with AcpConnection.resolvePermissionOptionId:
-    // Webview callbacks may provide a semantic choice (allow/reject) while the
-    // CLI requires a concrete ToolConfirmationOutcome optionId.
-    // Always normalize to an optionId that exists in request.options.
-    const options = Array.isArray(request.options) ? request.options : [];
-    if (options.length === 0) {
-      return undefined;
-    }
-
-    if (
-      preferredOptionId &&
-      options.some((option) => option.optionId === preferredOptionId)
-    ) {
-      return preferredOptionId;
-    }
-
-    return (
-      options.find((option) => option.kind === 'allow_once')?.optionId ||
-      options.find((option) => option.optionId === 'proceed_once')?.optionId ||
-      options.find((option) => option.optionId.includes('proceed_once'))
-        ?.optionId ||
-      options[0]?.optionId
-    );
   }
 }

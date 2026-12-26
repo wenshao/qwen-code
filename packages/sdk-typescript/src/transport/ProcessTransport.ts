@@ -11,6 +11,14 @@ import { SdkLogger } from '../utils/logger.js';
 const logger = SdkLogger.createLogger('ProcessTransport');
 
 export class ProcessTransport implements Transport {
+  private static activeTransports = new Set<ProcessTransport>();
+  private static hasProcessExitHandler = false;
+  private static readonly globalProcessExitHandler = (): void => {
+    for (const transport of ProcessTransport.activeTransports) {
+      transport.killChildProcessOnProcessExit();
+    }
+  };
+
   private childProcess: ChildProcess | null = null;
   private childStdin: Writable | null = null;
   private childStdout: Readable | null = null;
@@ -20,8 +28,9 @@ export class ProcessTransport implements Transport {
   private closed = false;
   private inputClosed = false;
   private abortController: AbortController;
-  private processExitHandler: (() => void) | null = null;
   private abortHandler: (() => void) | null = null;
+  private killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly sentSignals = new Set<NodeJS.Signals>();
 
   constructor(options: TransportOptions) {
     this.options = options;
@@ -159,25 +168,110 @@ export class ProcessTransport implements Transport {
         });
       }
 
-      const cleanup = (): void => {
-        if (this.childProcess && !this.childProcess.killed) {
-          this.childProcess.kill('SIGTERM');
-        }
+      this.abortHandler = () => {
+        this.killChildProcess();
       };
-
-      this.processExitHandler = cleanup;
-      this.abortHandler = cleanup;
-      process.on('exit', this.processExitHandler);
       this.abortController.signal.addEventListener('abort', this.abortHandler);
+      this.registerForProcessExit();
 
       this.setupEventHandlers();
 
       this.ready = true;
       logger.info('CLI process started successfully');
     } catch (error) {
+      this.unregisterForProcessExit();
+      if (this.abortHandler) {
+        this.abortController.signal.removeEventListener(
+          'abort',
+          this.abortHandler,
+        );
+        this.abortHandler = null;
+      }
       this.ready = false;
       logger.error('Failed to initialize CLI process:', error);
       throw error;
+    }
+  }
+
+  private registerForProcessExit(): void {
+    ProcessTransport.activeTransports.add(this);
+    if (!ProcessTransport.hasProcessExitHandler) {
+      process.on('exit', ProcessTransport.globalProcessExitHandler);
+      ProcessTransport.hasProcessExitHandler = true;
+    }
+  }
+
+  private unregisterForProcessExit(): void {
+    ProcessTransport.activeTransports.delete(this);
+    if (
+      ProcessTransport.hasProcessExitHandler &&
+      ProcessTransport.activeTransports.size === 0
+    ) {
+      process.off('exit', ProcessTransport.globalProcessExitHandler);
+      ProcessTransport.hasProcessExitHandler = false;
+    }
+  }
+
+  private killChildProcess(): void {
+    this.requestChildProcessExit();
+  }
+
+  private requestChildProcessExit(): void {
+    if (!this.childProcess || this.childProcess.exitCode !== null) {
+      return;
+    }
+
+    if (!this.childProcess.killed) {
+      if (this.childProcess.kill('SIGTERM')) {
+        this.sentSignals.add('SIGTERM');
+      }
+    }
+
+    this.scheduleChildProcessKillEscalation(this.childProcess);
+  }
+
+  private scheduleChildProcessKillEscalation(childProcess: ChildProcess): void {
+    this.clearKillEscalationTimer();
+
+    this.killEscalationTimer = setTimeout(() => {
+      if (
+        this.childProcess === childProcess &&
+        childProcess.exitCode === null
+      ) {
+        if (childProcess.kill('SIGKILL')) {
+          this.sentSignals.add('SIGKILL');
+        }
+      }
+      this.killEscalationTimer = null;
+    }, 5000);
+
+    this.killEscalationTimer.unref?.();
+  }
+
+  private clearKillEscalationTimer(): void {
+    if (this.killEscalationTimer) {
+      clearTimeout(this.killEscalationTimer);
+      this.killEscalationTimer = null;
+    }
+  }
+
+  private killChildProcessOnProcessExit(): void {
+    if (!this.childProcess || this.childProcess.exitCode !== null) {
+      return;
+    }
+
+    try {
+      this.childProcess.kill('SIGTERM');
+    } catch {
+      return;
+    }
+
+    // Timers do not reliably run during process exit, so use a best-effort
+    // synchronous escalation to avoid leaving child processes behind.
+    try {
+      this.childProcess.kill('SIGKILL');
+    } catch {
+      // Ignore failures during process teardown.
     }
   }
 
@@ -185,6 +279,7 @@ export class ProcessTransport implements Transport {
     if (!this.childProcess) return;
 
     this.childProcess.on('error', (error) => {
+      this.unregisterForProcessExit();
       this.ready = false;
       if (this.abortController.signal.aborted) {
         this._exitError = new AbortError('CLI process aborted by user');
@@ -195,6 +290,8 @@ export class ProcessTransport implements Transport {
     });
 
     this.childProcess.on('close', (code, signal) => {
+      this.clearKillEscalationTimer();
+      this.unregisterForProcessExit();
       this.ready = false;
       if (this.abortController.signal.aborted) {
         this._exitError = new AbortError('CLI process aborted by user');
@@ -212,6 +309,19 @@ export class ProcessTransport implements Transport {
     code: number | null,
     signal: NodeJS.Signals | null,
   ): Error | undefined {
+    // The CLI can handle SIGTERM by exiting with a cancellation code, and
+    // Windows TerminateProcess reports code 1 instead of a signal.
+    const requestedShutdown =
+      this.closed &&
+      (signal
+        ? this.sentSignals.has(signal)
+        : (this.sentSignals.has('SIGTERM') && (code === 130 || code === 143)) ||
+          (process.platform === 'win32' &&
+            code === 1 &&
+            (this.sentSignals.has('SIGTERM') ||
+              this.sentSignals.has('SIGKILL'))));
+    if (requestedShutdown) return undefined;
+
     if (code !== 0 && code !== null) {
       return new Error(`CLI process exited with code ${code}`);
     } else if (signal) {
@@ -278,19 +388,101 @@ export class ProcessTransport implements Transport {
       args.push('--session-id', this.options.sessionId);
     }
 
+    if (this.options.forkSession) {
+      args.push('--fork-session');
+    }
+
+    if (this.options.maxToolCalls !== undefined) {
+      args.push('--max-tool-calls', String(this.options.maxToolCalls));
+    }
+
+    if (this.options.maxSubagentDepth !== undefined) {
+      args.push('--max-subagent-depth', String(this.options.maxSubagentDepth));
+    }
+
+    if (
+      this.options.includeDirectories &&
+      this.options.includeDirectories.length > 0
+    ) {
+      args.push(
+        '--include-directories',
+        this.options.includeDirectories.join(','),
+      );
+    }
+
+    if (this.options.extensions && this.options.extensions.length > 0) {
+      args.push('--extensions', this.options.extensions.join(','));
+    }
+
+    if (
+      this.options.allowedMcpServerNames &&
+      this.options.allowedMcpServerNames.length > 0
+    ) {
+      args.push(
+        '--allowed-mcp-server-names',
+        this.options.allowedMcpServerNames.join(','),
+      );
+    }
+
+    if (this.options.fallbackModel && this.options.fallbackModel.length > 0) {
+      args.push('--fallback-model', this.options.fallbackModel.join(','));
+    }
+
+    if (this.options.proxy) {
+      args.push('--proxy', this.options.proxy);
+    }
+
+    if (this.options.sandbox) {
+      args.push('--sandbox=true');
+    }
+
+    if (this.options.safeMode) {
+      args.push('--safe-mode');
+    }
+
+    if (this.options.insecure) {
+      args.push('--insecure');
+    }
+
+    if (this.options.worktree) {
+      args.push('--worktree');
+    }
+
+    if (
+      this.options.disabledSlashCommands &&
+      this.options.disabledSlashCommands.length > 0
+    ) {
+      args.push(
+        '--disabled-slash-commands',
+        this.options.disabledSlashCommands.join(','),
+      );
+    }
+
+    if (this.options.extraArgs && this.options.extraArgs.length > 0) {
+      args.push(...this.options.extraArgs);
+    }
+
     return args;
   }
 
   async close(): Promise<void> {
+    // Closing must not hide a failure already visible before our shutdown.
+    if (!this.closed && this.childProcess) {
+      const { exitCode, signalCode } = this.childProcess;
+      if (exitCode !== null || signalCode !== null) {
+        this._exitError ??= this.abortController.signal.aborted
+          ? new AbortError('Operation aborted')
+          : (this.getProcessExitError(exitCode, signalCode) ?? null);
+      }
+    }
+    this.closed = true;
+
     if (this.childStdin) {
       this.childStdin.end();
       this.childStdin = null;
     }
 
-    if (this.processExitHandler) {
-      process.off('exit', this.processExitHandler);
-      this.processExitHandler = null;
-    }
+    this.unregisterForProcessExit();
 
     if (this.abortHandler) {
       this.abortController.signal.removeEventListener(
@@ -300,17 +492,9 @@ export class ProcessTransport implements Transport {
       this.abortHandler = null;
     }
 
-    if (this.childProcess && !this.childProcess.killed) {
-      this.childProcess.kill('SIGTERM');
-      setTimeout(() => {
-        if (this.childProcess && !this.childProcess.killed) {
-          this.childProcess.kill('SIGKILL');
-        }
-      }, 5000);
-    }
+    this.requestChildProcessExit();
 
     this.ready = false;
-    this.closed = true;
     this.inputClosed = true;
   }
 
@@ -322,9 +506,21 @@ export class ProcessTransport implements Transport {
       return;
     }
 
-    if (this.childProcess.exitCode !== null || this.childProcess.killed) {
-      if (this._exitError) {
-        throw this._exitError;
+    if (
+      this.childProcess.exitCode !== null ||
+      this.childProcess.signalCode !== null
+    ) {
+      const error =
+        this._exitError ??
+        (this.abortController.signal.aborted
+          ? new AbortError('Operation aborted')
+          : this.getProcessExitError(
+              this.childProcess.exitCode,
+              this.childProcess.signalCode,
+            ));
+      if (error) {
+        this._exitError ??= error;
+        throw error;
       }
       return;
     }
@@ -339,7 +535,7 @@ export class ProcessTransport implements Transport {
           return;
         }
 
-        const error = this.getProcessExitError(code, signal);
+        const error = this._exitError ?? this.getProcessExitError(code, signal);
         if (error) {
           reject(error);
         } else {

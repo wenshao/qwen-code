@@ -12,7 +12,7 @@ import {
   type SubmitPromptActionReturn,
 } from './types.js';
 import { t } from '../../i18n/index.js';
-import { ApprovalMode } from '@qwen-code/qwen-code-core';
+import { ApprovalMode } from '@qwen-code/qwen-code-core/config/approval-mode.js';
 
 export const planCommand: SlashCommand = {
   name: 'plan',
@@ -20,6 +20,7 @@ export const planCommand: SlashCommand = {
     return t('Switch to plan mode or exit plan mode');
   },
   kind: CommandKind.BUILT_IN,
+  supportedModes: ['interactive'] as const,
   action: async (
     context: CommandContext,
     args: string,

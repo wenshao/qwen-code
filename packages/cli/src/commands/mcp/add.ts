@@ -8,7 +8,28 @@
 import type { CommandModule } from 'yargs';
 import { loadSettings, SettingScope } from '../../config/settings.js';
 import { writeStdoutLine, writeStderrLine } from '../../utils/stdioHelpers.js';
-import type { MCPServerConfig } from '@qwen-code/qwen-code-core';
+import type {
+  MCPServerConfig,
+  MCPOAuthConfig,
+} from '@qwen-code/qwen-code-core';
+
+// yargs reports a list flag in three shapes without usable values, and an
+// unset list (no filter) differs from an empty one (allow none): an omitted
+// flag is `undefined` (unset), a negated flag such as `--no-include-tools` is
+// `[false]` (unset), and a flag given with no value is `[]` (empty). A
+// negation given alongside values (`['a', false]`) is ignored: the explicit
+// values win.
+function splitCommaList(values: unknown[] | undefined): string[] | undefined {
+  if (values === undefined) return undefined;
+  const strings = values.filter(
+    (value): value is string => typeof value === 'string',
+  );
+  if (strings.length === 0) return values.length ? undefined : [];
+  return strings
+    .flatMap((value) => value.split(','))
+    .map((value) => value.trim())
+    .filter(Boolean);
+}
 
 async function addMcpServer(
   name: string,
@@ -24,6 +45,15 @@ async function addMcpServer(
     description?: string;
     includeTools?: string[];
     excludeTools?: string[];
+    oauthEnabled?: boolean;
+    oauthClientId?: string;
+    oauthClientSecret?: string;
+    oauthRedirectUri?: string;
+    oauthAuthorizationUrl?: string;
+    oauthTokenUrl?: string;
+    oauthScopes?: unknown[];
+    oauthAudience?: unknown[];
+    oauthRegistrationUrl?: string;
   },
 ) {
   const {
@@ -36,6 +66,15 @@ async function addMcpServer(
     description,
     includeTools,
     excludeTools,
+    oauthEnabled,
+    oauthClientId,
+    oauthClientSecret,
+    oauthRedirectUri,
+    oauthAuthorizationUrl,
+    oauthTokenUrl,
+    oauthScopes,
+    oauthAudience,
+    oauthRegistrationUrl,
   } = options;
 
   const settings = loadSettings(process.cwd());
@@ -52,6 +91,48 @@ async function addMcpServer(
     scope === 'user' ? SettingScope.User : SettingScope.Workspace;
 
   let newServer: Partial<MCPServerConfig> = {};
+
+  const scopes = splitCommaList(oauthScopes);
+  const audiences = splitCommaList(oauthAudience);
+
+  const hasOAuth = Boolean(
+    oauthEnabled ||
+      oauthClientId ||
+      oauthClientSecret ||
+      oauthRedirectUri ||
+      oauthAuthorizationUrl ||
+      oauthTokenUrl ||
+      (scopes && scopes.length > 0) ||
+      (audiences && audiences.length > 0) ||
+      oauthRegistrationUrl,
+  );
+
+  // OAuth only applies to remote HTTP/SSE transports. Reject mixing with stdio
+  // so users don't silently persist unused configuration.
+  if (hasOAuth && transport === 'stdio') {
+    writeStderrLine(
+      'Error: OAuth options (--oauth-*) are only supported with --transport sse or --transport http.',
+    );
+    process.exit(1);
+  }
+
+  const oauthConfig: MCPOAuthConfig | undefined = hasOAuth
+    ? {
+        enabled: true,
+        ...(oauthClientId && { clientId: oauthClientId }),
+        ...(oauthClientSecret && { clientSecret: oauthClientSecret }),
+        ...(oauthRedirectUri && { redirectUri: oauthRedirectUri }),
+        ...(oauthAuthorizationUrl && {
+          authorizationUrl: oauthAuthorizationUrl,
+        }),
+        ...(oauthTokenUrl && { tokenUrl: oauthTokenUrl }),
+        ...(scopes && scopes.length > 0 && { scopes }),
+        ...(audiences && audiences.length > 0 && { audiences }),
+        ...(oauthRegistrationUrl && {
+          registrationUrl: oauthRegistrationUrl,
+        }),
+      }
+    : undefined;
 
   const headers = header?.reduce(
     (acc, curr) => {
@@ -75,6 +156,7 @@ async function addMcpServer(
         description,
         includeTools,
         excludeTools,
+        oauth: oauthConfig,
       };
       break;
     case 'http':
@@ -86,6 +168,7 @@ async function addMcpServer(
         description,
         includeTools,
         excludeTools,
+        oauth: oauthConfig,
       };
       break;
     case 'stdio':
@@ -95,7 +178,12 @@ async function addMcpServer(
         args: args?.map(String),
         env: env?.reduce(
           (acc, curr) => {
-            const [key, value] = curr.split('=');
+            const separator = curr.indexOf('=');
+            if (separator === -1) {
+              return acc;
+            }
+            const key = curr.slice(0, separator);
+            const value = curr.slice(separator + 1);
             if (key && value) {
               acc[key] = value;
             }
@@ -190,7 +278,7 @@ export const addCommand: CommandModule = {
       })
       .option('trust', {
         describe:
-          'Trust the server (bypass all tool call confirmation prompts)',
+          'Trust the server (bypass its tool call confirmations in a trusted workspace)',
         type: 'boolean',
       })
       .option('description', {
@@ -207,6 +295,46 @@ export const addCommand: CommandModule = {
         type: 'array',
         string: true,
       })
+      .option('oauth-enabled', {
+        describe:
+          'Enable OAuth for the MCP server (for example to use OAuth discovery without other --oauth-* options)',
+        type: 'boolean',
+      })
+      .option('oauth-client-id', {
+        describe: 'OAuth client ID for MCP server authentication',
+        type: 'string',
+      })
+      .option('oauth-client-secret', {
+        describe: 'OAuth client secret for MCP server authentication',
+        type: 'string',
+      })
+      .option('oauth-redirect-uri', {
+        describe:
+          'OAuth redirect URI (e.g., https://your-server.com/oauth/callback). Defaults to localhost for local setups.',
+        type: 'string',
+      })
+      .option('oauth-authorization-url', {
+        describe: 'OAuth authorization URL',
+        type: 'string',
+      })
+      .option('oauth-token-url', {
+        describe: 'OAuth token URL',
+        type: 'string',
+      })
+      .option('oauth-scopes', {
+        describe: 'OAuth scopes (comma-separated)',
+        type: 'array',
+        string: true,
+      })
+      .option('oauth-audience', {
+        describe: 'OAuth audiences (comma-separated)',
+        type: 'array',
+        string: true,
+      })
+      .option('oauth-registration-url', {
+        describe: 'OAuth dynamic client registration URL',
+        type: 'string',
+      })
       .middleware((argv) => {
         // Handle -- separator args as server args if present
         if (argv['--']) {
@@ -217,11 +345,7 @@ export const addCommand: CommandModule = {
         // Auto-detect transport from URL if not explicitly specified
         if (!argv['transport']) {
           const commandOrUrl = argv['commandOrUrl'] as string;
-          if (
-            commandOrUrl &&
-            (commandOrUrl.startsWith('http://') ||
-              commandOrUrl.startsWith('https://'))
-          ) {
+          if (commandOrUrl && /^https?:\/\//i.test(commandOrUrl)) {
             argv['transport'] = 'http';
           } else {
             argv['transport'] = 'stdio';
@@ -241,8 +365,25 @@ export const addCommand: CommandModule = {
         timeout: argv['timeout'] as number | undefined,
         trust: argv['trust'] as boolean | undefined,
         description: argv['description'] as string | undefined,
-        includeTools: argv['includeTools'] as string[] | undefined,
-        excludeTools: argv['excludeTools'] as string[] | undefined,
+        includeTools: splitCommaList(
+          argv['includeTools'] as unknown[] | undefined,
+        ),
+        excludeTools: splitCommaList(
+          argv['excludeTools'] as unknown[] | undefined,
+        ),
+        oauthEnabled: argv['oauthEnabled'] as boolean | undefined,
+        oauthClientId: argv['oauthClientId'] as string | undefined,
+        oauthClientSecret: argv['oauthClientSecret'] as string | undefined,
+        oauthRedirectUri: argv['oauthRedirectUri'] as string | undefined,
+        oauthAuthorizationUrl: argv['oauthAuthorizationUrl'] as
+          | string
+          | undefined,
+        oauthTokenUrl: argv['oauthTokenUrl'] as string | undefined,
+        oauthScopes: argv['oauthScopes'] as unknown[] | undefined,
+        oauthAudience: argv['oauthAudience'] as unknown[] | undefined,
+        oauthRegistrationUrl: argv['oauthRegistrationUrl'] as
+          | string
+          | undefined,
       },
     );
   },

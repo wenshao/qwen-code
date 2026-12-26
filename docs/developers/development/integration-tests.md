@@ -20,7 +20,7 @@ npm run test:e2e
 
 ## Running a specific set of tests
 
-To run a subset of test files, you can use `npm run <integration test command> <file_name1> ....` where &lt;integration test command&gt; is either `test:e2e` or `test:integration*` and `<file_name>` is any of the `.test.js` files in the `integration-tests/` directory. For example, the following command runs `list_directory.test.js` and `write_file.test.js`:
+To run a subset of test files, you can use `npm run <integration test command> <file_name1> ....` where &lt;integration test command&gt; is either `test:e2e` or `test:integration*` and `<file_name>` is any of the `.test.ts` files in the `integration-tests/` directory. For example, the following command runs `list_directory.test.ts` and `write_file.test.ts`:
 
 ```bash
 npm run test:e2e list_directory write_file
@@ -120,7 +120,7 @@ This structure makes it easy to locate the artifacts for a specific test run, fi
 ```
 .integration-tests/
 └── <run-id>/
-    └── <test-file-name>.test.js/
+    └── <test-file-name>.test.ts/
         └── <test-case-name>/
             ├── output.log
             └── ...other test artifacts...
@@ -128,10 +128,16 @@ This structure makes it easy to locate the artifacts for a specific test run, fi
 
 ## Continuous integration
 
-To ensure the integration tests are always run, a GitHub Actions workflow is defined in `.github/workflows/e2e.yml`. This workflow automatically runs the integrations tests for pull requests against the `main` branch, or when a pull request is added to a merge queue.
+The dedicated [E2E Tests workflow](https://github.com/QwenLM/qwen-code/blob/main/.github/workflows/e2e.yml) (`.github/workflows/e2e.yml`) runs on pushes to `main` and `feat/e2e/**` (excluding documentation-only and unrelated package paths), on a nightly schedule (`04:00 UTC`), and via manual dispatch (`workflow_dispatch`). It does not run on pull requests or merge-queue entries.
 
-The workflow runs the tests in different sandboxing environments to ensure Qwen Code is tested across each:
+Its Linux E2E matrix (`e2e-test-linux`) covers two sandboxing modes:
 
-- `sandbox:none`: Runs the tests without any sandboxing.
+- `sandbox:none`: Runs the tests without sandboxing.
 - `sandbox:docker`: Runs the tests in a Docker container.
-- `sandbox:podman`: Runs the tests in a Podman container.
+
+Podman (`sandbox:podman`) is not part of the CI matrix; for local Podman runs, see the [Sandbox matrix](#sandbox-matrix) section above. In addition to the Linux sandbox matrix, `.github/workflows/e2e.yml` runs macOS E2E (`e2e-test-macos`) and OpenTUI interactive E2E (`e2e-interactive-opentui`), plus additional nightly and manual-dispatch legs (`isolated-nightly`, `web-shell-browser-regression`, and experimental `agent-loop` variants on `sandbox:none` and OpenTUI).
+
+For pull requests and merge-queue entries, integration checks live in the [main CI workflow](https://github.com/QwenLM/qwen-code/blob/main/.github/workflows/ci.yml) (`.github/workflows/ci.yml`):
+
+- **Integration Tests (no-AK, No Sandbox)**: Required check that runs the credential-free integration suite on non-draft pull requests and merge-queue entries when CI is not skipped.
+- **Integration Tests (CLI, No Sandbox)**: Runs the CLI integration suite on `merge_group` entries only.

@@ -4,15 +4,27 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { aotBundleDir } from '../../utils/bundlePaths.js';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { GitWorktreeService } from '../../services/gitWorktreeService.js';
 import { Storage } from '../../config/storage.js';
-import type { Config } from '../../config/config.js';
-import { getCoreSystemPrompt } from '../../core/prompts.js';
+import {
+  APPROVAL_MODES,
+  type ApprovalMode,
+  type Config,
+} from '../../config/config.js';
+import {
+  assembleSystemPrompt,
+  getCoreSystemPrompt,
+  resolveMainSessionOutputStyle,
+} from '../../core/prompts.js';
+import type { OutputStyleDefinition } from '../../core/output-styles.js';
+import { resolveEffectiveOutputStyle } from '../../core/output-styles.js';
 import { createDebugLogger } from '../../utils/debugLogger.js';
 import { isNodeError } from '../../utils/errors.js';
 import { atomicWriteJSON } from '../../utils/atomicFileWrite.js';
+import { runSideQuery } from '../../utils/sideQuery.js';
 import type { AnsiOutput } from '../../utils/terminalSerializer.js';
 import { ArenaEventEmitter, ArenaEventType } from './arena-events.js';
 import type { AgentSpawnConfig, Backend, DisplayMode } from '../index.js';
@@ -41,6 +53,7 @@ import {
   isTerminalStatus,
   isSettledStatus,
   isSuccessStatus,
+  lastVisibleAnswer,
 } from '../runtime/agent-types.js';
 import {
   logArenaSessionStarted,
@@ -51,10 +64,30 @@ import {
   makeArenaSessionEndedEvent,
 } from '../../telemetry/index.js';
 import type { ArenaSessionEndedStatus } from '../../telemetry/index.js';
+import {
+  buildFallbackApproachSummary,
+  summarizeUnifiedDiff,
+} from './diff-summary.js';
 
 const debugLogger = createDebugLogger('ARENA');
 
 const ARENA_POLL_INTERVAL_MS = 500;
+const ARENA_SUMMARY_TIMEOUT_MS = 20_000;
+const ARENA_SUMMARY_MAX_DIFF_CHARS = 6_000;
+const ARENA_SUMMARY_MAX_TRANSCRIPT_CHARS = 6_000;
+
+interface ArenaTranscriptEntry {
+  role: 'user' | 'assistant' | 'tool_call' | 'tool_result' | 'info';
+  content: string;
+  thought?: boolean;
+  metadata?: Record<string, unknown>;
+  timestamp: number;
+}
+
+interface ArenaSummaryInput {
+  result: ArenaAgentResult;
+  transcript?: ArenaTranscriptEntry[];
+}
 
 /**
  * ArenaManager orchestrates multi-model competitive execution.
@@ -268,6 +301,12 @@ export class ArenaManager {
   async start(options: ArenaStartOptions): Promise<ArenaSessionResult> {
     // Validate options
     this.validateStartOptions(options);
+
+    if (this.config.getAgentExecutionBackend?.() === 'container') {
+      throw new Error(
+        'Container execution is required; team and Arena agents are unsupported.',
+      );
+    }
 
     // Use caller-provided terminal size if available
     if (options.cols && options.cols > 0) {
@@ -984,6 +1023,23 @@ export class ArenaManager {
   }
 
   /**
+   * The output style an arena peer inherits from the main session.
+   *
+   * A peer is a headless agent whose whole job is to produce a diff, so it
+   * follows the main session's own rules — no style when a custom system
+   * prompt replaces the base one, and the headless drop — and additionally
+   * refuses a style that removes the software-engineering guidance the peers
+   * are judged on.
+   */
+  private resolvePeerOutputStyle(): OutputStyleDefinition | undefined {
+    const style = resolveEffectiveOutputStyle(
+      resolveMainSessionOutputStyle(this.config),
+      'headless',
+    );
+    return style?.keepCodingInstructions ? style : undefined;
+  }
+
+  /**
    * Build the spawn configuration for an agent subprocess.
    *
    * The agent is launched as a full interactive CLI instance, running in
@@ -1039,7 +1095,7 @@ export class ArenaManager {
     const spawnConfig: AgentSpawnConfig = {
       agentId,
       command: process.execPath, // Use the same Node.js binary
-      args: [path.resolve(process.argv[1]!), ...args], // Re-launch the CLI entry point (must be absolute path since cwd changes)
+      args: aotBundleDir() ? args : [path.resolve(process.argv[1]!), ...args],
       cwd: worktree.path,
       env,
       cols: this.terminalCols,
@@ -1047,12 +1103,26 @@ export class ArenaManager {
       inProcess: {
         agentName: model.modelId,
         initialTask: this.arenaConfig?.task,
+        approvalMode: toApprovalMode(this.arenaConfig?.approvalMode),
         runtimeConfig: {
           promptConfig: {
-            systemPrompt: getCoreSystemPrompt(
-              this.config.getUserMemory(),
-              model.modelId,
-            ),
+            // Stable base + context only. The volatile auto-memory section is
+            // appended once by AgentCore.buildChatSystemPrompt when the
+            // in-process worker builds its system instruction; classifying it
+            // here too would duplicate the section (the per-agent Config
+            // inherits a non-empty getAutoMemoryPrompt() from this base).
+            systemPrompt: assembleSystemPrompt({
+              base: getCoreSystemPrompt(
+                undefined,
+                model.modelId,
+                undefined,
+                'headless',
+                this.resolvePeerOutputStyle(),
+                this.config.isTodoWriteEnabled(),
+                this.config.getCodeModeOnly(),
+              ),
+              contextFiles: this.config.getUserMemory(),
+            }),
           },
           modelConfig: { model: model.modelId },
           runConfig: {
@@ -1438,6 +1508,9 @@ export class ArenaManager {
           ...agent.stats,
           ...statusFile.stats,
         };
+        if (statusFile.finalSummary) {
+          agent.accumulatedText = statusFile.finalSummary;
+        }
 
         // Detect state transitions from the sideband status file
         const resolved = this.resolveTransition(
@@ -1605,21 +1678,135 @@ export class ArenaManager {
     }
   }
 
+  private getAgentTranscript(
+    agentId: string,
+  ): ArenaTranscriptEntry[] | undefined {
+    if (this.backend?.type !== DISPLAY_MODE.IN_PROCESS) {
+      return undefined;
+    }
+
+    const interactive = (this.backend as InProcessBackend).getAgent(agentId);
+    const messages = interactive?.getMessages();
+    if (!messages || messages.length === 0) {
+      return undefined;
+    }
+
+    return messages.map((message) => ({
+      role: message.role,
+      content: message.content,
+      thought: message.thought,
+      metadata: message.metadata,
+      timestamp: message.timestamp,
+    }));
+  }
+
+  private getFinalTextFromTranscript(
+    transcript: ArenaTranscriptEntry[] | undefined,
+  ): string | undefined {
+    if (!transcript) return undefined;
+    // Shared with TeamManager's pre-attach recovery: the most recent
+    // non-empty, non-thought assistant message wins.
+    return lastVisibleAnswer(transcript);
+  }
+
+  private async addApproachSummaries(
+    summaryInputs: ArenaSummaryInput[],
+  ): Promise<void> {
+    await Promise.all(
+      summaryInputs.map(async (summaryInput) => {
+        summaryInput.result.approachSummary =
+          await this.generateAgentApproachSummary(summaryInput);
+      }),
+    );
+  }
+
+  private async generateAgentApproachSummary(
+    summaryInput: ArenaSummaryInput,
+  ): Promise<string> {
+    const { result } = summaryInput;
+
+    try {
+      const response = await runSideQuery(this.config, {
+        purpose: 'arena-approach-summary',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: this.buildAgentApproachSummaryPrompt(summaryInput),
+              },
+            ],
+          },
+        ],
+        abortSignal: AbortSignal.timeout(ARENA_SUMMARY_TIMEOUT_MS),
+      });
+
+      return (
+        parseApproachSummaryResponse(response.text)?.trim() ||
+        buildFallbackApproachSummary(result)
+      );
+    } catch (error) {
+      debugLogger.error(
+        `Failed to generate Arena approach summary for ${result.agentId}:`,
+        error,
+      );
+      return buildFallbackApproachSummary(result);
+    }
+  }
+
+  private buildAgentApproachSummaryPrompt({
+    result: agent,
+    transcript,
+  }: ArenaSummaryInput): string {
+    const payload = {
+      task: this.arenaConfig?.task ?? '',
+      instruction:
+        'Summarize this Arena agent approach for user comparison. Use git diff as the source of truth for what changed. Use transcript/finalText only to infer intent and architectural decisions. Do not pick a winner. Return only compact JSON: {"summary":"one sentence summary"}.',
+      agent: {
+        agentId: agent.agentId,
+        model: agent.model.modelId,
+        status: agent.status,
+        metrics: {
+          files: agent.diffSummary?.files.length ?? 0,
+          additions: agent.diffSummary?.additions ?? 0,
+          deletions: agent.diffSummary?.deletions ?? 0,
+          tokens: agent.stats.totalTokens,
+          durationMs: agent.stats.durationMs,
+          toolCalls: agent.stats.toolCalls,
+        },
+        files: agent.diffSummary?.files ?? [],
+        finalText: truncateForPrompt(agent.finalText ?? '', 2_000),
+        transcript: truncateForPrompt(formatTranscript(transcript), 6_000),
+        diff: truncateForPrompt(agent.diff ?? '', ARENA_SUMMARY_MAX_DIFF_CHARS),
+      },
+    };
+
+    return JSON.stringify(payload, null, 2);
+  }
+
   private async collectResults(): Promise<ArenaSessionResult> {
     if (!this.arenaConfig) {
       throw new Error('Arena config not initialized');
     }
 
     const agents: ArenaAgentResult[] = [];
+    const summaryInputs: ArenaSummaryInput[] = [];
 
     for (const agent of this.agents.values()) {
       const result = this.buildAgentResult(agent);
+      const transcript = this.getAgentTranscript(agent.agentId);
+      result.finalText =
+        result.finalText ?? this.getFinalTextFromTranscript(transcript);
 
       // Get diff for agents that finished their task (IDLE or COMPLETED)
       if (isSuccessStatus(agent.status)) {
         try {
           result.diff = await this.worktreeService.getWorktreeDiff(
             agent.worktree.path,
+          );
+          result.diffSummary = summarizeUnifiedDiff(result.diff);
+          result.modifiedFiles = result.diffSummary.files.map(
+            (file) => file.path,
           );
         } catch (error) {
           debugLogger.error(
@@ -1628,9 +1815,16 @@ export class ArenaManager {
           );
         }
       }
+      result.diffSummary ??= summarizeUnifiedDiff(result.diff);
+      result.modifiedFiles ??= result.diffSummary.files.map(
+        (file) => file.path,
+      );
 
       agents.push(result);
+      summaryInputs.push({ result, transcript });
     }
+
+    await this.addApproachSummaries(summaryInputs);
 
     const endedAt = Date.now();
 
@@ -1645,4 +1839,83 @@ export class ArenaManager {
       wasRepoInitialized: false,
     };
   }
+}
+
+function toApprovalMode(mode: string | undefined): ApprovalMode | undefined {
+  if (!mode) {
+    return undefined;
+  }
+  return APPROVAL_MODES.includes(mode as ApprovalMode)
+    ? (mode as ApprovalMode)
+    : undefined;
+}
+
+function truncateForPrompt(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n...[truncated]`;
+}
+
+function formatTranscript(
+  transcript: ArenaTranscriptEntry[] | undefined,
+): string {
+  if (!transcript || transcript.length === 0) {
+    return '';
+  }
+
+  const lines: string[] = [];
+  for (const entry of transcript) {
+    if (entry.thought) continue;
+    const metadata = entry.metadata ?? {};
+    const toolName =
+      typeof metadata['toolName'] === 'string'
+        ? metadata['toolName']
+        : undefined;
+    const success =
+      typeof metadata['success'] === 'boolean'
+        ? metadata['success']
+        : undefined;
+    const label = toolName ? `${entry.role}:${toolName}` : entry.role;
+    const suffix =
+      success === undefined ? '' : ` (${success ? 'ok' : 'failed'})`;
+    lines.push(`${label}${suffix}: ${entry.content}`);
+  }
+
+  return truncateForPrompt(
+    lines.join('\n'),
+    ARENA_SUMMARY_MAX_TRANSCRIPT_CHARS,
+  );
+}
+
+function parseApproachSummaryResponse(text: string): string | undefined {
+  const jsonText = extractJsonObject(text);
+  if (!jsonText) {
+    return undefined;
+  }
+
+  try {
+    const parsed = JSON.parse(jsonText) as unknown;
+    if (!isRecord(parsed)) {
+      return undefined;
+    }
+    const summary = parsed['summary'];
+    if (typeof summary === 'string') {
+      return summary;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function extractJsonObject(text: string): string | null {
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace < 0 || lastBrace <= firstBrace) {
+    return null;
+  }
+  return text.slice(firstBrace, lastBrace + 1);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

@@ -8,7 +8,7 @@ import type { Message } from '../types.js';
 import { MessageType } from '../types.js';
 import type { Config } from '@qwen-code/qwen-code-core';
 import type { LoadedSettings } from '../../config/settings.js';
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 
 const debugLogger = createDebugLogger('SHOW_MEMORY');
 
@@ -29,8 +29,16 @@ export function createShowMemoryAction(
 
     debugLogger.debug('[DEBUG] Show Memory command invoked.');
 
-    const currentMemory = config.getUserMemory();
-    const fileCount = config.getGeminiMdFileCount();
+    const contextMemory = config.getUserMemory();
+    const autoMemoryPrompt = config.getAutoMemoryPrompt();
+    const currentMemory = [
+      contextMemory,
+      autoMemoryPrompt,
+      config.getAutoMemoryContext?.() ?? '',
+    ]
+      .filter((section) => section.trim().length > 0)
+      .join('\n\n---\n\n');
+    const fileCount = config.getMemoryFileCount();
     const contextFileName = settings.merged.context?.fileName;
     const contextFileNames = Array.isArray(contextFileName)
       ? contextFileName

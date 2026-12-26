@@ -17,7 +17,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { DebugLogger } from '@qwen-code/qwen-code-core';
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 import type { IControlContext } from '../ControlContext.js';
 import type {
   ControlRequestPayload,
@@ -70,6 +70,19 @@ export abstract class BaseController {
     this.registry = registry;
     this.controllerName = controllerName;
     this.debugLogger = createDebugLogger();
+  }
+
+  /**
+   * Capture cancellation for a request owned by the current turn. Session
+   * cancellation always applies; when a turn is active, interrupting that
+   * turn also cancels the request. Call this when creating each request so a
+   * later active turn cannot take ownership of work already in flight.
+   */
+  protected getTurnRequestAbortSignal(): AbortSignal {
+    const activeTurnSignal = this.context.getActiveTurnAbortSignal?.();
+    return activeTurnSignal
+      ? AbortSignal.any([this.context.abortSignal, activeTurnSignal])
+      : this.context.abortSignal;
   }
 
   /**

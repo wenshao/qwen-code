@@ -116,10 +116,37 @@ describe('ProcessTransport', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
   describe('Construction and Initialization', () => {
+    it('should not add one process exit listener per transport instance', async () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+
+      const transports: ProcessTransport[] = [];
+      const initialExitListeners = process.listeners('exit').length;
+
+      for (let i = 0; i < 12; i++) {
+        mockSpawn.mockReturnValue(createMockChildProcess());
+        transports.push(
+          new ProcessTransport({
+            pathToQwenExecutable: 'qwen',
+          }),
+        );
+      }
+
+      const finalExitListeners = process.listeners('exit').length;
+      expect(finalExitListeners - initialExitListeners).toBeLessThanOrEqual(1);
+
+      await Promise.all(transports.map((transport) => transport.close()));
+    });
+
     it('should create transport with required options', () => {
       mockPrepareSpawnInfo.mockReturnValue({
         command: 'qwen',
@@ -166,7 +193,7 @@ describe('ProcessTransport', () => {
         permissionMode: 'auto-edit',
         maxSessionTurns: 10,
         coreTools: ['read_file', 'write_file'],
-        excludeTools: ['web_search'],
+        excludeTools: ['web_fetch'],
         authType: 'api-key',
       };
 
@@ -188,7 +215,7 @@ describe('ProcessTransport', () => {
           '--core-tools',
           'read_file,write_file',
           '--exclude-tools',
-          'web_search',
+          'web_fetch',
           '--auth-type',
           'api-key',
         ]),
@@ -324,6 +351,332 @@ describe('ProcessTransport', () => {
         ]),
         expect.any(Object),
       );
+    });
+
+    it('should pass forkSession through --fork-session', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        forkSession: true,
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining(['--fork-session']),
+        expect.any(Object),
+      );
+    });
+
+    it('should pass maxToolCalls through --max-tool-calls', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        maxToolCalls: 25,
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining(['--max-tool-calls', '25']),
+        expect.any(Object),
+      );
+    });
+
+    it('should pass maxSubagentDepth through --max-subagent-depth', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        maxSubagentDepth: 5,
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining(['--max-subagent-depth', '5']),
+        expect.any(Object),
+      );
+    });
+
+    it('should pass includeDirectories through --include-directories', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        includeDirectories: ['/tmp/a', '/tmp/b'],
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining(['--include-directories', '/tmp/a,/tmp/b']),
+        expect.any(Object),
+      );
+    });
+
+    it('should pass extraArgs directly', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        extraArgs: ['--verbose', '--some-flag'],
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining(['--verbose', '--some-flag']),
+        expect.any(Object),
+      );
+    });
+
+    it('should pass extensions through --extensions', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        extensions: ['ext1', 'ext2'],
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining(['--extensions', 'ext1,ext2']),
+        expect.any(Object),
+      );
+    });
+
+    it('should pass fallbackModel through --fallback-model', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        fallbackModel: ['model-a', 'model-b'],
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining(['--fallback-model', 'model-a,model-b']),
+        expect.any(Object),
+      );
+    });
+
+    it('should pass proxy through --proxy', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        proxy: 'http://localhost:8080',
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining(['--proxy', 'http://localhost:8080']),
+        expect.any(Object),
+      );
+    });
+
+    it('should pass boolean flags through (sandbox, safeMode, insecure, worktree)', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        sandbox: true,
+        safeMode: true,
+        insecure: true,
+        worktree: true,
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining([
+          '--sandbox=true',
+          '--safe-mode',
+          '--insecure',
+          '--worktree',
+        ]),
+        expect.any(Object),
+      );
+    });
+
+    it('keeps text extraArgs separate from automatic sandbox selection', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      new ProcessTransport({
+        pathToQwenExecutable: 'qwen',
+        sandbox: true,
+        extraArgs: ['explain the parser'],
+      });
+
+      const args = mockSpawn.mock.calls[0][1] as string[];
+      expect(args.slice(-2)).toEqual(['--sandbox=true', 'explain the parser']);
+    });
+
+    it('should pass disabledSlashCommands through --disabled-slash-commands', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        disabledSlashCommands: ['cmd1', 'cmd2'],
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining(['--disabled-slash-commands', 'cmd1,cmd2']),
+        expect.any(Object),
+      );
+    });
+
+    it('should pass allowedMcpServerNames through --allowed-mcp-server-names', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+        allowedMcpServerNames: ['server1', 'server2'],
+      };
+
+      new ProcessTransport(options);
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'qwen',
+        expect.arrayContaining([
+          '--allowed-mcp-server-names',
+          'server1,server2',
+        ]),
+        expect.any(Object),
+      );
+    });
+
+    it('should not emit optional flags when options are unset', () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const options: TransportOptions = {
+        pathToQwenExecutable: 'qwen',
+      };
+
+      new ProcessTransport(options);
+
+      const spawnCall = mockSpawn.mock.calls[0];
+      const args = spawnCall?.[1] as string[];
+
+      const absentFlags = [
+        '--sandbox',
+        '--sandbox=true',
+        '--safe-mode',
+        '--insecure',
+        '--worktree',
+        '--fork-session',
+        '--max-tool-calls',
+        '--max-subagent-depth',
+        '--include-directories',
+        '--extensions',
+        '--allowed-mcp-server-names',
+        '--fallback-model',
+        '--proxy',
+        '--disabled-slash-commands',
+        '--resume',
+        '--session-id',
+        '--continue',
+      ];
+
+      for (const flag of absentFlags) {
+        expect(args).not.toContain(flag);
+      }
     });
 
     it('should throw if aborted before initialization', () => {
@@ -499,8 +852,97 @@ describe('ProcessTransport', () => {
       vi.advanceTimersByTime(5000);
 
       expect(mockChildProcess.kill).toHaveBeenCalledWith('SIGKILL');
+    });
 
-      vi.useRealTimers();
+    it('should escalate abort-triggered SIGTERM to SIGKILL after timeout', () => {
+      vi.useFakeTimers();
+
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+
+      mockChildProcess.kill = vi.fn((signal?: NodeJS.Signals | number) => {
+        if (signal === 'SIGTERM') {
+          mockChildProcess.killed = true;
+        }
+        return true;
+      }) as unknown as typeof mockChildProcess.kill;
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const abortController = new AbortController();
+      new ProcessTransport({
+        pathToQwenExecutable: 'qwen',
+        abortController,
+      });
+
+      abortController.abort();
+
+      expect(mockChildProcess.kill).toHaveBeenCalledWith('SIGTERM');
+
+      vi.advanceTimersByTime(5000);
+
+      expect(mockChildProcess.kill).toHaveBeenCalledWith('SIGKILL');
+    });
+
+    it('should escalate close-triggered SIGTERM even after killed becomes true', async () => {
+      vi.useFakeTimers();
+
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+
+      mockChildProcess.kill = vi.fn((signal?: NodeJS.Signals | number) => {
+        if (signal === 'SIGTERM') {
+          mockChildProcess.killed = true;
+        }
+        return true;
+      }) as unknown as typeof mockChildProcess.kill;
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const transport = new ProcessTransport({
+        pathToQwenExecutable: 'qwen',
+      });
+
+      await transport.close();
+
+      expect(mockChildProcess.kill).toHaveBeenCalledWith('SIGTERM');
+
+      vi.advanceTimersByTime(5000);
+
+      expect(mockChildProcess.kill).toHaveBeenCalledWith('SIGKILL');
+    });
+
+    it('should clear the escalation timer when the child exits promptly', () => {
+      vi.useFakeTimers();
+
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+
+      const abortController = new AbortController();
+      new ProcessTransport({
+        pathToQwenExecutable: 'qwen',
+        abortController,
+      });
+
+      abortController.abort();
+      mockChildProcess.exitCode = 0;
+      mockChildProcess.emit('close', 0, null);
+
+      vi.advanceTimersByTime(5000);
+
+      expect(mockChildProcess.kill).toHaveBeenCalledTimes(1);
+      expect(mockChildProcess.kill).not.toHaveBeenCalledWith('SIGKILL');
     });
 
     it('should be idempotent when calling close() multiple times', async () => {
@@ -571,6 +1013,82 @@ describe('ProcessTransport', () => {
       );
     });
 
+    it('waits for termination after a signal has been sent', async () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+      const transport = new ProcessTransport({ pathToQwenExecutable: 'qwen' });
+      Object.defineProperty(mockChildProcess, 'killed', { value: true });
+
+      const onSettled = vi.fn();
+      const waiting = transport.waitForExit().then(onSettled, onSettled);
+      await Promise.resolve();
+      const settledBeforeClose = onSettled.mock.calls.length;
+      mockChildProcess.emit('close', null, 'SIGTERM');
+      await waiting;
+
+      expect(settledBeforeClose).toBe(0);
+      expect(onSettled).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'CLI process terminated by signal SIGTERM',
+        }),
+      );
+    });
+
+    it('rejects immediately when a signalled process has already closed', async () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+      const transport = new ProcessTransport({ pathToQwenExecutable: 'qwen' });
+      mockChildProcess.signalCode = 'SIGTERM';
+      mockChildProcess.emit('close', null, 'SIGTERM');
+
+      const onSettled = vi.fn();
+      const waiting = transport.waitForExit().then(onSettled, onSettled);
+      await Promise.resolve();
+      const settledAfterClose = onSettled.mock.calls.length;
+      // Release a broken waiter so the regression leaves no pending listener.
+      if (settledAfterClose === 0) {
+        mockChildProcess.emit('close', null, 'SIGTERM');
+      }
+      await waiting;
+
+      expect(settledAfterClose).toBe(1);
+      expect(onSettled).toHaveBeenCalledWith(
+        expect.objectContaining({
+          message: 'CLI process terminated by signal SIGTERM',
+        }),
+      );
+    });
+
+    it('preserves an exit failure before the close event is delivered', async () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+      const transport = new ProcessTransport({ pathToQwenExecutable: 'qwen' });
+      mockChildProcess.exitCode = 1;
+
+      await expect(transport.waitForExit()).rejects.toThrow(
+        'CLI process exited with code 1',
+      );
+      const error = transport.exitError;
+      expect(error?.message).toBe('CLI process exited with code 1');
+      await expect(transport.waitForExit()).rejects.toBe(error);
+      mockChildProcess.emit('close', 1, null);
+    });
+
     it('should reject waitForExit() on signal termination', async () => {
       mockPrepareSpawnInfo.mockReturnValue({
         command: 'qwen',
@@ -618,6 +1136,321 @@ describe('ProcessTransport', () => {
       mockChildProcess.emit('close', 0, null);
 
       await expect(waitPromise).rejects.toThrow(AbortError);
+    });
+  });
+
+  describe('Shutdown outcomes', () => {
+    beforeEach(() => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+      mockSpawn.mockReturnValue(mockChildProcess);
+    });
+
+    it.each(
+      [
+        { platform: 'linux', code: 130 },
+        { platform: 'linux', code: 143 },
+        { platform: 'win32', code: 1 },
+      ].flatMap((outcome) =>
+        ['waiting', 'exit-before-close', 'after-close'].map((timing) => ({
+          ...outcome,
+          timing,
+        })),
+      ),
+    )(
+      'accepts requested shutdown code $code on $platform with a $timing waiter',
+      async ({ platform, code, timing }) => {
+        const originalPlatform = Object.getOwnPropertyDescriptor(
+          process,
+          'platform',
+        )!;
+        Object.defineProperty(process, 'platform', { value: platform });
+        try {
+          const transport = new ProcessTransport({
+            pathToQwenExecutable: 'qwen',
+          });
+          await transport.close();
+          expect(mockChildProcess.kill).toHaveBeenCalledWith('SIGTERM');
+
+          const waiting =
+            timing === 'waiting' ? transport.waitForExit() : undefined;
+          mockChildProcess.exitCode = code;
+          if (timing !== 'exit-before-close') {
+            mockChildProcess.emit('close', code, null);
+          }
+
+          await expect(
+            waiting ?? transport.waitForExit(),
+          ).resolves.toBeUndefined();
+          expect(transport.exitError).toBeNull();
+          if (timing === 'exit-before-close') {
+            mockChildProcess.emit('close', code, null);
+            expect(transport.exitError).toBeNull();
+          }
+        } finally {
+          Object.defineProperty(process, 'platform', originalPlatform);
+        }
+      },
+    );
+
+    it.each([
+      { signal: 'SIGABRT' as const, timing: 'waiting' },
+      { signal: 'SIGSEGV' as const, timing: 'exit-before-close' },
+      { signal: 'SIGKILL' as const, timing: 'after-close' },
+    ])(
+      'reports unrequested $signal after close with a $timing waiter',
+      async ({ signal, timing }) => {
+        const transport = new ProcessTransport({
+          pathToQwenExecutable: 'qwen',
+        });
+        await transport.close();
+        const waiting =
+          timing === 'waiting' ? transport.waitForExit() : undefined;
+        mockChildProcess.signalCode = signal;
+        if (timing !== 'exit-before-close') {
+          mockChildProcess.emit('close', null, signal);
+        }
+
+        await expect(waiting ?? transport.waitForExit()).rejects.toThrow(
+          `CLI process terminated by signal ${signal}`,
+        );
+        expect(transport.exitError?.message).toBe(
+          `CLI process terminated by signal ${signal}`,
+        );
+        if (timing === 'exit-before-close') {
+          mockChildProcess.emit('close', null, signal);
+        }
+      },
+    );
+
+    it.each([
+      { platform: 'linux', code: 130 },
+      { platform: 'linux', code: 143 },
+      { platform: 'win32', code: 1 },
+    ])(
+      'retains code $code already visible before close on $platform',
+      async ({ platform, code }) => {
+        const originalPlatform = Object.getOwnPropertyDescriptor(
+          process,
+          'platform',
+        )!;
+        Object.defineProperty(process, 'platform', { value: platform });
+        try {
+          const transport = new ProcessTransport({
+            pathToQwenExecutable: 'qwen',
+          });
+          mockChildProcess.exitCode = code;
+          await transport.close();
+          expect(mockChildProcess.kill).not.toHaveBeenCalled();
+          mockChildProcess.emit('close', code, null);
+          await expect(transport.waitForExit()).rejects.toThrow(
+            `CLI process exited with code ${code}`,
+          );
+        } finally {
+          Object.defineProperty(process, 'platform', originalPlatform);
+        }
+      },
+    );
+
+    it.each(['linux', 'darwin'])(
+      'keeps an unrelated exit code 1 after close on %s',
+      async (platform) => {
+        const originalPlatform = Object.getOwnPropertyDescriptor(
+          process,
+          'platform',
+        )!;
+        Object.defineProperty(process, 'platform', { value: platform });
+        try {
+          const transport = new ProcessTransport({
+            pathToQwenExecutable: 'qwen',
+          });
+          await transport.close();
+          mockChildProcess.exitCode = 1;
+          mockChildProcess.emit('close', 1, null);
+          await expect(transport.waitForExit()).rejects.toThrow(
+            'CLI process exited with code 1',
+          );
+        } finally {
+          Object.defineProperty(process, 'platform', originalPlatform);
+        }
+      },
+    );
+
+    it.each([
+      { code: 130, signal: null, message: 'CLI process exited with code 130' },
+      {
+        code: null,
+        signal: 'SIGTERM' as const,
+        message: 'CLI process terminated by signal SIGTERM',
+      },
+    ])(
+      'does not exempt a failed signal request: $message',
+      async ({ code, signal, message }) => {
+        vi.mocked(mockChildProcess.kill).mockReturnValue(false);
+        const transport = new ProcessTransport({
+          pathToQwenExecutable: 'qwen',
+        });
+        await transport.close();
+        mockChildProcess.exitCode = code;
+        mockChildProcess.signalCode = signal;
+        mockChildProcess.emit('close', code, signal);
+        await expect(transport.waitForExit()).rejects.toThrow(message);
+      },
+    );
+
+    it('does not claim a signal already sent by another caller', async () => {
+      const transport = new ProcessTransport({ pathToQwenExecutable: 'qwen' });
+      mockChildProcess.killed = true;
+      await transport.close();
+      expect(mockChildProcess.kill).not.toHaveBeenCalled();
+      mockChildProcess.signalCode = 'SIGTERM';
+      mockChildProcess.emit('close', null, 'SIGTERM');
+      await expect(transport.waitForExit()).rejects.toThrow(
+        'CLI process terminated by signal SIGTERM',
+      );
+    });
+
+    it('accepts its own successful SIGKILL escalation', async () => {
+      vi.useFakeTimers();
+      const transport = new ProcessTransport({ pathToQwenExecutable: 'qwen' });
+      await transport.close();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(mockChildProcess.kill).toHaveBeenCalledWith('SIGKILL');
+      mockChildProcess.signalCode = 'SIGKILL';
+      mockChildProcess.emit('close', null, 'SIGKILL');
+      await expect(transport.waitForExit()).resolves.toBeUndefined();
+      expect(transport.exitError).toBeNull();
+    });
+
+    it('accepts Windows termination when only the escalation succeeds', async () => {
+      const originalPlatform = Object.getOwnPropertyDescriptor(
+        process,
+        'platform',
+      )!;
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+      vi.useFakeTimers();
+      try {
+        vi.mocked(mockChildProcess.kill)
+          .mockReturnValueOnce(false)
+          .mockReturnValue(true);
+        const transport = new ProcessTransport({
+          pathToQwenExecutable: 'qwen',
+        });
+        await transport.close();
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(mockChildProcess.kill).toHaveBeenCalledWith('SIGKILL');
+        mockChildProcess.exitCode = 1;
+        mockChildProcess.emit('close', 1, null);
+        await expect(transport.waitForExit()).resolves.toBeUndefined();
+        expect(transport.exitError).toBeNull();
+      } finally {
+        Object.defineProperty(process, 'platform', originalPlatform);
+      }
+    });
+
+    it.each(['waiting', 'exit-before-close', 'after-close'])(
+      'completes an intentional signal shutdown with a %s waiter',
+      async (timing) => {
+        const transport = new ProcessTransport({
+          pathToQwenExecutable: 'qwen',
+        });
+        await transport.close();
+        expect(mockChildProcess.kill).toHaveBeenCalledWith('SIGTERM');
+
+        const waiting =
+          timing === 'waiting' ? transport.waitForExit() : undefined;
+        mockChildProcess.signalCode = 'SIGTERM';
+        if (timing !== 'exit-before-close') {
+          mockChildProcess.emit('close', null, 'SIGTERM');
+        }
+
+        await expect(
+          waiting ?? transport.waitForExit(),
+        ).resolves.toBeUndefined();
+        expect(transport.exitError).toBeNull();
+        if (timing === 'exit-before-close') {
+          mockChildProcess.emit('close', null, 'SIGTERM');
+          expect(transport.exitError).toBeNull();
+        }
+      },
+    );
+
+    it.each([false, true])(
+      'preserves cancellation before close delivery (transport closed: %s)',
+      async (closed) => {
+        const abortController = new AbortController();
+        const transport = new ProcessTransport({
+          pathToQwenExecutable: 'qwen',
+          abortController,
+        });
+        abortController.abort();
+        if (closed) await transport.close();
+        mockChildProcess.signalCode = 'SIGTERM';
+
+        await expect(transport.waitForExit()).rejects.toThrow(AbortError);
+        expect(transport.exitError).toBeInstanceOf(AbortError);
+        mockChildProcess.emit('close', null, 'SIGTERM');
+      },
+    );
+
+    it('reports a signal result before the close event is delivered', async () => {
+      const transport = new ProcessTransport({ pathToQwenExecutable: 'qwen' });
+      mockChildProcess.signalCode = 'SIGTERM';
+      expect(transport.exitError).toBeNull();
+
+      await expect(transport.waitForExit()).rejects.toThrow(
+        'CLI process terminated by signal SIGTERM',
+      );
+      mockChildProcess.emit('close', null, 'SIGTERM');
+    });
+
+    it.each([
+      { code: 1, signal: null, message: 'CLI process exited with code 1' },
+      {
+        code: null,
+        signal: 'SIGTERM' as const,
+        message: 'CLI process terminated by signal SIGTERM',
+      },
+    ])(
+      'retains an already visible failure when closing: $message',
+      async ({ code, signal, message }) => {
+        const transport = new ProcessTransport({
+          pathToQwenExecutable: 'qwen',
+        });
+        mockChildProcess.exitCode = code;
+        mockChildProcess.signalCode = signal;
+        await transport.close();
+
+        await expect(transport.waitForExit()).rejects.toThrow(message);
+        mockChildProcess.emit('close', code, signal);
+      },
+    );
+
+    it('still reports a nonzero exit after requesting shutdown', async () => {
+      const transport = new ProcessTransport({ pathToQwenExecutable: 'qwen' });
+      await transport.close();
+      mockChildProcess.exitCode = 2;
+      mockChildProcess.emit('close', 2, null);
+
+      await expect(transport.waitForExit()).rejects.toThrow(
+        'CLI process exited with code 2',
+      );
+    });
+
+    it('retains an already visible external signal for a pending waiter', async () => {
+      const transport = new ProcessTransport({ pathToQwenExecutable: 'qwen' });
+      const waiting = transport.waitForExit();
+      mockChildProcess.signalCode = 'SIGTERM';
+      await transport.close();
+      mockChildProcess.emit('close', null, 'SIGTERM');
+
+      await expect(waiting).rejects.toThrow(
+        'CLI process terminated by signal SIGTERM',
+      );
     });
   });
 
@@ -972,17 +1805,19 @@ describe('ProcessTransport', () => {
       });
       mockSpawn.mockReturnValue(mockChildProcess);
 
-      const processOnSpy = vi.spyOn(process, 'on');
+      const initialExitListeners = process.listeners('exit').length;
 
       const options: TransportOptions = {
         pathToQwenExecutable: 'qwen',
       };
 
-      new ProcessTransport(options);
+      const transport = new ProcessTransport(options);
 
-      expect(processOnSpy).toHaveBeenCalledWith('exit', expect.any(Function));
+      const finalExitListeners = process.listeners('exit').length;
+      expect(finalExitListeners).toBeGreaterThanOrEqual(initialExitListeners);
+      expect(finalExitListeners).toBeLessThanOrEqual(initialExitListeners + 1);
 
-      processOnSpy.mockRestore();
+      void transport.close();
     });
 
     it('should remove event listeners on close', async () => {
@@ -994,7 +1829,7 @@ describe('ProcessTransport', () => {
       });
       mockSpawn.mockReturnValue(mockChildProcess);
 
-      const processOffSpy = vi.spyOn(process, 'off');
+      const initialExitListeners = process.listeners('exit').length;
 
       const options: TransportOptions = {
         pathToQwenExecutable: 'qwen',
@@ -1004,9 +1839,41 @@ describe('ProcessTransport', () => {
 
       await transport.close();
 
-      expect(processOffSpy).toHaveBeenCalledWith('exit', expect.any(Function));
+      expect(process.listeners('exit').length).toBe(initialExitListeners);
+    });
 
-      processOffSpy.mockRestore();
+    it('should terminate all active child processes from the global exit handler', async () => {
+      mockPrepareSpawnInfo.mockReturnValue({
+        command: 'qwen',
+        args: [],
+        type: 'native',
+        originalInput: 'qwen',
+      });
+
+      const childA = createMockChildProcess();
+      const childB = createMockChildProcess();
+      mockSpawn.mockReturnValueOnce(childA).mockReturnValueOnce(childB);
+
+      const transportA = new ProcessTransport({
+        pathToQwenExecutable: 'qwen',
+      });
+      const transportB = new ProcessTransport({
+        pathToQwenExecutable: 'qwen',
+      });
+
+      (
+        ProcessTransport as unknown as {
+          globalProcessExitHandler: () => void;
+        }
+      ).globalProcessExitHandler();
+
+      expect(childA.kill).toHaveBeenCalledWith('SIGTERM');
+      expect(childA.kill).toHaveBeenCalledWith('SIGKILL');
+      expect(childB.kill).toHaveBeenCalledWith('SIGTERM');
+      expect(childB.kill).toHaveBeenCalledWith('SIGKILL');
+
+      await transportA.close();
+      await transportB.close();
     });
 
     it('should register abort listener', () => {

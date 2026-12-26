@@ -28,7 +28,7 @@ export const MAX_TOTAL_IMAGE_SIZE = 20 * 1024 * 1024;
 
 // ---------- Path escaping ----------
 
-export const SHELL_SPECIAL_CHARS = /[ \t()[\]{};|*?$`'"#&<>!~]/;
+export const SHELL_SPECIAL_CHARS = /[ \t()[\]{};|*?$`'"#&<>!~,]/;
 
 export function escapePath(filePath: string): string {
   let result = '';
@@ -59,35 +59,11 @@ export function unescapePath(filePath: string): string {
   );
 }
 
-// ---------- Supported image MIME types ----------
-// Inlined from @qwen-code/qwen-code-core to avoid pulling Node.js-only modules
-// into the browser webview bundle (esbuild marks core as external, but deep
-// sub-path imports like core/src/utils/... bypass the external filter and cause
-// "Dynamic require is not supported" at runtime).
-
-const SUPPORTED_IMAGE_MIME_TYPES: readonly string[] = [
-  'image/bmp',
-  'image/jpeg',
-  'image/jpg',
-  'image/png',
-  'image/tiff',
-  'image/webp',
-  'image/heic',
-];
-
-/**
- * Check whether a MIME type is supported for pasted-image processing.
- * @param mimeType - The MIME type string to validate
- * @returns `true` when the type is in the supported list
- */
-function isSupportedImageMimeType(mimeType: string): boolean {
-  return SUPPORTED_IMAGE_MIME_TYPES.includes(mimeType);
-}
-
 // ---------- Image format detection ----------
 
 const PASTED_IMAGE_MIME_TO_EXTENSION: Record<string, string> = {
   'image/bmp': '.bmp',
+  'image/gif': '.gif',
   'image/heic': '.heic',
   'image/jpeg': '.jpg',
   'image/jpg': '.jpg',
@@ -95,6 +71,11 @@ const PASTED_IMAGE_MIME_TO_EXTENSION: Record<string, string> = {
   'image/tiff': '.tiff',
   'image/webp': '.webp',
 };
+
+// Keep this list aligned with packages/core/src/utils/request-tokenizer/supportedImageFormats.ts.
+export const SUPPORTED_PASTED_IMAGE_MIME_TYPES = new Set(
+  Object.keys(PASTED_IMAGE_MIME_TO_EXTENSION),
+);
 
 const DISPLAYABLE_IMAGE_EXTENSION_TO_MIME: Record<string, string> = {
   '.bmp': 'image/bmp',
@@ -109,7 +90,7 @@ const DISPLAYABLE_IMAGE_EXTENSION_TO_MIME: Record<string, string> = {
 };
 
 export function isSupportedPastedImageMimeType(mimeType: string): boolean {
-  return isSupportedImageMimeType(mimeType);
+  return SUPPORTED_PASTED_IMAGE_MIME_TYPES.has(mimeType);
 }
 
 export function getImageExtensionForMimeType(mimeType: string): string {
@@ -130,6 +111,103 @@ export function getDisplayableImageMimeType(
 
 export function isDisplayableImagePath(filePath: string): boolean {
   return getDisplayableImageMimeType(filePath) !== undefined;
+}
+
+interface ParsedImageReference {
+  imagePath: string;
+  start: number;
+  end: number;
+}
+
+function normalizeWhitespace(value: string): string {
+  return value
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ ?\n ?/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export function splitMessageContentForImages(content: string): {
+  text: string;
+  imagePaths: string[];
+} {
+  if (!content) {
+    return { text: '', imagePaths: [] };
+  }
+
+  const imageReferences = parseImageReferences(content);
+  if (imageReferences.length === 0) {
+    return { text: content, imagePaths: [] };
+  }
+
+  let cleanedContent = '';
+  let lastIndex = 0;
+  for (const reference of imageReferences) {
+    cleanedContent += content.slice(lastIndex, reference.start);
+    lastIndex = reference.end;
+  }
+  cleanedContent += content.slice(lastIndex);
+
+  return {
+    text: normalizeWhitespace(cleanedContent),
+    imagePaths: imageReferences.map((reference) => reference.imagePath),
+  };
+}
+
+function parseImageReferences(content: string): ParsedImageReference[] {
+  const references: ParsedImageReference[] = [];
+  let currentIndex = 0;
+
+  while (currentIndex < content.length) {
+    let atIndex = -1;
+    let nextSearchIndex = currentIndex;
+    while (nextSearchIndex < content.length) {
+      if (
+        content[nextSearchIndex] === '@' &&
+        (nextSearchIndex === 0 || content[nextSearchIndex - 1] !== '\\')
+      ) {
+        atIndex = nextSearchIndex;
+        break;
+      }
+      nextSearchIndex += 1;
+    }
+
+    if (atIndex === -1) {
+      break;
+    }
+
+    let pathEndIndex = atIndex + 1;
+    let inEscape = false;
+    while (pathEndIndex < content.length) {
+      const char = content[pathEndIndex];
+      if (inEscape) {
+        inEscape = false;
+      } else if (char === '\\') {
+        inEscape = true;
+      } else if (/[,\s;!?()[\]{}]/.test(char)) {
+        break;
+      } else if (char === '.') {
+        const nextChar =
+          pathEndIndex + 1 < content.length ? content[pathEndIndex + 1] : '';
+        if (nextChar === '' || /\s/.test(nextChar)) {
+          break;
+        }
+      }
+      pathEndIndex += 1;
+    }
+
+    const rawReference = content.slice(atIndex, pathEndIndex);
+    const unescapedReference = unescapePath(rawReference);
+    const imagePath = unescapedReference.startsWith('@')
+      ? unescapedReference.slice(1)
+      : unescapedReference;
+    if (isDisplayableImagePath(imagePath)) {
+      references.push({ imagePath, start: atIndex, end: pathEndIndex });
+    }
+    currentIndex = pathEndIndex;
+  }
+
+  return references;
 }
 
 // ---------- Attachment validation ----------

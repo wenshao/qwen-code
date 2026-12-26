@@ -8,15 +8,23 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { ToolInvocation, ToolResult } from './tools.js';
 import { BaseDeclarativeTool, BaseToolInvocation, Kind } from './tools.js';
-import { makeRelative, shortenPath } from '../utils/paths.js';
-import { isSubpaths, isSubpath } from '../utils/paths.js';
+import {
+  makeRelative,
+  shortenPath,
+  unescapePath,
+  isSubpaths,
+  isSubpath,
+} from '../utils/paths.js';
 import type { Config } from '../config/config.js';
 import type { PermissionDecision } from '../permissions/types.js';
-import { DEFAULT_FILE_FILTERING_OPTIONS } from '../config/constants.js';
+import { DEFAULT_FILE_FILTERING_OPTIONS } from '../utils/file-filtering-options.js';
 import { ToolErrorType } from './tool-error.js';
 import { ToolDisplayNames, ToolNames } from './tool-names.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
 import { Storage } from '../config/storage.js';
+import { getMemoryBaseDir } from '../memory/paths.js';
+import { raceWithAbort } from '../utils/race-with-abort.js';
+import { getCurrentToolCallSource } from '../code-mode/tool-call-runtime.js';
 
 const debugLogger = createDebugLogger('LS');
 
@@ -37,7 +45,7 @@ export interface LSToolParams {
   ignore?: string[];
 
   /**
-   * Whether to respect .gitignore and .qwenignore patterns (optional, defaults to true)
+   * Whether to respect .gitignore and Qwen/agent ignore patterns (optional, defaults to true)
    */
   file_filtering_options?: {
     respect_git_ignore?: boolean;
@@ -132,7 +140,8 @@ class LSToolInvocation extends BaseToolInvocation<LSToolParams, ToolResult> {
     if (
       workspaceContext.isPathWithinWorkspace(dirPath) ||
       isSubpaths(userSkillsDirs, dirPath) ||
-      isSubpath(userExtensionsDir, dirPath)
+      isSubpath(userExtensionsDir, dirPath) ||
+      isSubpath(getMemoryBaseDir(), dirPath)
     ) {
       return 'allow';
     }
@@ -160,9 +169,14 @@ class LSToolInvocation extends BaseToolInvocation<LSToolParams, ToolResult> {
    * Executes the LS operation with the given parameters
    * @returns Result of the LS operation
    */
-  async execute(_signal: AbortSignal): Promise<ToolResult> {
+  execute(signal: AbortSignal): Promise<ToolResult> {
+    return raceWithAbort(signal, () => this.listDirectory(signal));
+  }
+
+  private async listDirectory(signal: AbortSignal): Promise<ToolResult> {
     try {
       const stats = await fs.stat(this.params.path);
+      signal.throwIfAborted();
       if (!stats) {
         // fs.statSync throws on non-existence, so this check might be redundant
         // but keeping for clarity. Error message adjusted.
@@ -181,11 +195,14 @@ class LSToolInvocation extends BaseToolInvocation<LSToolParams, ToolResult> {
       }
 
       const files = await fs.readdir(this.params.path);
+      signal.throwIfAborted();
+      const codeMode = getCurrentToolCallSource()?.kind === 'code_mode';
       if (files.length === 0) {
         // Changed error message to be more neutral for LLM
         return {
           llmContent: `Directory ${this.params.path} is empty.`,
           returnDisplay: `Directory is empty.`,
+          ...(codeMode && { codeModeData: { entries: [], truncated: false } }),
         };
       }
 
@@ -210,6 +227,7 @@ class LSToolInvocation extends BaseToolInvocation<LSToolParams, ToolResult> {
         });
 
       const entries = [];
+      let skippedEntry = false;
       for (const relativePath of filteredPaths) {
         const fullPath = path.resolve(this.config.getTargetDir(), relativePath);
 
@@ -230,7 +248,9 @@ class LSToolInvocation extends BaseToolInvocation<LSToolParams, ToolResult> {
         } catch (error) {
           // Log error internally but don't fail the whole listing
           debugLogger.warn(`Error accessing ${fullPath}: ${error}`);
+          skippedEntry = true;
         }
+        signal.throwIfAborted();
       }
 
       // Sort entries (directories first, then alphabetically)
@@ -283,8 +303,18 @@ class LSToolInvocation extends BaseToolInvocation<LSToolParams, ToolResult> {
       return {
         llmContent: resultMessage,
         returnDisplay: displayMessage,
+        ...(codeMode && {
+          codeModeData: {
+            entries: entriesToShow.map(({ name, isDirectory }) => ({
+              name,
+              isDirectory,
+            })),
+            truncated: truncated || skippedEntry,
+          },
+        }),
       };
     } catch (error) {
+      signal.throwIfAborted();
       const errorMsg = `Error listing directory: ${error instanceof Error ? error.message : String(error)}`;
       return this.errorResult(
         errorMsg,
@@ -300,6 +330,7 @@ class LSToolInvocation extends BaseToolInvocation<LSToolParams, ToolResult> {
  */
 export class LSTool extends BaseDeclarativeTool<LSToolParams, ToolResult> {
   static readonly Name = ToolNames.LS;
+  override readonly codeModeResultKind = 'entries';
 
   constructor(private config: Config) {
     super(
@@ -323,7 +354,7 @@ export class LSTool extends BaseDeclarativeTool<LSToolParams, ToolResult> {
           },
           file_filtering_options: {
             description:
-              'Optional: Whether to respect ignore patterns from .gitignore or .qwenignore',
+              'Optional: Whether to respect ignore patterns from .gitignore, .qwenignore, and configured custom Qwen ignore files',
             type: 'object',
             properties: {
               respect_git_ignore: {
@@ -333,7 +364,7 @@ export class LSTool extends BaseDeclarativeTool<LSToolParams, ToolResult> {
               },
               respect_qwen_ignore: {
                 description:
-                  'Optional: Whether to respect .qwenignore patterns when listing files. Defaults to true.',
+                  'Optional: Whether to respect .qwenignore and configured custom Qwen ignore file patterns when listing files. Defaults to true.',
                 type: 'boolean',
               },
             },
@@ -353,6 +384,8 @@ export class LSTool extends BaseDeclarativeTool<LSToolParams, ToolResult> {
   protected override validateToolParamValues(
     params: LSToolParams,
   ): string | null {
+    params.path = unescapePath(params.path.trim());
+
     if (!path.isAbsolute(params.path)) {
       return `Path must be absolute: ${params.path}`;
     }

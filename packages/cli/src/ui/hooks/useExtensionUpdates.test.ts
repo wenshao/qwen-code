@@ -3,6 +3,7 @@
  * Copyright 2025 Google LLC
  * SPDX-License-Identifier: Apache-2.0
  */
+// @vitest-environment jsdom
 
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
@@ -15,13 +16,13 @@ import {
   useConfirmUpdateRequests,
   usePluginChoiceRequests,
 } from './useExtensionUpdates.js';
-import {
-  QWEN_DIR,
-  type ExtensionManager,
-  type Extension,
-  type ExtensionUpdateInfo,
-  ExtensionUpdateState,
+import type {
+  ExtensionManager,
+  Extension,
+  ExtensionUpdateInfo,
 } from '@qwen-code/qwen-code-core';
+import { ExtensionUpdateState } from '@qwen-code/qwen-code-core/extension/extensionManager.js';
+import { QWEN_DIR } from '@qwen-code/qwen-code-core/utils/paths.js';
 import { renderHook, waitFor, act } from '@testing-library/react';
 import { MessageType } from '../types.js';
 
@@ -145,6 +146,92 @@ describe('useConfirmUpdateRequests', () => {
       'Prompt 2',
     );
     expect(onConfirm1).toHaveBeenCalledWith(false);
+  });
+});
+
+describe('owned confirmation lifetime', () => {
+  it('aborts only A and ignores its late answers while B remains usable', () => {
+    const { result } = renderHook(() => useConfirmUpdateRequests());
+    const controller = new AbortController();
+    const a = vi.fn();
+    const b = vi.fn();
+    act(() => {
+      result.current.addConfirmUpdateExtensionRequest({
+        prompt: 'A',
+        signal: controller.signal,
+        onConfirm: a,
+      });
+      result.current.addConfirmUpdateExtensionRequest({
+        prompt: 'B',
+        onConfirm: b,
+      });
+    });
+    const lateA = result.current.confirmUpdateExtensionRequests[0].onConfirm;
+    act(() => controller.abort());
+    expect(a.mock.calls).toEqual([[false]]);
+    expect(
+      result.current.confirmUpdateExtensionRequests.map((r) => r.prompt),
+    ).toEqual(['B']);
+    act(() => {
+      lateA(true);
+      lateA(false);
+    });
+    expect(a.mock.calls).toEqual([[false]]);
+    expect(b).not.toHaveBeenCalled();
+    act(() => result.current.confirmUpdateExtensionRequests[0].onConfirm(true));
+    expect(b.mock.calls).toEqual([[true]]);
+  });
+
+  it.each(['rerender', 'late yes'] as const)(
+    'rejects current loss through %s',
+    (mode) => {
+      let current = true;
+      const onConfirm = vi.fn();
+      const { result, rerender } = renderHook(() => useConfirmUpdateRequests());
+      act(() =>
+        result.current.addConfirmUpdateExtensionRequest({
+          prompt: 'A',
+          isCurrent: () => current,
+          onConfirm,
+        }),
+      );
+      const late = result.current.confirmUpdateExtensionRequests[0].onConfirm;
+      current = false;
+      if (mode === 'rerender') rerender();
+      act(() => late(true));
+      expect(onConfirm.mock.calls).toEqual([[false]]);
+      expect(result.current.confirmUpdateExtensionRequests).toHaveLength(0);
+    },
+  );
+
+  it('rejects pre-aborted requests and settles owned pending requests on unmount', () => {
+    const dead = new AbortController();
+    dead.abort();
+    const pending = new AbortController();
+    const denied = vi.fn();
+    const abandoned = vi.fn();
+    const { result, unmount } = renderHook(() => useConfirmUpdateRequests());
+    act(() => {
+      result.current.addConfirmUpdateExtensionRequest({
+        prompt: 'dead',
+        signal: dead.signal,
+        onConfirm: denied,
+      });
+      result.current.addConfirmUpdateExtensionRequest({
+        prompt: 'pending',
+        signal: pending.signal,
+        onConfirm: abandoned,
+      });
+    });
+    expect(denied.mock.calls).toEqual([[false]]);
+    expect(
+      result.current.confirmUpdateExtensionRequests.map((r) => r.prompt),
+    ).toEqual(['pending']);
+    const late = result.current.confirmUpdateExtensionRequests[0].onConfirm;
+    unmount();
+    pending.abort();
+    late(true);
+    expect(abandoned.mock.calls).toEqual([[false]]);
   });
 });
 
@@ -362,6 +449,49 @@ describe('useExtensionUpdates', () => {
     );
   });
 
+  it('should surface automatic update warnings', async () => {
+    const extension = createMockExtension({
+      name: 'test-extension',
+      installMetadata: {
+        type: 'git',
+        source: 'https://some.git/repo',
+        autoUpdate: true,
+      },
+    });
+    const addItem = vi.fn();
+    const extensionManager = createMockExtensionManager(
+      [extension],
+      async (callback) => {
+        callback('test-extension', ExtensionUpdateState.UPDATE_AVAILABLE);
+      },
+      {
+        originalVersion: '1.0.0',
+        updatedVersion: '1.1.0',
+        name: 'test-extension',
+        warnings: [
+          {
+            code: 'extension_settings_legacy_sync_failed',
+            error: 'keychain unavailable',
+          },
+        ],
+      },
+    );
+
+    renderHook(() =>
+      useExtensionUpdates(extensionManager, addItem, tempHomeDir),
+    );
+
+    await waitFor(() => {
+      expect(addItem).toHaveBeenCalledWith(
+        {
+          type: MessageType.WARNING,
+          text: 'Extension "test-extension" updated with warnings: extension_settings_legacy_sync_failed: keychain unavailable.',
+        },
+        expect.any(Number),
+      );
+    });
+  });
+
   it('should batch update notifications for multiple extensions', async () => {
     const extension1 = createMockExtension({
       id: 'test-extension-1-id',
@@ -435,6 +565,73 @@ describe('useExtensionUpdates', () => {
           {
             type: MessageType.INFO,
             text: 'Extension "test-extension-2" successfully updated: 2.0.0 → 2.1.0.',
+          },
+          expect.any(Number),
+        );
+      },
+      { timeout: 4000 },
+    );
+  });
+
+  it('auto-updates a shadowed global primary via getExtensionsForUpdate instead of the workspace slot', async () => {
+    const primary = createMockExtension({
+      id: 'primary-id',
+      name: 'demo',
+      version: '1.0.0',
+      installMetadata: {
+        type: 'git',
+        source: 'https://some.git/demo',
+        autoUpdate: true,
+      },
+    });
+    const workspaceSlot = createMockExtension({
+      id: 'slot-id',
+      name: 'demo',
+      version: '2.0.0',
+      versionSlot: '2.0.0-aaaaaaaa',
+      installMetadata: {
+        type: 'git',
+        source: 'https://some.git/demo',
+        autoUpdate: false,
+      },
+    });
+    const addItem = vi.fn();
+    const updateExtension = vi.fn(async () => ({
+      originalVersion: '1.0.0',
+      updatedVersion: '1.1.0',
+      name: 'demo',
+    }));
+    const extensionManager = {
+      getLoadedExtensions: vi.fn(() => [workspaceSlot]),
+      getExtensionsForUpdate: vi.fn(() => [primary]),
+      checkForAllExtensionUpdates: vi.fn(
+        async (
+          callback: (
+            extensionName: string,
+            state: ExtensionUpdateState,
+          ) => void,
+        ) => {
+          callback('demo', ExtensionUpdateState.UPDATE_AVAILABLE);
+        },
+      ),
+      updateExtension,
+    } as unknown as ExtensionManager;
+
+    renderHook(() =>
+      useExtensionUpdates(extensionManager, addItem, tempHomeDir),
+    );
+
+    await waitFor(
+      () => {
+        expect(updateExtension).toHaveBeenCalledWith(
+          primary,
+          ExtensionUpdateState.UPDATE_AVAILABLE,
+          expect.any(Function),
+        );
+        expect(addItem).toHaveBeenCalledWith(
+          {
+            type: MessageType.INFO,
+            text: 'Extension "demo" successfully updated: 1.0.0 → 1.1.0.',
           },
           expect.any(Number),
         );

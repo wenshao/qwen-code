@@ -4,12 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { EventEmitter } from 'node:events';
-
-export enum AppEvent {
-  OpenDebugConsole = 'open-debug-console',
-  LogError = 'log-error',
-  OauthDisplayMessage = 'oauth-display-message',
-}
-
-export const appEvents = new EventEmitter();
+// Moved to the serve package (#19476); the old path keeps working for its
+// importers. Mock the module at its new path.
+export * from '@qwen-code/serve/support/utils/events.js';

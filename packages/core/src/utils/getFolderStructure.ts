@@ -9,9 +9,15 @@ import type { Dirent } from 'node:fs';
 import * as path from 'node:path';
 import { getErrorMessage, isNodeError } from './errors.js';
 import type { FileDiscoveryService } from '../services/fileDiscoveryService.js';
-import type { FileFilteringOptions } from '../config/constants.js';
-import { DEFAULT_FILE_FILTERING_OPTIONS } from '../config/constants.js';
+import type { FileFilteringOptions } from './file-filtering-options.js';
+import { DEFAULT_FILE_FILTERING_OPTIONS } from './file-filtering-options.js';
 import { createDebugLogger } from './debugLogger.js';
+import type { PermissionManager } from '../permissions/permission-manager.js';
+import type { ToolNames } from '../tools/tool-names.js';
+
+// Keep utils/ free of runtime upward imports from tools/ while staying type-checked against ToolNames.
+const READ_FILE_TOOL_NAME: (typeof ToolNames)['READ_FILE'] = 'read_file';
+const LIST_DIRECTORY_TOOL_NAME: (typeof ToolNames)['LS'] = 'list_directory';
 
 const debugLogger = createDebugLogger('FOLDER_STRUCTURE');
 
@@ -33,15 +39,48 @@ interface FolderStructureOptions {
   fileService?: FileDiscoveryService;
   /** File filtering ignore options. */
   fileFilteringOptions?: FileFilteringOptions;
+  /** Optional permission manager used to omit Read/LS-denied files and subtrees. */
+  permissionManager?: Pick<PermissionManager, 'evaluate'>;
 }
 // Define a type for the merged options where fileIncludePattern remains optional
 type MergedFolderStructureOptions = Required<
-  Omit<FolderStructureOptions, 'fileIncludePattern' | 'fileService'>
+  Omit<
+    FolderStructureOptions,
+    'fileIncludePattern' | 'fileService' | 'permissionManager'
+  >
 > & {
   fileIncludePattern?: RegExp;
   fileService?: FileDiscoveryService;
   fileFilteringOptions?: FileFilteringOptions;
+  permissionManager?: Pick<PermissionManager, 'evaluate'>;
 };
+
+async function isFolderEntryReadDenied(
+  permissionManager: Pick<PermissionManager, 'evaluate'> | undefined,
+  targetPath: string,
+  isDirectory: boolean,
+): Promise<boolean> {
+  if (!permissionManager) return false;
+  const toolName = isDirectory ? LIST_DIRECTORY_TOOL_NAME : READ_FILE_TOOL_NAME;
+  if (
+    (await permissionManager.evaluate({ toolName, filePath: targetPath })) ===
+    'deny'
+  ) {
+    return true;
+  }
+  // Content globs such as `Read(dir/**)` do not match the directory path token itself;
+  // probe a synthetic child path so denied subtrees are skipped before traversal.
+  if (
+    isDirectory &&
+    (await permissionManager.evaluate({
+      toolName: READ_FILE_TOOL_NAME,
+      filePath: path.join(targetPath, '__dir_probe__'),
+    })) === 'deny'
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /** Represents the full, unfiltered information about a folder and its contents. */
 interface FullFolderInfo {
@@ -53,7 +92,12 @@ interface FullFolderInfo {
   totalFiles: number; // Number of files included from this folder during BFS scan
   isIgnored?: boolean; // Flag to easily identify ignored folders later
   hasMoreFiles?: boolean; // Indicates if files were truncated for this specific folder
-  hasMoreSubfolders?: boolean; // Indicates if subfolders were truncated for this specific folder
+  // True when this folder's subfolders were truncated, OR when the item budget
+  // ran out before the folder was read at all. Both render as a trailing `...`,
+  // which is the point: an unread folder must not be indistinguishable from one
+  // that was read and found empty. Any new consumer has to cover the second
+  // case too — gating on `subFolders.length > 0` drops it silently.
+  hasMoreSubfolders?: boolean;
 }
 
 // --- Interfaces ---
@@ -90,10 +134,27 @@ async function readFullStructure(
     }
     processedPaths.add(currentPath);
 
+    if (
+      await isFolderEntryReadDenied(
+        options.permissionManager,
+        currentPath,
+        true,
+      )
+    ) {
+      continue;
+    }
+
     if (currentItemCount >= options.maxItems) {
-      // If the root itself caused us to exceed, we can't really show anything.
-      // Otherwise, this folder won't be processed further.
-      // The parent that queued this would have set its own hasMoreSubfolders flag.
+      // The budget ran out before this folder's own contents could be read.
+      // It was already added to its parent, so without a marker it renders as
+      // a bare leaf and reads as an empty directory. The parent's
+      // hasMoreSubfolders flag says nothing about it either -- that flag means
+      // "I could not add every subfolder", and this one was added.
+      //
+      // Only one flag is set: formatStructure emits an indicator per flag, and
+      // hasMoreSubfolders alone produces the single trailing `...` that says
+      // the contents are unexplored, whether they are files or folders.
+      folderInfo.hasMoreSubfolders = true;
       continue;
     }
 
@@ -142,6 +203,15 @@ async function readFullStructure(
           }
         }
         if (
+          await isFolderEntryReadDenied(
+            options.permissionManager,
+            filePath,
+            false,
+          )
+        ) {
+          continue;
+        }
+        if (
           !options.fileIncludePattern ||
           options.fileIncludePattern.test(fileName)
         ) {
@@ -169,6 +239,16 @@ async function readFullStructure(
 
         const subFolderName = entry.name;
         const subFolderPath = path.join(currentPath, subFolderName);
+
+        if (
+          await isFolderEntryReadDenied(
+            options.permissionManager,
+            subFolderPath,
+            true,
+          )
+        ) {
+          continue;
+        }
 
         let isIgnored = false;
         if (options.fileService) {
@@ -218,10 +298,11 @@ async function readFullStructure(
 }
 
 /**
- * Reads the directory structure using BFS, respecting maxItems.
+ * Formats a folder structure tree node into indented text lines.
  * @param node The current node in the reduced structure.
- * @param indent The current indentation string.
- * @param isLast Sibling indicator.
+ * @param currentIndent The current indentation string.
+ * @param isLastChildOfParent Sibling indicator.
+ * @param isProcessingRootNode Whether this is the root node of the structure.
  * @param builder Array to build the string lines.
  */
 function formatStructure(
@@ -309,6 +390,7 @@ export async function getFolderStructure(
     fileService: options?.fileService,
     fileFilteringOptions:
       options?.fileFilteringOptions ?? DEFAULT_FILE_FILTERING_OPTIONS,
+    permissionManager: options?.permissionManager,
   };
 
   try {

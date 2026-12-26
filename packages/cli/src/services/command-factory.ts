@@ -10,9 +10,11 @@
  */
 
 import path from 'node:path';
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import { t } from '../i18n/index.js';
 import type {
   CommandContext,
+  CommandSource,
   SlashCommand,
   SlashCommandActionReturn,
 } from '../ui/commands/types.js';
@@ -32,10 +34,14 @@ import {
   ShellProcessor,
 } from './prompt-processors/shellProcessor.js';
 import { AtFileProcessor } from './prompt-processors/atFileProcessor.js';
+import { extensionOwnerLabel } from './commandMetadata.js';
 
 export interface CommandDefinition {
   prompt: string;
   description?: string;
+  argumentHint?: string;
+  whenToUse?: string;
+  disableModelInvocation?: boolean;
 }
 
 const debugLogger = createDebugLogger('COMMAND_FACTORY');
@@ -109,8 +115,25 @@ export function createSlashCommandFromDefinition(
   return {
     name: baseCommandName,
     description,
+    modelDescription: description,
     kind: CommandKind.FILE,
     extensionName,
+    source: (extensionName
+      ? 'plugin-command'
+      : 'skill-dir-command') as CommandSource,
+    // `extensionName` reaches the factory already resolved to
+    // `displayName ?? name` by `FileCommandLoader.getCommandDirectories`, so
+    // the id/display chain runs once per extension, not once per surface. The
+    // label format still comes from the single home the skill surfaces use.
+    sourceLabel: extensionName
+      ? extensionOwnerLabel({ name: extensionName })
+      : t('Custom'),
+    sourceDetail: extensionName ? 'extension' : 'custom',
+    modelInvocable: definition.disableModelInvocation
+      ? false
+      : !extensionName || !!(definition.description || definition.whenToUse),
+    argumentHint: definition.argumentHint,
+    whenToUse: definition.whenToUse,
     action: async (
       context: CommandContext,
       _args: string,

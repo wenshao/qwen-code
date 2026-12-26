@@ -11,12 +11,11 @@ import toml from '@iarna/toml';
 import { glob } from 'glob';
 import { z } from 'zod';
 import type { Config } from '@qwen-code/qwen-code-core';
-import {
-  createDebugLogger,
-  EXTENSIONS_CONFIG_FILENAME,
-  Storage,
-} from '@qwen-code/qwen-code-core';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
+import { EXTENSIONS_CONFIG_FILENAME } from '@qwen-code/qwen-code-core/extension/variables.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
 import type { ICommandLoader } from './types.js';
+import { stripUtf8Bom } from '../config/execution-sandbox-settings.js';
 import {
   parseMarkdownCommand,
   MarkdownCommandDefSchema,
@@ -40,8 +39,10 @@ const debugLogger = createDebugLogger('FILE_COMMAND_LOADER');
  */
 const TomlCommandDefSchema = z.object({
   prompt: z.string({
-    required_error: "The 'prompt' field is required.",
-    invalid_type_error: "The 'prompt' field must be a string.",
+    error: (issue) =>
+      issue.input === undefined
+        ? "The 'prompt' field is required."
+        : "The 'prompt' field must be a string.",
   }),
   description: z.string().optional(),
 });
@@ -79,6 +80,11 @@ export class FileCommandLoader implements ICommandLoader {
    * @returns A promise that resolves to an array of all loaded SlashCommands.
    */
   async loadCommands(signal: AbortSignal): Promise<SlashCommand[]> {
+    if (this.config?.getBareMode?.()) {
+      debugLogger.debug('Bare mode enabled, skipping auto-discovered commands');
+      return [];
+    }
+
     const allCommands: SlashCommand[] = [];
     const globOptions = {
       nodir: true,
@@ -166,7 +172,12 @@ export class FileCommandLoader implements ICommandLoader {
     if (this.config) {
       const activeExtensions = this.config
         .getExtensions()
-        .filter((ext) => ext.isActive)
+        .filter(
+          (ext) =>
+            ext.isActive &&
+            ext.format !== 'agent-plugins-v1' &&
+            ext.installMetadata?.originSource !== 'AgentPlugins',
+        )
         .sort((a, b) => a.name.localeCompare(b.name)); // Sort alphabetically for deterministic loading
 
       // Collect command directories from each extension
@@ -177,7 +188,7 @@ export class FileCommandLoader implements ICommandLoader {
         for (const cmdPath of commandsPaths) {
           dirs.push({
             path: cmdPath,
-            extensionName: ext.name,
+            extensionName: ext.displayName ?? ext.name,
           });
         }
       }
@@ -199,7 +210,7 @@ export class FileCommandLoader implements ICommandLoader {
       const configPath = path.join(ext.path, EXTENSIONS_CONFIG_FILENAME);
       if (fsSync.existsSync(configPath)) {
         const configContent = fsSync.readFileSync(configPath, 'utf-8');
-        const config = JSON.parse(configContent);
+        const config = JSON.parse(stripUtf8Bom(configContent));
 
         if (config.commands) {
           const commandsArray = Array.isArray(config.commands)
@@ -264,7 +275,8 @@ export class FileCommandLoader implements ICommandLoader {
 
     let parsed: unknown;
     try {
-      parsed = toml.parse(fileContent);
+      // Markdown commands already ignore a leading BOM; do the same here.
+      parsed = toml.parse(stripUtf8Bom(fileContent));
     } catch (error: unknown) {
       debugLogger.error(
         `[FileCommandLoader] Failed to parse TOML file ${filePath}:`,
@@ -349,6 +361,10 @@ export class FileCommandLoader implements ICommandLoader {
         typeof validDef.frontmatter.description === 'string'
           ? validDef.frontmatter.description
           : undefined,
+      whenToUse: validDef.frontmatter?.when_to_use,
+      argumentHint: validDef.frontmatter?.['argument-hint'],
+      disableModelInvocation:
+        validDef.frontmatter?.['disable-model-invocation'],
     };
 
     // Use factory to create command

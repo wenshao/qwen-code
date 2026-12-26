@@ -5,21 +5,37 @@
  */
 
 import type React from 'react';
+import {
+  buildToolSummary,
+  getActiveToolHint,
+} from '../../utils/tool-group-summary.js';
+export {
+  buildToolSummary,
+  isCollapsibleTool,
+} from '../../utils/tool-group-summary.js';
 import { Box, Text } from 'ink';
+import stringWidth from 'string-width';
 import type { IndividualToolCallDisplay } from '../../types.js';
 import { ToolCallStatus } from '../../types.js';
-import { SHELL_COMMAND_NAME, SHELL_NAME } from '../../constants.js';
+import type { AnsiOutputDisplay } from '@qwen-code/qwen-code-core';
+import {
+  STATUS_INDICATOR_WIDTH,
+  ToolStatusIndicator,
+} from '../shared/ToolStatusIndicator.js';
+import { ToolElapsedTime } from '../shared/ToolElapsedTime.js';
+import { formatDuration } from '../../utils/formatters.js';
 import { theme } from '../../semantic-colors.js';
-import { t } from '../../../i18n/index.js';
-import { ToolStatusIndicator } from '../shared/ToolStatusIndicator.js';
 
 interface CompactToolGroupDisplayProps {
   toolCalls: IndividualToolCallDisplay[];
   contentWidth: number;
 }
 
+const ELAPSED_TIME_MARGIN_LEFT = 1;
+const EXECUTING_ELAPSED_TIME_RESERVED_LABEL = '99h 59m 59s';
+
 // Priority: Confirming > Executing > Error > Canceled > Pending > Success
-function getOverallStatus(
+export function getOverallStatus(
   toolCalls: IndividualToolCallDisplay[],
 ): ToolCallStatus {
   if (toolCalls.some((t) => t.status === ToolCallStatus.Confirming))
@@ -46,6 +62,53 @@ function getActiveTool(
   );
 }
 
+function getShellTimeoutMs(
+  tool: IndividualToolCallDisplay,
+): number | undefined {
+  const display = tool.resultDisplay;
+  if (
+    typeof display === 'object' &&
+    display !== null &&
+    'ansiOutput' in display
+  ) {
+    return (display as AnsiOutputDisplay).timeoutMs;
+  }
+  return undefined;
+}
+
+function isToolGroupActive(status: ToolCallStatus): boolean {
+  return (
+    status === ToolCallStatus.Executing ||
+    status === ToolCallStatus.Pending ||
+    status === ToolCallStatus.Confirming
+  );
+}
+
+function getElapsedTimeReservedWidth(
+  tool: IndividualToolCallDisplay,
+  status: ToolCallStatus,
+): number {
+  if (status !== ToolCallStatus.Executing) return 0;
+
+  const timeoutMs = getShellTimeoutMs(tool);
+  let label = EXECUTING_ELAPSED_TIME_RESERVED_LABEL;
+  if (timeoutMs != null && timeoutMs > 0) {
+    const timeout = formatDuration(timeoutMs, {
+      hideTrailingZeros: true,
+    });
+    label = `(${EXECUTING_ELAPSED_TIME_RESERVED_LABEL} · timeout ${timeout})`;
+  }
+
+  return ELAPSED_TIME_MARGIN_LEFT + stringWidth(label);
+}
+
+export function estimateCompactToolGroupHeight(
+  toolCalls: IndividualToolCallDisplay[],
+  _contentWidth: number,
+): number {
+  return toolCalls.length === 0 ? 0 : 1;
+}
+
 export const CompactToolGroupDisplay: React.FC<
   CompactToolGroupDisplayProps
 > = ({ toolCalls, contentWidth }) => {
@@ -53,56 +116,60 @@ export const CompactToolGroupDisplay: React.FC<
 
   const overallStatus = getOverallStatus(toolCalls);
   const activeTool = getActiveTool(toolCalls);
-
-  const isShellCommand = toolCalls.some(
-    (t) => t.name === SHELL_COMMAND_NAME || t.name === SHELL_NAME,
+  const isActive = isToolGroupActive(overallStatus);
+  const hint = getActiveToolHint(toolCalls);
+  const timerWidth = Math.min(
+    getElapsedTimeReservedWidth(activeTool, overallStatus),
+    Math.max(0, contentWidth - STATUS_INDICATOR_WIDTH - 12),
   );
-  const hasPending = !toolCalls.every(
-    (t) => t.status === ToolCallStatus.Success,
-  );
-
-  const borderColor = isShellCommand
-    ? theme.ui.symbol
-    : hasPending
-      ? theme.status.warning
-      : theme.border.default;
-
-  // Take only the first line of description to prevent multi-line shell scripts
-  // from expanding the compact view (wrap="truncate-end" only handles width overflow,
-  // not literal \n characters in the content)
-  const activeToolDescription = activeTool.description
-    ? activeTool.description.split('\n')[0]
-    : '';
 
   return (
-    <Box
-      flexDirection="column"
-      borderStyle="round"
-      width={contentWidth}
-      borderDimColor={hasPending}
-      borderColor={borderColor}
-      gap={0}
-    >
-      {/* Status line: icon + tool name + description */}
-      <Box flexDirection="row">
-        <ToolStatusIndicator status={overallStatus} name={activeTool.name} />
-        <Box flexGrow={1}>
-          <Text wrap="truncate-end">
-            <Text bold>{activeTool.name}</Text>
-            {activeToolDescription ? (
-              <Text color={theme.text.secondary}>
-                {'  '}
-                {activeToolDescription}
-              </Text>
-            ) : null}
-          </Text>
-        </Box>
+    <Box flexDirection="row" width={contentWidth} height={1}>
+      <ToolStatusIndicator status={overallStatus} name={activeTool.name} />
+      <Box flexGrow={1} minWidth={0}>
+        <Text
+          wrap="truncate-end"
+          color={isActive ? theme.text.primary : theme.text.secondary}
+        >
+          {buildToolSummary(toolCalls, isActive)}
+          {isActive && <Text key="ellipsis">…</Text>}
+          {hint && (
+            <Text color={theme.text.secondary}>
+              {' · '}
+              {hint}
+            </Text>
+          )}
+        </Text>
       </Box>
-
-      {/* Hint line */}
-      <Text color={theme.text.secondary}>
-        {t('Press Ctrl+O to show full tool output')}
-      </Text>
+      {timerWidth > 0 && (
+        <Box
+          width={timerWidth}
+          flexShrink={0}
+          justifyContent="flex-end"
+          overflow="hidden"
+        >
+          <ToolElapsedTime
+            status={overallStatus}
+            executionStartTime={activeTool.executionStartTime}
+            timeoutMs={getShellTimeoutMs(activeTool)}
+          />
+        </Box>
+      )}
     </Box>
   );
 };
+
+export const CompactToolCallList: React.FC<CompactToolGroupDisplayProps> = ({
+  toolCalls,
+  contentWidth,
+}) => (
+  <Box flexDirection="column" width={contentWidth}>
+    {toolCalls.map((tool) => (
+      <CompactToolGroupDisplay
+        key={tool.callId}
+        toolCalls={[tool]}
+        contentWidth={contentWidth}
+      />
+    ))}
+  </Box>
+);

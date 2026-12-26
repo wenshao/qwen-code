@@ -5,11 +5,112 @@
  */
 
 import type { HookRegistry, HookRegistryEntry } from './hookRegistry.js';
-import type { HookExecutionPlan } from './types.js';
+import path from 'node:path';
+import type { HookExecutionOwner } from './hook-execution-context.js';
+import type { HookExecutionPlan, HookPhase } from './types.js';
 import { getHookKey, HookEventName } from './types.js';
-import { createDebugLogger } from '../utils/debugLogger.js';
+import { getAliasSetForTool } from '../tools/tool-utils.js';
+import { getToolNameAliases } from '../permissions/rule-parser.js';
+import { matchesHookPattern } from './hook-matcher.js';
 
-const debugLogger = createDebugLogger('TRUSTED_HOOKS');
+/**
+ * Names a tool hook matcher may use for a tool: its runtime id, display name
+ * and legacy names, plus every name a permission rule accepts for the same
+ * tool (which includes Claude Code's `Bash`, `Read` and `Write`). Each name
+ * identifies this one tool; permission meta-categories are not applied, so
+ * `Read` matches `read_file` but not `grep_search`.
+ */
+export function getToolMatcherTargets(toolName: string): string[] {
+  return [
+    ...new Set([
+      ...getAliasSetForTool(toolName),
+      ...getToolNameAliases(toolName),
+    ]),
+  ];
+}
+
+type HookMatcherTargetKind =
+  | 'toolName'
+  | 'commandName'
+  | 'agentType'
+  | 'trigger'
+  | 'sessionTrigger'
+  | 'error'
+  | 'notificationType'
+  | 'filePath';
+
+interface HookMatcherTarget {
+  kind: HookMatcherTargetKind;
+  target: string;
+}
+
+export function getHookMatcherTarget(
+  eventName: HookEventName,
+  context?: HookEventContext,
+): HookMatcherTarget | undefined {
+  switch (eventName) {
+    case HookEventName.PreToolUse:
+    case HookEventName.PostToolUse:
+    case HookEventName.PostToolUseFailure:
+    case HookEventName.PermissionRequest:
+    case HookEventName.PermissionDenied:
+      return { kind: 'toolName', target: context?.toolName ?? '' };
+
+    case HookEventName.SubagentStart:
+    case HookEventName.SubagentStop:
+      return { kind: 'agentType', target: context?.agentType ?? '' };
+
+    case HookEventName.PreCompact:
+    case HookEventName.PostCompact:
+      return { kind: 'trigger', target: context?.trigger ?? '' };
+
+    case HookEventName.SessionStart:
+    case HookEventName.SessionEnd:
+      return { kind: 'sessionTrigger', target: context?.trigger ?? '' };
+
+    case HookEventName.StopFailure:
+      return { kind: 'error', target: context?.error ?? '' };
+
+    case HookEventName.Notification:
+      return {
+        kind: 'notificationType',
+        target: context?.notificationType ?? '',
+      };
+
+    case HookEventName.InstructionsLoaded:
+      return { kind: 'filePath', target: context?.filePath ?? '' };
+
+    case HookEventName.FileChanged:
+      return {
+        kind: 'filePath',
+        target: path.basename(context?.filePath ?? ''),
+      };
+
+    case HookEventName.UserPromptExpansion:
+      // Unlike UserPromptSubmit, command expansions are matchable by the slash
+      // command name that produced the submitted prompt.
+      return { kind: 'commandName', target: context?.commandName ?? '' };
+
+    case HookEventName.UserPromptSubmit:
+    case HookEventName.Stop:
+    case HookEventName.MessageDisplay:
+    case HookEventName.PostToolBatch:
+    case HookEventName.SessionDelete:
+    case HookEventName.TodoCreated:
+    case HookEventName.TodoCompleted:
+      return undefined;
+
+    default: {
+      const exhaustive: never = eventName;
+      return exhaustive;
+    }
+  }
+}
+
+export function hookEventSupportsMatcher(eventName: HookEventName): boolean {
+  const target = getHookMatcherTarget(eventName);
+  return typeof target === 'object' && target !== null;
+}
 
 /**
  * Hook planner that selects matching hooks and creates execution plans
@@ -27,8 +128,19 @@ export class HookPlanner {
   createExecutionPlan(
     eventName: HookEventName,
     context?: HookEventContext,
+    owner?: HookExecutionOwner,
   ): HookExecutionPlan | null {
-    const hookEntries = this.hookRegistry.getHooksForEvent(eventName);
+    const hookEntries = this.hookRegistry
+      .getHooksForEvent(eventName)
+      .filter(
+        (entry) =>
+          (entry.agentScope === undefined ||
+            (owner !== undefined &&
+              entry.owner !== undefined &&
+              entry.owner.sessionId === owner.sessionId &&
+              entry.owner.agentId === owner.agentId)) &&
+          (entry.isSourceTrusted?.() ?? true),
+      );
 
     if (hookEntries.length === 0) {
       return null;
@@ -44,30 +156,35 @@ export class HookPlanner {
     }
 
     // Deduplicate identical hooks
-    const deduplicatedEntries = this.deduplicateHooks(matchingEntries);
-
-    // Extract hook configs
-    const hookConfigs = deduplicatedEntries.map((entry) => entry.config);
-
-    // Determine execution strategy - if ANY hook definition has sequential=true, run all sequentially
-    const sequential = deduplicatedEntries.some(
-      (entry) => entry.sequential === true,
+    const deduplicatedEntries = this.deduplicateHooks(
+      matchingEntries,
+      context?.phase,
     );
+
+    // Extract hook configs and per-hook sequential group identifiers
+    const hookConfigs = deduplicatedEntries.map((entry) => entry.config);
+    const sequentialGroupIds = deduplicatedEntries.map(
+      (entry) =>
+        entry.sequentialGroupId ??
+        (entry.sequential === true ? '__legacy__' : undefined),
+    );
+    const sequential = sequentialGroupIds.some((id) => id !== undefined);
 
     const plan: HookExecutionPlan = {
       eventName,
       hookConfigs,
+      hookSources: deduplicatedEntries.map((entry) => entry.source),
       sequential,
+      sequentialGroupIds,
     };
 
     return plan;
   }
 
   /**
-   * Check if a hook entry matches the given context.
-   * Uses explicit event-based dispatch to avoid ambiguity between events
-   * that share similar context fields (e.g., SessionStart and SubagentStart
-   * both have agentType, but use different matcher semantics).
+   * Check if a hook entry matches the given context. Every event with a
+   * matcher target uses the shared matchesHookPattern rule; tool events also
+   * match display-name and legacy aliases exactly.
    */
   private matchesContext(
     entry: HookRegistryEntry,
@@ -78,137 +195,32 @@ export class HookPlanner {
       return true; // No matcher means match all
     }
 
-    const matcher = entry.matcher.trim();
-
-    if (matcher === '' || matcher === '*') {
-      return true; // Empty string or wildcard matches all
+    const matcherTarget = getHookMatcherTarget(eventName, context);
+    if (!matcherTarget || !matcherTarget.target) {
+      return true;
     }
 
-    // Explicit dispatch by event name to avoid ambiguity
-    switch (eventName) {
-      // Tool events: match against tool name
-      case HookEventName.PreToolUse:
-      case HookEventName.PostToolUse:
-      case HookEventName.PostToolUseFailure:
-      case HookEventName.PermissionRequest:
-        return context.toolName
-          ? this.matchesToolName(matcher, context.toolName)
-          : true;
-
-      // Subagent events: match against agent type
-      case HookEventName.SubagentStart:
-      case HookEventName.SubagentStop:
-        return context.agentType
-          ? this.matchesAgentType(matcher, context.agentType)
-          : true;
-
-      // PreCompact: match against trigger
-      case HookEventName.PreCompact:
-        return context.trigger
-          ? this.matchesTrigger(matcher, context.trigger)
-          : true;
-
-      // Notification: match against notification type
-      case HookEventName.Notification:
-        return context.notificationType
-          ? this.matchesNotificationType(matcher, context.notificationType)
-          : true;
-
-      // SessionStart/SessionEnd: match against source/reason
-      case HookEventName.SessionStart:
-        return context.trigger
-          ? this.matchesSessionTrigger(matcher, context.trigger)
-          : true;
-
-      case HookEventName.SessionEnd:
-        return context.trigger
-          ? this.matchesSessionTrigger(matcher, context.trigger)
-          : true;
-
-      // Events that don't support matchers: always match
-      case HookEventName.UserPromptSubmit:
-      case HookEventName.Stop:
-      default:
-        return true;
-    }
-  }
-
-  /**
-   * Match notification type against matcher pattern
-   */
-  private matchesNotificationType(
-    matcher: string,
-    notificationType: string,
-  ): boolean {
-    return matcher === notificationType;
-  }
-
-  /**
-   * Match session source or end reason against matcher pattern
-   */
-  private matchesSessionTrigger(matcher: string, trigger: string): boolean {
-    try {
-      // Attempt to treat the matcher as a regular expression.
-      const regex = new RegExp(matcher);
-      return regex.test(trigger);
-    } catch (error) {
-      // If it's not a valid regex, treat it as a literal string for an exact match.
-      debugLogger.warn(
-        `Invalid regex in hook matcher "${matcher}" for session trigger "${trigger}", falling back to exact match: ${error}`,
-      );
-      return matcher === trigger;
-    }
-  }
-
-  /**
-   * Match tool name against matcher pattern
-   */
-  private matchesToolName(matcher: string, toolName: string): boolean {
-    try {
-      // Attempt to treat the matcher as a regular expression.
-      const regex = new RegExp(matcher);
-      return regex.test(toolName);
-    } catch (error) {
-      // If it's not a valid regex, treat it as a literal string for an exact match.
-      debugLogger.warn(
-        `Invalid regex in hook matcher "${matcher}" for tool "${toolName}", falling back to exact match: ${error}`,
-      );
-      return matcher === toolName;
-    }
-  }
-
-  /**
-   * Match trigger/source against matcher pattern
-   */
-  private matchesTrigger(matcher: string, trigger: string): boolean {
-    return matcher === trigger;
-  }
-
-  /**
-   * Match agent type against matcher pattern.
-   * Supports regex matching, same as tool name matching.
-   */
-  private matchesAgentType(matcher: string, agentType: string): boolean {
-    try {
-      const regex = new RegExp(matcher);
-      return regex.test(agentType);
-    } catch (error) {
-      debugLogger.warn(
-        `Invalid regex in hook matcher "${matcher}" for agent type "${agentType}", falling back to exact match: ${error}`,
-      );
-      return matcher === agentType;
-    }
+    return matchesHookPattern(
+      entry.matcher,
+      matcherTarget.target,
+      matcherTarget.kind === 'toolName'
+        ? { aliases: getToolMatcherTargets(matcherTarget.target) }
+        : {},
+    );
   }
 
   /**
    * Deduplicate identical hook configurations
    */
-  private deduplicateHooks(entries: HookRegistryEntry[]): HookRegistryEntry[] {
+  private deduplicateHooks(
+    entries: HookRegistryEntry[],
+    phase?: HookPhase,
+  ): HookRegistryEntry[] {
     const seen = new Set<string>();
     const deduplicated: HookRegistryEntry[] = [];
 
     for (const entry of entries) {
-      const key = getHookKey(entry.config);
+      const key = getHookKey(entry.config, entry.eventName, phase);
 
       if (!seen.has(key)) {
         seen.add(key);
@@ -224,9 +236,16 @@ export class HookPlanner {
  * Context information for hook event matching
  */
 export interface HookEventContext {
+  phase?: HookPhase;
   toolName?: string;
+  /** Command name for UserPromptExpansion matcher filtering */
+  commandName?: string;
   trigger?: string;
   notificationType?: string;
   /** Agent type for SubagentStart/SubagentStop matcher filtering */
   agentType?: string;
+  /** Error type for StopFailure matcher filtering (fieldToMatch: 'error') */
+  error?: string;
+  /** Loaded instruction/context file path for InstructionsLoaded matcher filtering */
+  filePath?: string;
 }

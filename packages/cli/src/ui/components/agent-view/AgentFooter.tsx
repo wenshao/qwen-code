@@ -12,13 +12,15 @@
 
 import type React from 'react';
 import { Box, Text } from 'ink';
-import { ApprovalMode } from '@qwen-code/qwen-code-core';
+import type { ApprovalMode } from '@qwen-code/qwen-code-core';
 import { AutoAcceptIndicator } from '../AutoAcceptIndicator.js';
 import { ContextUsageDisplay } from '../ContextUsageDisplay.js';
 import { theme } from '../../semantic-colors.js';
 
 interface AgentFooterProps {
   approvalMode: ApprovalMode | undefined;
+  showApprovalMode?: boolean;
+  showApprovalCycleHint?: boolean;
   promptTokenCount: number;
   contextWindowSize: number | undefined;
   terminalWidth: number;
@@ -26,12 +28,13 @@ interface AgentFooterProps {
 
 export const AgentFooter: React.FC<AgentFooterProps> = ({
   approvalMode,
+  showApprovalMode = true,
+  showApprovalCycleHint = true,
   promptTokenCount,
   contextWindowSize,
   terminalWidth,
 }) => {
-  const showApproval =
-    approvalMode !== undefined && approvalMode !== ApprovalMode.DEFAULT;
+  const showApproval = approvalMode !== undefined && showApprovalMode;
   const showContext = promptTokenCount > 0 && contextWindowSize !== undefined;
 
   if (!showApproval && !showContext) {
@@ -47,7 +50,10 @@ export const AgentFooter: React.FC<AgentFooterProps> = ({
     >
       <Box marginLeft={2}>
         {showApproval ? (
-          <AutoAcceptIndicator approvalMode={approvalMode} />
+          <AutoAcceptIndicator
+            approvalMode={approvalMode}
+            showCycleHint={showApprovalCycleHint}
+          />
         ) : null}
       </Box>
       <Box marginRight={2}>

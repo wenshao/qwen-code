@@ -9,28 +9,56 @@ import { mcpCommand } from './mcpCommand.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 import {
   MCPServerStatus,
-  MCPDiscoveryState,
   getMCPServerStatus,
+} from '@qwen-code/qwen-code-core/tools/mcp-status.js';
+import {
+  MCPDiscoveryState,
   getMCPDiscoveryState,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/tools/mcp-client.js';
 
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
+vi.mock(
+  '@qwen-code/qwen-code-core/tools/mcp-status.js',
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import('@qwen-code/qwen-code-core/tools/mcp-status.js')
+      >();
+    return {
+      ...actual,
+      getMCPServerStatus: vi.fn(),
+    };
+  },
+);
+
+vi.mock(
+  '@qwen-code/qwen-code-core/tools/mcp-client.js',
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import('@qwen-code/qwen-code-core/tools/mcp-client.js')
+      >();
+    return {
+      ...actual,
+      getMCPDiscoveryState: vi.fn(),
+    };
+  },
+);
+
+vi.mock('@qwen-code/qwen-code-core/mcp/oauth-provider.js', () => {
   const mockAuthenticate = vi.fn();
   return {
-    ...actual,
-    getMCPServerStatus: vi.fn(),
-    getMCPDiscoveryState: vi.fn(),
     MCPOAuthProvider: vi.fn(() => ({
       authenticate: mockAuthenticate,
     })),
-    MCPOAuthTokenStorage: vi.fn(() => ({
-      getToken: vi.fn(),
-      isTokenExpired: vi.fn(),
-    })),
   };
 });
+
+vi.mock('@qwen-code/qwen-code-core/mcp/oauth-token-storage.js', () => ({
+  MCPOAuthTokenStorage: vi.fn(() => ({
+    getToken: vi.fn(),
+    isTokenExpired: vi.fn(),
+  })),
+}));
 
 describe('mcpCommand', () => {
   let mockContext: ReturnType<typeof createMockCommandContext>;
@@ -39,7 +67,7 @@ describe('mcpCommand', () => {
     getMcpServers: ReturnType<typeof vi.fn>;
     getBlockedMcpServers: ReturnType<typeof vi.fn>;
     getPromptRegistry: ReturnType<typeof vi.fn>;
-    getGeminiClient: ReturnType<typeof vi.fn>;
+    getLlmClient: ReturnType<typeof vi.fn>;
   };
 
   beforeEach(() => {
@@ -65,7 +93,7 @@ describe('mcpCommand', () => {
         getAllPrompts: vi.fn().mockReturnValue([]),
         getPromptsByServer: vi.fn().mockReturnValue([]),
       }),
-      getGeminiClient: vi.fn(),
+      getLlmClient: vi.fn(),
     };
 
     mockContext = createMockCommandContext({
@@ -147,6 +175,50 @@ describe('mcpCommand', () => {
       expect(result).toEqual({
         type: 'dialog',
         dialog: 'mcp',
+      });
+    });
+
+    it('should warn when using the legacy auth argument with a server name', async () => {
+      const result = await mcpCommand.action!(mockContext, 'auth server1');
+
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'warning',
+        content:
+          "MCP OAuth is now managed in the /mcp dialog. Open /mcp, select 'server1', then use the Auth actions there.",
+      });
+    });
+
+    it('should warn when using the legacy auth argument without a server name', async () => {
+      const result = await mcpCommand.action!(mockContext, 'auth');
+
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'warning',
+        content:
+          'MCP OAuth is now managed in the /mcp dialog. Open /mcp, select a server, then use the Auth actions there.',
+      });
+    });
+
+    it('should warn when using the legacy noauth argument with a server name', async () => {
+      const result = await mcpCommand.action!(mockContext, 'noauth server1');
+
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'warning',
+        content:
+          "MCP OAuth is now managed in the /mcp dialog. Open /mcp, select 'server1', then use the Auth actions there.",
+      });
+    });
+
+    it('should warn when using the legacy noauth argument without a server name', async () => {
+      const result = await mcpCommand.action!(mockContext, 'noauth');
+
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'warning',
+        content:
+          'MCP OAuth is now managed in the /mcp dialog. Open /mcp, select a server, then use the Auth actions there.',
       });
     });
   });

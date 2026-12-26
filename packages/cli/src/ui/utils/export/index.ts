@@ -4,15 +4,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-export type { ExportMessage, ExportSessionData } from './types.js';
-export { collectSessionData } from './collect.js';
-export { normalizeSessionData } from './normalize.js';
-export { toMarkdown } from './formatters/markdown.js';
-export {
-  toHtml,
-  loadHtmlTemplate,
-  injectDataIntoHtmlTemplate,
-} from './formatters/html.js';
-export { toJson } from './formatters/json.js';
-export { toJsonl } from './formatters/jsonl.js';
-export { generateExportFilename } from './utils.js';
+// Moved to the serve package (#19476); the old path keeps working for its
+// importers. Mock the module at its new path.
+export * from '@qwen-code/serve/support/ui/utils/export/index.js';

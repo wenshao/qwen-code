@@ -4,11 +4,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {
-  flatMapTextParts,
-  readPathFromWorkspace,
-  createDebugLogger,
-} from '@qwen-code/qwen-code-core';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import { flatMapTextParts } from '@qwen-code/qwen-code-core/utils/partUtils.js';
+import { readPathFromWorkspace } from '@qwen-code/qwen-code-core/utils/pathReader.js';
 import type { CommandContext } from '../../ui/commands/types.js';
 import { MessageType } from '../../ui/types.js';
 import {
@@ -17,6 +15,7 @@ import {
   type PromptPipelineContent,
 } from './types.js';
 import { extractInjections } from './injectionParser.js';
+import { markInjectedFilePart } from './injected-file-parts.js';
 
 const debugLogger = createDebugLogger('AT_FILE_PROCESSOR');
 
@@ -59,13 +58,13 @@ export class AtFileProcessor implements IPromptProcessor {
         try {
           const fileContentParts = await readPathFromWorkspace(pathStr, config);
           if (fileContentParts.length === 0) {
-            const uiMessage = `File '@{${pathStr}}' was ignored by .gitignore or .qwenignore and was not included in the prompt.`;
+            const uiMessage = `File '@{${pathStr}}' was ignored by .gitignore or configured Qwen ignore files and was not included in the prompt.`;
             context.ui.addItem(
               { type: MessageType.INFO, text: uiMessage },
               Date.now(),
             );
           }
-          output.push(...fileContentParts);
+          output.push(...fileContentParts.map(markInjectedFilePart));
         } catch (error) {
           const message =
             error instanceof Error ? error.message : String(error);

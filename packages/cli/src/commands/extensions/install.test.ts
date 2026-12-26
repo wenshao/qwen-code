@@ -9,7 +9,9 @@ import { handleInstall, installCommand } from './install.js';
 import yargs from 'yargs';
 
 const mockInstallExtension = vi.hoisted(() => vi.fn());
+const mockExtensionManager = vi.hoisted(() => vi.fn());
 const mockRefreshCache = vi.hoisted(() => vi.fn());
+const mockSetExtensionScope = vi.hoisted(() => vi.fn());
 const mockParseInstallSource = vi.hoisted(() => vi.fn());
 const mockRequestConsentNonInteractive = vi.hoisted(() => vi.fn());
 const mockRequestConsentOrFail = vi.hoisted(() => vi.fn());
@@ -17,13 +19,36 @@ const mockIsWorkspaceTrusted = vi.hoisted(() => vi.fn());
 const mockLoadSettings = vi.hoisted(() => vi.fn());
 const mockWriteStdoutLine = vi.hoisted(() => vi.fn());
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
+// Recording pass-throughs rather than inline arrows: the stub keeps the
+// settings term as the whole story for this file, so the assertions below pin
+// that `install.ts` still routes through the resolvers at all.
+const mockResolveUsageStatisticsEnabled = vi.hoisted(() =>
+  vi.fn((settingsValue?: boolean) => settingsValue ?? true),
+);
+const mockResolveExtensionTelemetryProxy = vi.hoisted(() =>
+  vi.fn((settingsProxy?: string) => settingsProxy),
+);
 
-vi.mock('@qwen-code/qwen-code-core', () => ({
-  ExtensionManager: vi.fn().mockImplementation(() => ({
+vi.mock('@qwen-code/qwen-code-core/extension/extensionManager.js', () => ({
+  ExtensionManager: mockExtensionManager.mockImplementation(() => ({
     installExtension: mockInstallExtension,
     refreshCache: mockRefreshCache,
+    setExtensionScope: mockSetExtensionScope,
   })),
+  isExtensionCommittedWithWarningsError: (error: unknown) =>
+    error instanceof Error &&
+    (error as Error & { code?: string; committed?: boolean }).code ===
+      'extension_committed_with_warnings' &&
+    (error as Error & { committed?: boolean }).committed === true,
+}));
+
+vi.mock('@qwen-code/qwen-code-core/extension/marketplace.js', () => ({
   parseInstallSource: mockParseInstallSource,
+}));
+
+vi.mock('@qwen-code/qwen-code-core/telemetry/config.js', () => ({
+  resolveUsageStatisticsEnabled: mockResolveUsageStatisticsEnabled,
+  resolveExtensionTelemetryProxy: mockResolveExtensionTelemetryProxy,
 }));
 
 vi.mock('./consent.js', () => ({
@@ -32,19 +57,25 @@ vi.mock('./consent.js', () => ({
   requestChoicePluginNonInteractive: vi.fn(),
 }));
 
-vi.mock('../../config/trustedFolders.js', () => ({
+vi.mock('@qwen-code/settings/config/trustedFolders.js', () => ({
   isWorkspaceTrusted: mockIsWorkspaceTrusted,
 }));
 
-vi.mock('../../config/settings.js', () => ({
+vi.mock('@qwen-code/settings/config/settings.js', () => ({
   loadSettings: mockLoadSettings,
+  SettingScope: {
+    User: 'User',
+    Workspace: 'Workspace',
+    System: 'System',
+    SystemDefaults: 'SystemDefaults',
+  },
 }));
 
 vi.mock('../../utils/errors.js', () => ({
   getErrorMessage: vi.fn((error: Error) => error.message),
 }));
 
-vi.mock('../../utils/stdioHelpers.js', () => ({
+vi.mock('@qwen-code/serve/support/utils/stdioHelpers.js', () => ({
   writeStdoutLine: mockWriteStdoutLine,
   writeStderrLine: mockWriteStderrLine,
   clearScreen: vi.fn(),
@@ -66,11 +97,26 @@ describe('handleInstall', () => {
   beforeEach(() => {
     mockRefreshCache.mockResolvedValue(undefined);
     mockLoadSettings.mockReturnValue({ merged: {} });
-    mockIsWorkspaceTrusted.mockReturnValue(true);
+    mockIsWorkspaceTrusted.mockReturnValue({ isTrusted: true });
   });
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('passes an undecided workspace to the manager as untrusted', async () => {
+    mockIsWorkspaceTrusted.mockReturnValue({});
+    mockParseInstallSource.mockResolvedValue({
+      type: 'local',
+      source: '/extension',
+    });
+    mockInstallExtension.mockResolvedValue({ name: 'test-extension' });
+
+    await handleInstall({ source: '/extension', scope: 'workspace' });
+
+    expect(mockExtensionManager).toHaveBeenCalledWith(
+      expect.objectContaining({ isWorkspaceTrusted: false }),
+    );
   });
 
   it('should install an extension from a http source', async () => {
@@ -90,6 +136,47 @@ describe('handleInstall', () => {
 
     expect(mockWriteStdoutLine).toHaveBeenCalledWith(
       'Extension "http-extension" installed successfully and enabled.',
+    );
+
+    processSpy.mockRestore();
+  });
+
+  it('forwards the resolved telemetry opt-out and proxy to the ExtensionManager', async () => {
+    const processSpy = vi
+      .spyOn(process, 'exit')
+      .mockImplementation(() => undefined as never);
+    const { ExtensionManager } = await import('@qwen-code/qwen-code-core');
+    mockLoadSettings.mockReturnValue({
+      merged: {
+        privacy: { usageStatisticsEnabled: false },
+        proxy: 'http://settings-proxy:8080',
+      },
+    });
+    mockParseInstallSource.mockResolvedValue({
+      type: 'http',
+      url: 'http://google.com',
+    });
+    mockInstallExtension.mockResolvedValue({ name: 'http-extension' });
+
+    await handleInstall({
+      source: 'http://google.com',
+    });
+
+    expect(ExtensionManager).toHaveBeenCalledWith(
+      expect.objectContaining({
+        usageStatisticsEnabled: false,
+        proxy: 'http://settings-proxy:8080',
+      }),
+    );
+    // The stubbed resolvers make the settings term the whole story above, so
+    // pin the routing itself: replacing the two calls in `install.ts` with raw
+    // `settings.privacy?.usageStatisticsEnabled ?? true` / `settings.proxy`
+    // reads must red here. The env-vs-settings precedence each resolver
+    // implements is pinned where the real ones run (core's `config.test.ts`,
+    // and `uninstall.test.ts` / `utils.test.ts` for the call-site env term).
+    expect(mockResolveUsageStatisticsEnabled).toHaveBeenCalledWith(false);
+    expect(mockResolveExtensionTelemetryProxy).toHaveBeenCalledWith(
+      'http://settings-proxy:8080',
     );
 
     processSpy.mockRestore();
@@ -203,6 +290,90 @@ describe('handleInstall', () => {
     processSpy.mockRestore();
   });
 
+  it('should install an extension from an archive URL', async () => {
+    const processSpy = vi
+      .spyOn(process, 'exit')
+      .mockImplementation(() => undefined as never);
+
+    mockParseInstallSource.mockResolvedValue({
+      type: 'archive-url',
+      source: 'https://example.com/extension.zip',
+    });
+    mockInstallExtension.mockResolvedValue({ name: 'archive-extension' });
+
+    await handleInstall({
+      source: 'https://example.com/extension.zip',
+      autoUpdate: true,
+    });
+
+    expect(mockInstallExtension).toHaveBeenCalledWith(
+      expect.objectContaining({
+        source: 'https://example.com/extension.zip',
+        type: 'archive-url',
+        autoUpdate: true,
+      }),
+      expect.any(Function),
+      undefined,
+      expect.any(String),
+      undefined,
+      { scope: 'user' },
+    );
+    expect(mockWriteStdoutLine).toHaveBeenCalledWith(
+      'Extension "archive-extension" installed successfully and enabled.',
+    );
+
+    processSpy.mockRestore();
+  });
+
+  it('should reject --ref for archive URL extensions', async () => {
+    const processSpy = vi
+      .spyOn(process, 'exit')
+      .mockImplementation(() => undefined as never);
+
+    mockParseInstallSource.mockResolvedValue({
+      type: 'archive-url',
+      source: 'https://example.com/extension.zip',
+    });
+
+    await handleInstall({
+      source: 'https://example.com/extension.zip',
+      ref: 'v1.0.0',
+    });
+
+    expect(mockWriteStderrLine).toHaveBeenCalledWith(
+      '--ref is not applicable for archive URL extensions.',
+    );
+    expect(mockInstallExtension).not.toHaveBeenCalled();
+    expect(processSpy).toHaveBeenCalledWith(1);
+
+    processSpy.mockRestore();
+  });
+
+  it('rejects --auto-update for project-scope installs', async () => {
+    const processSpy = vi
+      .spyOn(process, 'exit')
+      .mockImplementation(() => undefined as never);
+
+    mockParseInstallSource.mockResolvedValue({
+      type: 'git',
+      url: 'git@some-url',
+    });
+
+    await handleInstall({
+      source: 'git@some-url',
+      scope: 'project',
+      autoUpdate: true,
+    });
+
+    expect(mockWriteStderrLine).toHaveBeenCalledWith(
+      '--auto-update is not applicable to project-scope installs; reinstall without --auto-update to move this workspace to a new version.',
+    );
+    expect(mockInstallExtension).not.toHaveBeenCalled();
+    expect(processSpy).toHaveBeenCalledWith(1);
+
+    processSpy.mockRestore();
+  });
+
   it('should throw an error if install extension fails', async () => {
     const processSpy = vi
       .spyOn(process, 'exit')
@@ -220,6 +391,202 @@ describe('handleInstall', () => {
 
     expect(mockWriteStderrLine).toHaveBeenCalledWith(
       'Install extension failed',
+    );
+    expect(processSpy).toHaveBeenCalledWith(1);
+
+    processSpy.mockRestore();
+  });
+
+  it('reports a committed install warning without failing', async () => {
+    const processSpy = vi
+      .spyOn(process, 'exit')
+      .mockImplementation(() => undefined as never);
+    mockParseInstallSource.mockResolvedValue({
+      type: 'git',
+      url: 'git@some-url',
+    });
+    mockInstallExtension.mockRejectedValue(
+      Object.assign(
+        new Error('Extension committed but could not be reloaded.'),
+        {
+          code: 'extension_committed_with_warnings',
+          committed: true,
+          identity: { id: 'extension-id', name: 'scoped-extension' },
+          warnings: [],
+        },
+      ),
+    );
+
+    await handleInstall({ source: 'git@some-url', scope: 'project' });
+
+    expect(mockWriteStderrLine).toHaveBeenCalledWith(
+      'Warning: Extension committed but could not be reloaded.',
+    );
+    expect(mockSetExtensionScope).not.toHaveBeenCalled();
+    expect(processSpy).not.toHaveBeenCalled();
+
+    processSpy.mockRestore();
+  });
+
+  it('commits project-scope activation with the install', async () => {
+    mockParseInstallSource.mockResolvedValue({
+      type: 'git',
+      url: 'git@some-url',
+    });
+    mockInstallExtension.mockResolvedValue({ name: 'scoped-extension' });
+
+    await handleInstall({ source: 'git@some-url', scope: 'project' });
+
+    expect(mockSetExtensionScope).not.toHaveBeenCalled();
+    expect(mockInstallExtension).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Function),
+      undefined,
+      expect.any(String),
+      undefined,
+      {
+        scope: 'workspace',
+        workspacePath: expect.any(String),
+        versioned: true,
+        declarationOwned: true,
+      },
+    );
+    expect(mockWriteStdoutLine).toHaveBeenCalledWith(
+      'Extension "scoped-extension" installed successfully and enabled for the current workspace.',
+    );
+  });
+
+  it('keeps a --local-only project-scope install host-local without writing a declaration', async () => {
+    mockParseInstallSource.mockResolvedValue({
+      type: 'git',
+      url: 'git@some-url',
+    });
+    mockInstallExtension.mockResolvedValue({ name: 'scoped-extension' });
+
+    await handleInstall({
+      source: 'git@some-url',
+      scope: 'project',
+      localOnly: true,
+    });
+
+    expect(mockInstallExtension).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Function),
+      undefined,
+      expect.any(String),
+      undefined,
+      {
+        scope: 'workspace',
+        workspacePath: expect.any(String),
+        versioned: true,
+        declarationOwned: false,
+      },
+    );
+  });
+
+  it('keeps a committed install successful when saving scope preference fails', async () => {
+    mockParseInstallSource.mockResolvedValue({
+      type: 'git',
+      url: 'git@some-url',
+    });
+    mockInstallExtension.mockResolvedValue({ name: 'scoped-extension' });
+    mockSetExtensionScope.mockImplementationOnce(() => {
+      throw new Error('preference denied');
+    });
+
+    await handleInstall({ source: 'git@some-url', scope: 'user' });
+
+    expect(mockWriteStdoutLine).toHaveBeenCalledWith(
+      'Extension "scoped-extension" installed successfully and enabled.',
+    );
+    expect(mockWriteStderrLine).toHaveBeenCalledWith(
+      'Warning: Extension installed, but failed to save scope preference: preference denied',
+    );
+  });
+
+  it('reports a failed project-scope install without a follow-up scope mutation', async () => {
+    const processSpy = vi
+      .spyOn(process, 'exit')
+      .mockImplementation(() => undefined as never);
+    mockParseInstallSource.mockResolvedValue({
+      type: 'git',
+      url: 'git@some-url',
+    });
+    mockInstallExtension.mockRejectedValue(new Error('atomic install failed'));
+
+    await handleInstall({ source: 'git@some-url', scope: 'project' });
+
+    expect(mockSetExtensionScope).not.toHaveBeenCalled();
+    expect(mockWriteStderrLine).toHaveBeenCalledWith('atomic install failed');
+    expect(processSpy).toHaveBeenCalledWith(1);
+    processSpy.mockRestore();
+  });
+
+  it('should accept workspace as an alias of project scope', async () => {
+    mockParseInstallSource.mockResolvedValue({
+      type: 'git',
+      url: 'git@some-url',
+    });
+    mockInstallExtension.mockResolvedValue({ name: 'scoped-extension' });
+
+    await handleInstall({ source: 'git@some-url', scope: 'workspace' });
+
+    expect(mockSetExtensionScope).not.toHaveBeenCalled();
+    expect(mockInstallExtension).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Function),
+      undefined,
+      expect.any(String),
+      undefined,
+      expect.objectContaining({ scope: 'workspace' }),
+    );
+  });
+
+  it('should record user scope without re-scoping enablement', async () => {
+    mockParseInstallSource.mockResolvedValue({
+      type: 'git',
+      url: 'git@some-url',
+    });
+    mockInstallExtension.mockResolvedValue({ name: 'user-extension' });
+
+    await handleInstall({ source: 'git@some-url', scope: 'user' });
+
+    expect(mockSetExtensionScope).toHaveBeenCalledWith(
+      'user-extension',
+      'user',
+    );
+    expect(mockInstallExtension).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Function),
+      undefined,
+      expect.any(String),
+      undefined,
+      { scope: 'user' },
+    );
+    expect(mockWriteStdoutLine).toHaveBeenCalledWith(
+      'Extension "user-extension" installed successfully and enabled.',
+    );
+  });
+
+  it('should print archive validation errors from the extension manager', async () => {
+    const processSpy = vi
+      .spyOn(process, 'exit')
+      .mockImplementation(() => undefined as never);
+
+    mockParseInstallSource.mockResolvedValue({
+      type: 'git',
+      source: 'owner/repo',
+    });
+    mockInstallExtension.mockRejectedValue(
+      new Error(
+        'Extension archive is missing a supported extension manifest. Expected qwen-extension.json, gemini-extension.json, .claude-plugin/marketplace.json, or .claude-plugin/plugin.json at the archive root, or inside a single top-level extension directory.',
+      ),
+    );
+
+    await handleInstall({ source: 'owner/repo' });
+
+    expect(mockWriteStderrLine).toHaveBeenCalledWith(
+      'Extension archive is missing a supported extension manifest. Expected qwen-extension.json, gemini-extension.json, .claude-plugin/marketplace.json, or .claude-plugin/plugin.json at the archive root, or inside a single top-level extension directory.',
     );
     expect(processSpy).toHaveBeenCalledWith(1);
 

@@ -17,13 +17,16 @@ npm install
 
 ### Setup Content
 
-Link the documentation content from the parent `docs` directory:
+Prepare the public documentation content from the parent `docs` directory:
 
 ```bash
 npm run link
 ```
 
-This creates a symbolic link from `../docs` to `content` in the project.
+Edit the source files in `docs/` at the repository root. The link command recreates `docs-site/content/` and excludes internal directories such as `docs/design/`.
+
+- The preview links to `docs/users/` and `docs/developers/`. You can edit files there without rerunning `npm run link`.
+- The preview copies `docs/index.md` and `docs/_meta.ts`. After editing either file, rerun `npm run link` from `docs-site/` to refresh the copies.
 
 ### Development
 

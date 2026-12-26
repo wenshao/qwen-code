@@ -11,26 +11,71 @@ import { useKeypress } from '../../../hooks/useKeypress.js';
 import { t } from '../../../../i18n/index.js';
 import type { AuthenticateStepProps } from '../types.js';
 import { useConfig } from '../../../contexts/ConfigContext.js';
-import {
-  MCPOAuthProvider,
-  MCPOAuthTokenStorage,
-  getErrorMessage,
-} from '@qwen-code/qwen-code-core';
+import { MCPOAuthProvider } from '@qwen-code/qwen-code-core/mcp/oauth-provider.js';
+import { MCPOAuthTokenStorage } from '@qwen-code/qwen-code-core/mcp/oauth-token-storage.js';
+import { getErrorMessage } from '@qwen-code/qwen-code-core/utils/errors.js';
 import type { OAuthDisplayPayload } from '@qwen-code/qwen-code-core';
 import { appEvents, AppEvent } from '../../../../utils/events.js';
+import {
+  osc8Hyperlink,
+  supportsHyperlinks,
+  wrapForMultiplexer,
+} from '../../../utils/osc8.js';
 
 type AuthState = 'idle' | 'authenticating' | 'success' | 'error';
 
 const AUTO_BACK_DELAY_MS = 2000;
+const COPY_FEEDBACK_MS = 2000;
+
+/**
+ * Copy a string to the user's clipboard using the OSC 52 terminal escape
+ * sequence. Works through SSH and most web terminals (iTerm2, Windows
+ * Terminal, xterm.js-based emulators) without spawning a subprocess.
+ * Returns true if the sequence was written to a TTY; false otherwise.
+ * A return of true does not guarantee the terminal accepted the write —
+ * some terminals disable OSC 52 by default.
+ */
+function copyToClipboardViaOsc52(text: string): boolean {
+  // Prevent multi-megabyte escape sequences that can crash/hang terminals.
+  const MAX_OSC52_BYTES = 75_000;
+  if (Buffer.byteLength(text, 'utf-8') > MAX_OSC52_BYTES) {
+    return false;
+  }
+  const base64 = Buffer.from(text, 'utf8').toString('base64');
+  const seq = wrapForMultiplexer(`\x1b]52;c;${base64}\x07`);
+  const stream = process.stderr.isTTY
+    ? process.stderr
+    : process.stdout.isTTY
+      ? process.stdout
+      : null;
+  if (!stream) return false;
+  try {
+    stream.write(seq, (err) => {
+      if (err) {
+        // Async write failure - log but don't change return value
+        // eslint-disable-next-line no-console
+        console.warn('copyToClipboardViaOsc52: async write failed:', err);
+      }
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export const AuthenticateStep: React.FC<AuthenticateStepProps> = ({
   server,
   onBack,
+  isActive = true,
 }) => {
   const config = useConfig();
   const [authState, setAuthState] = useState<AuthState>('idle');
   const [messages, setMessages] = useState<string[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const [copyState, setCopyState] = useState<
+    { status: 'idle' } | { status: 'copied' | 'unsupported'; nonce: number }
+  >({ status: 'idle' });
   const isRunning = useRef(false);
 
   const runAuthentication = useCallback(async () => {
@@ -40,15 +85,6 @@ export const AuthenticateStep: React.FC<AuthenticateStepProps> = ({
     setAuthState('authenticating');
     setMessages([]);
     setErrorMessage(null);
-
-    // Listen for OAuth display messages - supports both plain strings and
-    // structured i18n messages ({ key, params }) emitted by the core layer.
-    const displayListener = (message: OAuthDisplayPayload) => {
-      const text =
-        typeof message === 'string' ? message : t(message.key, message.params);
-      setMessages((prev) => [...prev, text]);
-    };
-    appEvents.on(AppEvent.OauthDisplayMessage, displayListener);
 
     try {
       setMessages([
@@ -101,9 +137,9 @@ export const AuthenticateStep: React.FC<AuthenticateStepProps> = ({
       }
 
       // Update the client with the new tools
-      const geminiClient = config.getGeminiClient();
-      if (geminiClient) {
-        await geminiClient.setTools();
+      const llmClient = config.getLlmClient();
+      if (llmClient) {
+        await llmClient.setTools();
       }
 
       setMessages((prev) => [
@@ -117,9 +153,29 @@ export const AuthenticateStep: React.FC<AuthenticateStepProps> = ({
       setAuthState('error');
     } finally {
       isRunning.current = false;
-      appEvents.removeListener(AppEvent.OauthDisplayMessage, displayListener);
     }
   }, [server, config]);
+
+  // Subscribe to OAuth events for the lifetime of this component. Keeping
+  // the subscription tied to mount/unmount (rather than to runAuthentication's
+  // async flow) ensures listeners are released immediately on unmount even if
+  // the authentication promise is still pending.
+  useEffect(() => {
+    const displayListener = (message: OAuthDisplayPayload) => {
+      const text =
+        typeof message === 'string' ? message : t(message.key, message.params);
+      setMessages((prev) => [...prev, text]);
+    };
+    const authUrlListener = (url: string) => {
+      setAuthUrl(url);
+    };
+    appEvents.on(AppEvent.OauthDisplayMessage, displayListener);
+    appEvents.on(AppEvent.OauthAuthUrl, authUrlListener);
+    return () => {
+      appEvents.removeListener(AppEvent.OauthDisplayMessage, displayListener);
+      appEvents.removeListener(AppEvent.OauthAuthUrl, authUrlListener);
+    };
+  }, []);
 
   useEffect(() => {
     runAuthentication();
@@ -139,10 +195,35 @@ export const AuthenticateStep: React.FC<AuthenticateStepProps> = ({
     (key) => {
       if (key.name === 'escape') {
         onBack();
+        return;
+      }
+      if (
+        key.name === 'c' &&
+        !key.ctrl &&
+        !key.meta &&
+        !key.paste &&
+        authUrl &&
+        authState === 'authenticating'
+      ) {
+        const ok = copyToClipboardViaOsc52(authUrl);
+        setCopyState({
+          status: ok ? 'copied' : 'unsupported',
+          nonce: Date.now(),
+        });
       }
     },
-    { isActive: true },
+    { isActive },
   );
+
+  useEffect(() => {
+    if (copyState.status === 'idle') return;
+    const timer = setTimeout(
+      () => setCopyState({ status: 'idle' }),
+      COPY_FEEDBACK_MS,
+    );
+    return () => clearTimeout(timer);
+    // Depend on the nonce so repeated presses reset the timer.
+  }, [copyState]);
 
   if (!server) {
     return (
@@ -179,11 +260,39 @@ export const AuthenticateStep: React.FC<AuthenticateStepProps> = ({
         </Box>
       )}
 
+      {authUrl && (
+        <Box>
+          <Text color={theme.text.accent}>
+            {supportsHyperlinks() ? osc8Hyperlink(authUrl) : authUrl}
+          </Text>
+        </Box>
+      )}
+
       {/* Action hints */}
-      <Box>
+      <Box flexDirection="column">
         {authState === 'authenticating' && (
           <Text color={theme.text.secondary}>
             {t('Authenticating... Please complete the login in your browser.')}
+          </Text>
+        )}
+        {authState === 'authenticating' && authUrl && (
+          <Text
+            bold={copyState.status === 'idle'}
+            color={
+              copyState.status === 'copied'
+                ? theme.status.success
+                : copyState.status === 'unsupported'
+                  ? theme.status.warning
+                  : theme.text.accent
+            }
+          >
+            {copyState.status === 'copied'
+              ? t(
+                  'Copy request sent to your terminal. If paste is empty, copy the URL above manually.',
+                )
+              : copyState.status === 'unsupported'
+                ? t('Cannot write to terminal — copy the URL above manually.')
+                : t('Press c to copy the authorization URL to your clipboard.')}
           </Text>
         )}
         {authState === 'success' && (

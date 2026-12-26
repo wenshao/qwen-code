@@ -37,6 +37,8 @@ Each discovered MCP tool is wrapped in a `DiscoveredMCPTool` instance that:
 - **Processes responses** for both the LLM context and user display
 - **Maintains connection state** and handles timeouts
 
+After a connection loss, the current invocation is replayed only for a trusted server in a trusted workspace when the tool explicitly declares `idempotentHint: true`, or declares `readOnlyHint: true` without a conflicting `destructiveHint: true` or `idempotentHint: false`. Missing or conflicting annotations, and annotations from an untrusted server or workspace, are treated as unsafe because the server may have completed a side effect before the response was lost. Tool authors should publish accurate MCP annotations; administrators should still verify them before enabling server trust.
+
 ### Transport Mechanisms
 
 The CLI supports three MCP transport types:
@@ -59,7 +61,7 @@ The `mcp` object in your `settings.json` allows you to define global rules for a
 
 - **`mcp.serverCommand`** (string): A global command to start an MCP server.
 - **`mcp.allowed`** (array of strings): A list of MCP server names to allow. If this is set, only servers from this list (matching the keys in the `mcpServers` object) will be connected to.
-- **`mcp.excluded`** (array of strings): A list of MCP server names to exclude. Servers in this list will not be connected to.
+- **`mcp.excluded`** (array of strings): A denylist of MCP server names and glob patterns. `*` matches any sequence of characters and `?` matches one character. Outside safe and bare modes, the built-in first-party `channel_loop` runtime server is exempt from `mcp.excluded` glob wildcards. Add the exact `"channel_loop"` entry to `mcp.excluded` to disable it. Safe and bare modes skip `mcp.excluded` from settings. Use `--disable-mcp-server channel_loop` in those modes.
 
 **Example:**
 
@@ -114,7 +116,8 @@ Each server configuration supports the following properties:
 - **`env`** (object): Environment variables for the server process. Values can reference environment variables using `$VAR_NAME` or `${VAR_NAME}` syntax
 - **`cwd`** (string): Working directory for Stdio transport
 - **`timeout`** (number): Request timeout in milliseconds (default: 600,000ms = 10 minutes)
-- **`trust`** (boolean): When `true`, bypasses all tool call confirmations for this server (default: `false`)
+- **`versionNegotiation`** (`"auto" | "legacy"`, default: `"legacy"`): For Stdio servers, `"auto"` opts into the `server/discover` probe on a disposable sibling process. For Streamable HTTP (`httpUrl`) servers, `"auto"` sends the probe first and falls back to `initialize` when the server answers it with a recoverable JSON-RPC error, an HTTP error other than 401 or 403, or an unusable reply, or when the probe times out or loses its connection. HTTP 401 and 403 do not trigger fallback. The SDK handles legacy-only version lists itself. If it rejects a mixed list with `-32022` for the `2026-07-28` probe, Qwen Code retries on a fresh transport only when the server lists a legacy version supported by the SDK. SSE and TCP servers always use `initialize`.
+- **`trust`** (boolean): When `true`, bypasses tool call confirmations for this server in a trusted workspace (default: `false`)
 - **`includeTools`** (string[]): List of tool names to include from this MCP server. When specified, only the tools listed here will be available from this server (allowlist behavior). If not specified, all tools from the server are enabled by default.
 - **`excludeTools`** (string[]): List of tool names to exclude from this MCP server. Tools listed here will not be available to the model, even if they are exposed by the server. **Note:** `excludeTools` takes precedence over `includeTools` - if a tool is in both lists, it will be excluded.
 - **`targetAudience`** (string): The OAuth Client ID allowlisted on the IAP-protected application you are trying to access. Used with `authProviderType: 'service_account_impersonation'`.
@@ -158,31 +161,33 @@ When connecting to an OAuth-enabled server:
 
 #### Browser Redirect Requirements
 
-**Important:** OAuth authentication requires that your local machine can:
+**Important:** OAuth authentication requires that the redirect URI is accessible:
 
-- Open a web browser for authentication
-- Receive redirects on `http://localhost:7777/oauth/callback`
+- **Default behavior**: Redirects to `http://localhost:7777/oauth/callback` (works for local setups)
+- **Custom redirect URI**: Use `--oauth-redirect-uri` or configure `redirectUri` in settings.json to specify a public URL ending in `/oauth/callback`. Reverse-proxy that path to `http://127.0.0.1:7777/oauth/callback` on the machine running Qwen Code.
 
-This feature will not work in:
+For **remote/cloud server deployments** (e.g., web terminals, SSH sessions, cloud IDEs):
+
+- The default `localhost` redirect will NOT work
+- You MUST configure a custom `redirectUri` pointing to a publicly accessible URL ending in `/oauth/callback`
+- Terminate TLS at a reverse proxy and forward only that path to `http://127.0.0.1:7777/oauth/callback`
+
+Example for remote servers:
+
+```bash
+qwen mcp add --transport sse remote-server https://api.example.com/sse/ \
+  --oauth-redirect-uri https://your-remote-server.example.com/oauth/callback
+```
+
+OAuth will not work in:
 
 - Headless environments without browser access
-- Remote SSH sessions without X11 forwarding
-- Containerized environments without browser support
+- Environments where the configured `redirectUri` is unreachable from the user's browser
 
 #### Managing OAuth Authentication
 
-Use the `/mcp auth` command to manage OAuth authentication:
-
-```bash
-# List servers requiring authentication
-/mcp auth
-
-# Authenticate with a specific server
-/mcp auth serverName
-
-# Re-authenticate if tokens expire
-/mcp auth serverName
-```
+Use the `/mcp` dialog inside an interactive Qwen Code session to inspect MCP
+servers and manage OAuth authentication.
 
 #### OAuth Configuration Properties
 
@@ -192,7 +197,7 @@ Use the `/mcp auth` command to manage OAuth authentication:
 - **`authorizationUrl`** (string): OAuth authorization endpoint (auto-discovered if omitted)
 - **`tokenUrl`** (string): OAuth token endpoint (auto-discovered if omitted)
 - **`scopes`** (string[]): Required OAuth scopes
-- **`redirectUri`** (string): Custom redirect URI (defaults to `http://localhost:7777/oauth/callback`)
+- **`redirectUri`** (string): Custom redirect URI. **Critical for remote deployments**: Defaults to `http://localhost:7777/oauth/callback`. For remote use, set a public URL ending in `/oauth/callback` and reverse-proxy it to the local callback listener. Can be configured via `qwen mcp add --oauth-redirect-uri` or directly in settings.json.
 - **`tokenParamName`** (string): Query parameter name for tokens in SSE URLs
 - **`audiences`** (string[]): Audiences the token is valid for
 
@@ -200,10 +205,13 @@ Use the `/mcp auth` command to manage OAuth authentication:
 
 OAuth tokens are automatically:
 
-- **Stored securely** in `~/.qwen/mcp-oauth-tokens.json`
+- **Stored** in `~/.qwen/mcp-oauth-tokens.json` (plaintext, mode 0600) by default. If `QWEN_CODE_FORCE_ENCRYPTED_FILE_STORAGE=true` is set, Qwen Code uses keychain-backed storage where available, or `~/.qwen/mcp-oauth-tokens-v2.json` with AES-256-GCM encryption.
 - **Refreshed** when expired (if refresh tokens are available)
 - **Validated** before each connection attempt
 - **Cleaned up** when invalid or expired
+
+> [!WARNING]
+> By default, OAuth tokens are stored unencrypted on disk. On shared or multi-user machines, set `QWEN_CODE_FORCE_ENCRYPTED_FILE_STORAGE=true` to protect credentials.
 
 #### Authentication Provider Type
 
@@ -441,9 +449,10 @@ Each `DiscoveredMCPTool` implements sophisticated confirmation logic:
 #### Trust-based Bypass
 
 ```typescript
-if (this.trust) {
-  return false; // No confirmation needed
+if (this.trust === true && this.cliConfig?.isTrustedFolder()) {
+  return 'allow';
 }
+return 'ask';
 ```
 
 #### Dynamic Allow-listing
@@ -538,6 +547,13 @@ Once discovered, MCP tools are available to the Qwen model like built-in tools. 
 
 ## Status Monitoring and Troubleshooting
 
+HTTP MCP transports reject redirects to a different origin (scheme, host, or
+port) to avoid forwarding credentials to another endpoint. If the connection
+reports that a redirect was not followed, configure the final MCP endpoint
+directly and verify that it is trusted before supplying credentials. Ordinary
+MCP connections can follow same-origin redirects. Credentialed Agent Plugin
+connections refuse redirects even within the same origin.
+
 ### Connection States
 
 The MCP integration tracks several states:
@@ -613,7 +629,7 @@ The MCP integration tracks several states:
 
 ### Security Considerations
 
-- **Trust settings:** The `trust` option bypasses all confirmation dialogs. Use cautiously and only for servers you completely control
+- **Trust settings:** The `trust` option bypasses tool confirmation dialogs only in a trusted workspace. Use cautiously and only for servers you completely control
 - **Access tokens:** Be security-aware when configuring environment variables containing API keys or tokens
 - **Sandbox compatibility:** When using sandboxing, ensure MCP servers are available within the sandbox environment
 - **Private data:** Using broadly scoped personal access tokens can lead to information leakage between repositories
@@ -701,10 +717,13 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 
-const server = new McpServer({
-  name: 'prompt-server',
-  version: '1.0.0',
-});
+const server = new McpServer(
+  {
+    name: 'prompt-server',
+    version: '1.0.0',
+  },
+  { maxToolInputElements: 100_000 },
+);
 
 server.registerPrompt(
   'poem-writer',
@@ -784,10 +803,16 @@ qwen mcp add [options] <name> <commandOrUrl> [args...]
 - `-e, --env`: Set environment variables (e.g. -e KEY=value).
 - `-H, --header`: Set HTTP headers for SSE and HTTP transports (e.g. -H "X-Api-Key: abc123" -H "Authorization: Bearer abc123").
 - `--timeout`: Set connection timeout in milliseconds.
-- `--trust`: Trust the server (bypass all tool call confirmation prompts).
+- `--trust`: Trust the server (bypass its tool call confirmations in a trusted workspace).
 - `--description`: Set the description for the server.
 - `--include-tools`: A comma-separated list of tools to include.
 - `--exclude-tools`: A comma-separated list of tools to exclude.
+- `--oauth-client-id`: OAuth client ID for MCP server authentication.
+- `--oauth-client-secret`: OAuth client secret for MCP server authentication.
+- `--oauth-redirect-uri`: OAuth redirect URI (e.g., `https://your-server.com/oauth/callback`). Defaults to `http://localhost:7777/oauth/callback` for local setups. **Important for remote deployments**: Use a public URL ending in `/oauth/callback` and reverse-proxy it to `http://127.0.0.1:7777/oauth/callback`.
+- `--oauth-authorization-url`: OAuth authorization URL.
+- `--oauth-token-url`: OAuth token URL.
+- `--oauth-scopes`: OAuth scopes (comma-separated).
 
 #### Adding an stdio server
 
@@ -832,11 +857,19 @@ qwen mcp add --transport sse sse-server https://api.example.com/sse/
 
 # Example: Adding an SSE server with an authentication header
 qwen mcp add --transport sse secure-sse https://api.example.com/sse/ --header "Authorization: Bearer abc123"
+
+# Example: Adding an OAuth-enabled SSE server
+qwen mcp add --transport sse oauth-server https://api.example.com/sse/ \
+  --oauth-client-id your-client-id \
+  --oauth-redirect-uri https://your-server.com/oauth/callback \
+  --oauth-authorization-url https://provider.example.com/authorize \
+  --oauth-token-url https://provider.example.com/token
 ```
 
-### Managing Servers (`qwen mcp`)
+### Managing Servers (`/mcp`)
 
-To view and manage all MCP servers currently configured, use the `manage` command or simply `qwen mcp`. This opens an interactive TUI dialog where you can:
+To view and manage all MCP servers currently configured, open the `/mcp`
+dialog inside an interactive Qwen Code session. This dialog lets you:
 
 - View all MCP servers with their connection status
 - Enable/disable servers
@@ -847,9 +880,13 @@ To view and manage all MCP servers currently configured, use the `manage` comman
 **Command:**
 
 ```bash
-qwen mcp
-# or
-qwen mcp manage
+qwen
+```
+
+Then enter:
+
+```text
+/mcp
 ```
 
 The management dialog provides a visual interface showing each server's name, configuration details, connection status, and available tools/prompts.

@@ -22,6 +22,14 @@ import { AuthType } from '../core/contentGenerator.js';
 import type { ContentGeneratorConfig } from '../core/contentGenerator.js';
 import { DEFAULT_QWEN_MODEL } from '../config/models.js';
 import {
+  QWEN_OAUTH_TOKEN_PLACEHOLDER,
+  QWEN_SUBSCRIPTION_BASE_URL,
+  QWEN_SUBSCRIPTION_MODEL,
+  QWEN_SUBSCRIPTION_TOKEN_PLACEHOLDER,
+} from '../qwen/oauth-config.js';
+import { defaultModalities } from '../core/modalityDefaults.js';
+import { knownTokenLimit } from '../core/tokenLimits.js';
+import {
   resolveField,
   resolveOptionalField,
   layer,
@@ -106,6 +114,35 @@ export interface ModelConfigResolutionResult {
 }
 
 /**
+ * Applies QWEN_CODE_API_TIMEOUT_MS env override if modelProvider has not set a timeout.
+ * Precedence: modelProvider > env > settings > default
+ * Mutates generationConfig and sources in-place.
+ */
+function applyTimeoutEnvOverride(
+  env: Record<string, string | undefined>,
+  generationConfig: Partial<ContentGeneratorConfig>,
+  sources: ConfigSources,
+  modelProvider?: ModelProviderConfig,
+): void {
+  if (modelProvider?.generationConfig?.timeout !== undefined) return;
+
+  const raw = env['QWEN_CODE_API_TIMEOUT_MS'];
+  if (raw === undefined) return;
+
+  const trimmed = raw.trim();
+  // Accept a non-negative integer; `0` disables the request timeout downstream
+  // (see resolveRequestTimeout). Malformed values are ignored (keep default).
+  if (!/^\d+$/.test(trimmed)) return;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) return;
+  generationConfig.timeout = parsed;
+  sources['timeout'] = {
+    kind: 'env',
+    envKey: 'QWEN_CODE_API_TIMEOUT_MS',
+  };
+}
+
+/**
  * Resolve model configuration from all input sources.
  *
  * This is the single entry point for model configuration resolution.
@@ -122,6 +159,52 @@ export function resolveModelConfig(
   const { authType, cli, settings, env, modelProvider, proxy } = input;
   const warnings: string[] = [];
   const sources: ConfigSources = {};
+
+  if (authType === AuthType.QWEN_SUBSCRIPTION) {
+    if (cli?.baseUrl && cli.baseUrl !== QWEN_SUBSCRIPTION_BASE_URL) {
+      throw new Error('Qwen Subscription does not support gateway overrides.');
+    }
+    const model =
+      modelProvider?.id ??
+      cli?.model ??
+      settings?.model ??
+      QWEN_SUBSCRIPTION_MODEL;
+    const config: ContentGeneratorConfig = {
+      authType,
+      model,
+      baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+      apiKey: QWEN_SUBSCRIPTION_TOKEN_PLACEHOLDER,
+      modalities: defaultModalities(model),
+      proxy,
+    };
+    for (const field of [
+      'timeout',
+      'streamIdleTimeoutMs',
+      'streamMaxLifetimeMs',
+      'maxRetries',
+      'retryInitialDelayMs',
+      'retryMaxDelayMs',
+      'retryErrorCodes',
+    ] as const) {
+      const value = settings?.generationConfig?.[field];
+      if (value !== undefined) {
+        Object.assign(config, { [field]: value });
+        sources[field] = settingsSource(`model.generationConfig.${field}`);
+      }
+    }
+    applyTimeoutEnvOverride(env, config, sources);
+    for (const field of [
+      'authType',
+      'model',
+      'baseUrl',
+      'apiKey',
+      'modalities',
+    ]) {
+      sources[field] = computedSource('Qwen Subscription fixed configuration');
+    }
+    if (proxy) sources['proxy'] = computedSource('Config.getProxy()');
+    return { config, sources, warnings };
+  }
 
   // Special handling for Qwen OAuth
   if (authType === AuthType.QWEN_OAUTH) {
@@ -231,11 +314,10 @@ export function resolveModelConfig(
   let apiKeyEnvKey: string | undefined;
   if (authType && modelProvider?.envKey) {
     apiKeyEnvKey = modelProvider.envKey;
-    sources['apiKeyEnvKey'] = modelProvidersSource(
-      authType,
-      modelProvider.id,
-      'envKey',
-    );
+    sources['apiKeyEnvKey'] = {
+      ...modelProvidersSource(authType, modelProvider.id, 'envKey'),
+      envKey: modelProvider.envKey,
+    };
   }
 
   // ---- Generation Config (from settings or modelProvider) ----
@@ -243,9 +325,13 @@ export function resolveModelConfig(
     settings?.generationConfig,
     modelProvider?.generationConfig,
     authType,
-    modelProvider?.id,
+    modelProvider?.id ?? modelResult.value,
     sources,
+    baseUrlResult?.value,
   );
+
+  // ---- Env override: QWEN_CODE_API_TIMEOUT_MS ----
+  applyTimeoutEnvOverride(env, generationConfig, sources, modelProvider);
 
   // Build final config
   const config: ContentGeneratorConfig = {
@@ -325,10 +411,13 @@ function resolveQwenOAuthConfig(
     sources,
   );
 
+  // ---- Env override: QWEN_CODE_API_TIMEOUT_MS ----
+  applyTimeoutEnvOverride(input.env, generationConfig, sources, modelProvider);
+
   const config: ContentGeneratorConfig = {
     authType: AuthType.QWEN_OAUTH,
     model: resolvedModel,
-    apiKey: 'QWEN_OAUTH_DYNAMIC_TOKEN',
+    apiKey: QWEN_OAUTH_TOKEN_PLACEHOLDER,
     proxy,
     ...generationConfig,
   };
@@ -345,6 +434,7 @@ function resolveGenerationConfig(
   authType: AuthType | undefined,
   modelId: string | undefined,
   sources: ConfigSources,
+  baseUrl?: string,
 ): Partial<ContentGeneratorConfig> {
   const result: Partial<ContentGeneratorConfig> = {};
 
@@ -363,6 +453,36 @@ function resolveGenerationConfig(
       (result as any)[field] = settingsConfig[field];
       sources[field] = settingsSource(`model.generationConfig.${field}`);
     }
+  }
+
+  // contextWindowSize fallback: auto-detect from model when neither
+  // modelProvider nor settings supplied it. Only known models are stamped —
+  // unknown models keep `undefined` so downstream `?? DEFAULT_TOKEN_LIMIT`
+  // consumers apply the generic default without a misleading
+  // 'auto-detected' source label.
+  if (result.contextWindowSize === undefined && modelId) {
+    const knownLimit = knownTokenLimit(modelId, 'input', { baseUrl });
+    if (knownLimit !== undefined) {
+      result.contextWindowSize = knownLimit;
+      sources['contextWindowSize'] = computedSource('auto-detected from model');
+    }
+  }
+
+  // modalities fallback: auto-detect from model when neither modelProvider nor
+  // settings supplied it. Mirrors modelRegistry.resolveModelConfig and
+  // modelsConfig.applyResolvedModelDefaults so all paths agree on which models
+  // are multimodal — without this, env-var-only setups silently drop @image
+  // attachments for image-capable models (issue #4219).
+  //
+  // Invariant: defaultModalities() returns `{}` (text-only) for unknown
+  // models, never `undefined`. After this fallback runs with a known modelId,
+  // `result.modalities` is always defined. Downstream code must NOT branch
+  // on `modalities === undefined` to mean "unresolved" — use the sources map
+  // (kind === 'computed' vs 'modelProviders'/'settings') if that distinction
+  // matters.
+  if (result.modalities === undefined && modelId) {
+    result.modalities = defaultModalities(modelId);
+    sources['modalities'] = computedSource('auto-detected from model');
   }
 
   return result;

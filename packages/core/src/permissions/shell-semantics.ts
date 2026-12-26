@@ -33,6 +33,18 @@
 
 import nodePath from 'node:path';
 import os from 'node:os';
+import {
+  decodeAnsiCBytes,
+  decodeAnsiCEscape,
+  stripShellWrapper,
+} from '../utils/shell-utils.js';
+import { createDebugLogger } from '../utils/debugLogger.js';
+import {
+  normalizeDomainHostname,
+  splitCompoundCommandSegments,
+} from './rule-parser.js';
+
+const shellSemanticsDebugLogger = createDebugLogger('SHELL_SEMANTICS');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -59,6 +71,17 @@ export interface ShellOperation {
   filePath?: string;
   /** Domain name without port (for web_fetch operations). */
   domain?: string;
+  /**
+   * True when this operation was extracted after a dynamic `cd` whose target
+   * cannot be statically resolved. Consumers that enforce protected relative
+   * paths should treat this as conservative signal, not as a concrete path.
+   */
+  cwdUnknown?: boolean;
+  /**
+   * True when `cwdUnknown` may affect the extracted file path. Absolute paths
+   * do not depend on cwd; relative redirect/path arguments do.
+   */
+  pathMayDependOnCwd?: boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -71,25 +94,150 @@ export interface ShellOperation {
  *
  * The input should be a single simple command (already split from compound
  * commands via `splitCompoundCommand`).
+ *
+ * Quote removal hides whether a `&` was typed bare: `>&1` duplicates a file
+ * descriptor, but `>"&1"` and `>\&1` write a file named `&1`. When
+ * `fdRedirects` is given, it receives the index of each token that starts
+ * with `>&`, `1>&`, `2>&` or `<&` whose `>`/`<` and `&` were both unquoted.
+ * Bash reads an unquoted `-` right after such an operator as "close" and the
+ * rest of the word as an argument: `rm >&-notes.txt` closes stdout and
+ * removes `notes.txt`. That rest becomes its own token after the redirect
+ * token, and `fdCloses` receives the redirect token's index.
  */
-function tokenize(command: string): string[] {
+function tokenize(
+  command: string,
+  fdRedirects?: Set<number>,
+  fdCloses?: Set<number>,
+  /** Parallel bare marks per pushed token; '1' = typed unquoted and unescaped. */
+  bares?: string[],
+): string[] {
   const tokens: string[] = [];
   let current = '';
+  // One char per char of `current`: '1' if typed unquoted and unescaped.
+  let bare = '';
+  let wordStarted = false;
+  let tildeQuoted = false;
+  let ansiCBytes: number[] = [];
+  const flushAnsiC = () => {
+    if (ansiCBytes.length === 0) return;
+    const text = decodeAnsiCBytes(ansiCBytes);
+    current += text;
+    bare += '0'.repeat(text.length);
+    ansiCBytes = [];
+  };
   let inSingle = false;
   let inDouble = false;
+  // `$'…'` keeps its own quote state: `\'` does not close it and `\n` is a
+  // newline in the word rather than layout, so escapes decode here.
+  let inAnsiC = false;
+  // A NUL ends the word bash builds inside an ANSI-C quote: `$'a\0b'c` is
+  // the word `ac`. Once set, the scan skips to the segment's closing quote
+  // without emitting anything; a following concatenation still appends.
+  let ansiCTruncated = false;
   let escaped = false;
+  // The second `$` of `$$` (the PID) cannot open `$'…'` or `$"…"`: the
+  // quote after it is an ordinary quote.
+  let pendingDollar = false;
 
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!;
+    if (
+      !inSingle &&
+      !inAnsiC &&
+      !escaped &&
+      ch === '\\' &&
+      command[i + 1] === '\n'
+    ) {
+      i++;
+      continue;
+    }
+    const afterDollar = pendingDollar;
+    pendingDollar = false;
 
+    if (inAnsiC) {
+      if (ansiCTruncated) {
+        // Skip an escaped character so `\'` does not read as the close.
+        if (ch === '\\') {
+          i++;
+          continue;
+        }
+        if (ch === "'") {
+          inAnsiC = false;
+          ansiCTruncated = false;
+        }
+        continue;
+      }
+      if (ch === '\\') {
+        const escape = decodeAnsiCEscape(command, i);
+        if (!escape) {
+          ansiCBytes.push(0x5c);
+          continue;
+        }
+        if (escape.bytes.includes(0)) {
+          ansiCTruncated = true;
+          i += escape.length - 1;
+          continue;
+        }
+        for (const byte of escape.bytes) ansiCBytes.push(byte);
+        i += escape.length - 1;
+        continue;
+      }
+      if (ch === "'") {
+        inAnsiC = false;
+        continue;
+      }
+      const literal = String.fromCodePoint(command.codePointAt(i)!);
+      for (const byte of Buffer.from(literal)) ansiCBytes.push(byte);
+      i += literal.length - 1;
+      continue;
+    }
+
+    let quoteAt = i + 1;
+    while (ch === '$' && command.startsWith('\\\n', quoteAt)) quoteAt += 2;
+    if (!(ch === '$' && command[quoteAt] === "'")) flushAnsiC();
+    if (ch === "'" || ch === '"' || ch === '\\') {
+      if (!current.includes('/')) tildeQuoted = true;
+      wordStarted = true;
+    }
     if (escaped) {
+      // Inside double quotes, POSIX only interprets `\` before `$`, `` ` ``,
+      // `"`, `\`, or newline (handled above). Keep `\` literal for all other
+      // characters (e.g. `\ ` in a wrapped inline script) so re-parsing matches
+      // shell-utils' quote-removal semantics.
+      if (inDouble && ch !== '$' && ch !== '`' && ch !== '"' && ch !== '\\') {
+        current += '\\';
+        bare += '0';
+      }
       current += ch;
+      bare += '0';
       escaped = false;
       continue;
     }
     if (ch === '\\' && !inSingle) {
       escaped = true;
       continue;
+    }
+    // `$'…'` opens an ANSI-C word; `$"…"` is locale quoting, which quotes
+    // like a double-quoted word. Only the introducer is skipped; a
+    // backslash-newline between `$` and the quote is removed first.
+    if (ch === '$' && !inSingle && !inDouble && !afterDollar) {
+      let next = i + 1;
+      while (command[next] === '\\' && command[next + 1] === '\n') next += 2;
+      if (command[next] === "'") {
+        wordStarted = true;
+        if (!current.includes('/')) tildeQuoted = true;
+        inAnsiC = true;
+        i = next;
+        continue;
+      }
+      if (command[next] === '"') {
+        wordStarted = true;
+        if (!current.includes('/')) tildeQuoted = true;
+        inDouble = true;
+        i = next;
+        continue;
+      }
+      pendingDollar = true;
     }
     if (ch === "'" && !inDouble) {
       inSingle = !inSingle;
@@ -100,16 +248,115 @@ function tokenize(command: string): string[] {
       continue;
     }
     if (!inSingle && !inDouble && (ch === ' ' || ch === '\t')) {
-      if (current) {
-        tokens.push(current);
+      if (wordStarted) {
+        if (tildeQuoted && current.startsWith('~')) bare = '0' + bare.slice(1);
+        if (current) {
+          pushToken(tokens, current, bare, fdRedirects, fdCloses, bares);
+        } else {
+          tokens.push('');
+          bares?.push('');
+        }
         current = '';
+        bare = '';
+        wordStarted = false;
+        tildeQuoted = false;
       }
       continue;
     }
     current += ch;
+    wordStarted = true;
+    bare += inSingle || inDouble ? '0' : '1';
   }
-  if (current) tokens.push(current);
+  flushAnsiC();
+  if (tildeQuoted && current.startsWith('~')) bare = '0' + bare.slice(1);
+  if (current) pushToken(tokens, current, bare, fdRedirects, fdCloses, bares);
+  else if (wordStarted) {
+    tokens.push('');
+    bares?.push('');
+  }
   return tokens;
+}
+
+/**
+ * The words of one simple shell command after quote removal, ANSI-C `$'…'`
+ * decoding and `\`-newline joining. The amend guard matches on these so a
+ * quote-split spelling (`git com''mit --amend`) is read as the word bash runs.
+ */
+export function shellWords(command: string): string[] {
+  return tokenize(command);
+}
+
+function pushToken(
+  tokens: string[],
+  token: string,
+  bare: string,
+  fdRedirects: Set<number> | undefined,
+  fdCloses?: Set<number>,
+  bares?: string[],
+): void {
+  // Right after an unquoted `>&`, `N>&` or `<&`, bash reads an unquoted `-`
+  // as "close the descriptor" and starts a new word after it:
+  // `rm >&-notes.txt` closes stdout and removes `notes.txt`. The redirect
+  // token keeps the whole word (see extractRedirects) and the rest of the
+  // word follows it as an argument. The new word can close again
+  // (`rm >&->&-notes.txt`); a loop handles that, so a long chain can't
+  // overflow the stack, and only the first redirect keeps the whole word,
+  // as on `main`: the closes after it open no file.
+  let chained = false;
+  for (;;) {
+    if (token === '{' || token === '}') return;
+    const normalized = trimShellSyntax(token, bare);
+    if (!normalized) return;
+    // trimShellSyntax only drops leading `(` and trailing `)`/`&`.
+    const start = /^\(*/.exec(token)![0].length;
+    const normBare = bare.slice(start, start + normalized.length);
+    if (!fdRedirects) {
+      tokens.push(normalized);
+      bares?.push(normBare);
+      return;
+    }
+    const op = /^[12]?>&|^<&/.exec(normalized)?.[0];
+    if (!op || normBare.slice(op.length - 2, op.length) !== '11') {
+      tokens.push(normalized);
+      bares?.push(normBare);
+      return;
+    }
+    const close = op.length;
+    const closes = normalized[close] === '-' && normBare[close] === '1';
+    if (!closes || normalized.length === close + 1) {
+      fdRedirects.add(tokens.length);
+      tokens.push(normalized);
+      bares?.push(normBare);
+      return;
+    }
+    if (!chained) {
+      fdRedirects.add(tokens.length);
+      fdCloses?.add(tokens.length);
+      tokens.push(normalized);
+      bares?.push(normBare);
+      chained = true;
+    }
+    token = normalized.slice(close + 1);
+    bare = normBare.slice(close + 1);
+  }
+}
+
+function trimShellSyntax(token: string, bare: string): string {
+  let start = 0;
+  let end = token.length;
+
+  while (start < end && token[start] === '(') {
+    start++;
+  }
+  while (end > start) {
+    const ch = token[end - 1];
+    // A quoted or escaped `)` or `&` is part of the word: `>"x&"` writes
+    // `x&`, `>"notes)"` writes `notes)`.
+    if ((ch !== ')' && ch !== '&') || bare[end - 1] !== '1') break;
+    end--;
+  }
+
+  return token.slice(start, end);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -124,23 +371,34 @@ function tokenize(command: string): string[] {
  * paths are consistent across platforms and compatible with picomatch / the
  * permission rule matching system.
  */
-function resolvePath(p: string, cwd: string): string {
+function resolvePath(p: string, cwd: string, bare?: string): string {
   // Normalize inputs to forward slashes for consistent cross-platform handling
   const normP = p.replace(/\\/g, '/');
   const normCwd = cwd.replace(/\\/g, '/');
 
-  if (normP === '~' || normP.startsWith('~/')) {
+  // Only a tilde the user typed unquoted expands: `"~/x"` and `$'\x7e/x'`
+  // both decode to `~/x`, and bash opens the literal directory `~` — expanding
+  // it invented a path under $HOME that no rule can match.
+  const tildeIsBare = bare === undefined || bare.startsWith('1');
+  if (tildeIsBare && (normP === '~' || normP.startsWith('~/'))) {
     const homeDir = os.homedir().replace(/\\/g, '/');
     const rest = normP.slice(1); // '' or '/some/path'
     // nodePath.posix.join handles the rest correctly:
     // join('C:/Users/foo', '/.ssh/id_rsa') → 'C:/Users/foo/.ssh/id_rsa'
     return rest ? nodePath.posix.join(homeDir, rest) : homeDir;
   }
-  // isAbsolute check: handle both POSIX (/foo) and Windows (C:\foo) absolute paths
-  if (nodePath.isAbsolute(normP) || normP.startsWith('/')) {
+  if (isShellAbsolutePath(normP)) {
     return normP;
   }
   return nodePath.posix.join(normCwd, normP);
+}
+
+function isShellAbsolutePath(p: string): boolean {
+  return p.startsWith('/') || /^[A-Za-z]:\//.test(p.replace(/\\/g, '/'));
+}
+
+function isEnvAssignmentToken(token: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*=/.test(token);
 }
 
 /**
@@ -172,6 +430,65 @@ interface RedirectResult {
 }
 
 /**
+ * A bash /dev/tcp/<host>/<port> or /dev/udp/... redirect target opens a
+ * network socket, not a file. Such targets must not be reported as file
+ * reads/writes.
+ */
+function isNetworkPseudoDevice(target: string): boolean {
+  return /^\/dev\/(tcp|udp)\//.test(target);
+}
+
+/**
+ * Index where bash ends the word and starts an unquoted redirection operator.
+ *
+ * A quoted or escaped `<`, `>`, `&` or `|` stays inside the word, so `'>'>file`
+ * is the word `>` followed by the redirect `>file`, and `'&'>file` is the
+ * word `&` followed by the same redirect. The tokenizer keeps both in one
+ * token, and the masked spelling alone would hide the real operator.
+ *
+ * The character set is the mask's, and has to stay in step with it: `|` joined
+ * that set when a quoted `|` stopped being read as the clobber operator, and
+ * leaving it out here kept the opposite hole open. `"|" >file` (spaced) was
+ * seen while `"|">file` was not, so bash wrote the file and no rule saw a
+ * write at all — `echo '{}' "|">.qwen/settings.json` overwrites the settings
+ * file under a `Write(.qwen/settings.json)` deny, measured on base as well as
+ * here. `&`, `>` and `<` never had the gap.
+ */
+function operatorAfterMaskedOperator(
+  token: string,
+  bare: string | undefined,
+): number {
+  if (bare === undefined || bare.length !== token.length) return -1;
+  for (let index = 1; index < token.length; index++) {
+    if (bare[index] !== '1') continue;
+    const previous = token[index - 1]!;
+    if (bare[index - 1] === '1' || !'<>&|'.includes(previous)) continue;
+    if (!/^(?:&>>|&>|>>|>|<<|<)/.test(token.slice(index))) continue;
+    return index;
+  }
+  return -1;
+}
+
+/**
+ * The file that `>&word`, `N>&word` or `<&word` opens, or undefined when it
+ * only duplicates or closes a descriptor (`2>&1`, `>&2`, `<&0`, `2>&-`).
+ *
+ * `>&file` and `1>&file` write `file` (stdout and stderr). `2>&file` and
+ * `<&file` are errors in bash; treating them as file operations keeps the
+ * check strict. A `$`/backtick word may expand to a descriptor or a file, so
+ * it keeps the literal `&word` write.
+ */
+function fdRedirectFile(word: string): string | undefined {
+  if (/^(\d+|-)$/.test(word)) return undefined;
+  if (isDynamicShellPath(word)) return `&${word}`;
+  if (word === '/dev/null' || isNetworkPseudoDevice(word)) return undefined;
+  // An unquoted leading `-` never gets here (see `fdCloses`), so a `-` still
+  // here was quoted or escaped: `>&"-x"` writes the file `-x`, it isn't a flag.
+  if (word.startsWith('-') || looksLikePath(word)) return word;
+  return undefined;
+}
+
+/**
  * Extract I/O redirections from a token array.
  *
  * Modifies `tokens` in-place to remove redirect operators and their targets.
@@ -179,48 +496,132 @@ interface RedirectResult {
  *
  * Handles:
  *   `> file`   `>> file`  `< file`   (with or without space)
+ *   `>| file`  `N>| file`            (the clobber override: same write as `>`)
  *   `2> file`  `2>> file` `&> file`  `&>> file`
- *   Combined forms: `>file`, `>>file`, `2>/dev/null`
+ *   Combined forms: `>file`, `>>file`, `1>file`, `2>/dev/null`, `>|file`
+ *
+ * `fdRedirects` holds the indices that `tokenize` found to start with an
+ * unquoted `>&`, `N>&` or `<&`, and `fdCloses` those of them that close the
+ * descriptor with an unquoted `-` and pass the rest of the word on.
  */
-function extractRedirects(tokens: string[], cwd: string): RedirectResult {
+function extractRedirects(
+  tokens: string[],
+  cwd: string,
+  fdRedirects: ReadonlySet<number>,
+  fdCloses: ReadonlySet<number> = new Set(),
+  bares?: string[],
+): RedirectResult {
   const readFiles: string[] = [];
   const writeFiles: string[] = [];
   const toRemove = new Set<number>();
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i]!;
+    const tokBare = bares?.[i];
+    const syntax =
+      tokBare === undefined
+        ? tok
+        : tok
+            .split('')
+            .map((character, index) =>
+              // `|` belongs here: `>"|"file` and `>\|file` are plain writes to
+              // a file whose name starts with `|`, not shell pipes. Leaving it
+              // un-masked made the quoted form read as the `>|` clobber, and the
+              // reported target lost its leading `|` — `>"|/../".qwen/settings.json`
+              // normalised to `.qwen/settings.json`, which bypassed the deny.
+              // Masking keeps the pipe visible to bash but out of the syntax
+              // match, so the quoted forms fall back to the existing `>` branch
+              // and the target is sliced from the original token, as on base.
+              '<>&|'.includes(character) && tokBare[index] !== '1'
+                ? '\0'
+                : character,
+            )
+            .join('');
+    const targetBare = (index: number): string | undefined => bares?.[index];
+
+    // ── `>&word`, `N>&word`, `<&word` with an unquoted `>&`/`<&` ─────────
+    const fdOp = fdRedirects.has(i)
+      ? /^(?:[12]?>&|<&)/.exec(tok)?.[0]
+      : undefined;
+    if (fdOp) {
+      toRemove.add(i);
+      // `>&-word`: bash passes `word` to the command, and only the command
+      // knows what it does with it. The parser doesn't know every command
+      // and drops numbers and `$` words as arguments (`tee >&-2` writes
+      // `2`), so the whole word also stays a file operation, as it was
+      // before `-` was split off.
+      const file = fdCloses.has(i)
+        ? `&${tok.slice(fdOp.length)}`
+        : fdRedirectFile(tok.slice(fdOp.length));
+      if (file !== undefined) {
+        (fdOp === '<&' ? readFiles : writeFiles).push(
+          resolvePath(file, cwd, tokBare?.slice(fdOp.length)),
+        );
+      }
+      continue;
+    }
 
     // ── Separate-token redirect operators ─────────────────────────────────
-    if (tok === '>' || tok === '1>') {
+    // `>|` and `N>|` are bash's clobber override: the same write as `>` / `N>`,
+    // spelled to defeat `noclobber`. Reading them as anything else loses a
+    // write to a protected path.
+    if (
+      syntax === '>' ||
+      syntax === '1>' ||
+      syntax === '>|' ||
+      syntax === '1>|'
+    ) {
       const target = tokens[i + 1];
       if (target && looksLikePath(target)) {
-        writeFiles.push(resolvePath(target, cwd));
+        if (!isNetworkPseudoDevice(target)) {
+          writeFiles.push(resolvePath(target, cwd, targetBare(i + 1)));
+        }
         toRemove.add(i);
         toRemove.add(i + 1);
         i++;
       }
-    } else if (tok === '>>' || tok === '1>>') {
+    } else if (syntax === '>>' || syntax === '1>>') {
       const target = tokens[i + 1];
       if (target && looksLikePath(target)) {
-        writeFiles.push(resolvePath(target, cwd));
+        if (!isNetworkPseudoDevice(target)) {
+          writeFiles.push(resolvePath(target, cwd, targetBare(i + 1)));
+        }
         toRemove.add(i);
         toRemove.add(i + 1);
         i++;
       }
-    } else if (tok === '<') {
+    } else if (syntax === '<<' || syntax === '<<-') {
+      toRemove.add(i);
+      if (tokens[i + 1]) {
+        toRemove.add(i + 1);
+        i++;
+      }
+    } else if (syntax === '<') {
       const target = tokens[i + 1];
       if (target && looksLikePath(target)) {
-        readFiles.push(resolvePath(target, cwd));
+        if (!isNetworkPseudoDevice(target)) {
+          readFiles.push(resolvePath(target, cwd, targetBare(i + 1)));
+        }
         toRemove.add(i);
         toRemove.add(i + 1);
         i++;
       }
-    } else if (tok === '2>' || tok === '2>>' || tok === '&>' || tok === '&>>') {
+    } else if (
+      syntax === '2>' ||
+      syntax === '2>>' ||
+      syntax === '&>' ||
+      syntax === '&>>' ||
+      syntax === '2>|'
+    ) {
       // stderr / combined redirect — consume target
       const target = tokens[i + 1];
       if (target) {
-        if (target !== '/dev/null' && looksLikePath(target)) {
-          writeFiles.push(resolvePath(target, cwd));
+        if (
+          target !== '/dev/null' &&
+          looksLikePath(target) &&
+          !isNetworkPseudoDevice(target)
+        ) {
+          writeFiles.push(resolvePath(target, cwd, targetBare(i + 1)));
         }
         toRemove.add(i);
         toRemove.add(i + 1);
@@ -229,26 +630,80 @@ function extractRedirects(tokens: string[], cwd: string): RedirectResult {
     }
     // ── Combined redirect tokens without space: `>file`, `>>file`, etc. ───
     else {
-      const m = tok.match(/^(>>|>|2>>|2>|&>>|&>|<)(.+)$/);
+      const split = operatorAfterMaskedOperator(tok, tokBare);
+      const redirectText = split > 0 ? tok.slice(split) : tok;
+      const redirectBare = split > 0 ? tokBare?.slice(split) : tokBare;
+      const fdOp = split > 0 ? /^(?:[12]?>&|<&)/.exec(redirectText)?.[0] : null;
+      if (fdOp) {
+        const file = fdRedirectFile(redirectText.slice(fdOp.length));
+        if (file !== undefined) {
+          (fdOp === '<&' ? readFiles : writeFiles).push(
+            resolvePath(file, cwd, redirectBare?.slice(fdOp.length)),
+          );
+        }
+        tokens[i] = tok.slice(0, split);
+        if (bares !== undefined) bares[i] = tokBare!.slice(0, split);
+        continue;
+      }
+      // Match the operator on the masked spelling after the quoted word too:
+      // in `'>'>"|"file` the redirect is a plain `>` and the quoted `|` starts
+      // the file name, so `>|` must not claim the target's first character.
+      // The length is unchanged, so the target is still sliced from `tok`.
+      const matchText = split > 0 ? syntax.slice(split) : syntax;
+      const m = matchText.match(
+        /^(<<-?|1>\||2>\||>\||1>>|1>|>>|>|2>>|2>|&>>|&>|<)([\s\S]+)$/,
+      );
       if (m) {
         const op = m[1]!;
-        const target = m[2]!;
-        if (target !== '/dev/null' && looksLikePath(target)) {
-          if (op === '<') {
-            readFiles.push(resolvePath(target, cwd));
+        const targetStart = Math.max(split, 0) + op.length;
+        const target = tok.slice(targetStart);
+        if (op.startsWith('<<')) {
+          if (split > 0) {
+            tokens[i] = tok.slice(0, split);
+            if (bares !== undefined) bares[i] = tokBare!.slice(0, split);
           } else {
-            writeFiles.push(resolvePath(target, cwd));
+            toRemove.add(i);
+          }
+          continue;
+        }
+        if (
+          target !== '/dev/null' &&
+          looksLikePath(target) &&
+          !isNetworkPseudoDevice(target)
+        ) {
+          const file = resolvePath(target, cwd, tokBare?.slice(targetStart));
+          if (op === '<') {
+            readFiles.push(file);
+          } else {
+            writeFiles.push(file);
           }
         }
-        toRemove.add(i);
+        if (split > 0) {
+          tokens[i] = tok.slice(0, split);
+          if (bares !== undefined) bares[i] = tokBare!.slice(0, split);
+        } else {
+          toRemove.add(i);
+        }
+      } else if (split > 0) {
+        // A quoted operator before a descriptor duplication or control
+        // syntax (`'>'>&1`): the quoted word stays, the rest opens no file.
+        tokens[i] = tok.slice(0, split);
+        if (bares !== undefined) bares[i] = tokBare!.slice(0, split);
       }
     }
   }
 
-  // Remove redirect tokens from the array in-place
+  // Remove redirect tokens in-place, compacting the index-parallel marking
+  // with the SAME index set: a caller reads a token's marking by position, so
+  // filtering one array without the other desyncs every later index.
   const filtered = tokens.filter((_, idx) => !toRemove.has(idx));
   tokens.length = 0;
   tokens.push(...filtered);
+  if (bares !== undefined) {
+    const filteredBares = bares.filter((_, idx) => !toRemove.has(idx));
+    bares.length = 0;
+    bares.push(...filteredBares);
+  }
 
   return { readFiles, writeFiles };
 }
@@ -279,15 +734,103 @@ function getPositionalArgs(
       positional.push(arg);
       continue;
     }
+    const equalsIndex = arg.indexOf('=');
+    if (equalsIndex > 0 && flagsWithValue.has(arg.slice(0, equalsIndex))) {
+      continue;
+    }
     // Flag: check if it consumes the next token
     if (flagsWithValue.has(arg)) {
       skipNext = true;
+      continue;
+    }
+    for (const flag of flagsWithValue) {
+      if (isAttachedShortFlagValue(arg, flag)) {
+        break;
+      }
+      if (
+        flag.startsWith('-') &&
+        !flag.startsWith('--') &&
+        flag.length === 2 &&
+        hasCombinedShortFlag(arg, flag.slice(1))
+      ) {
+        skipNext = true;
+        break;
+      }
     }
     // Flags combined with their value in the same token (`-n10`) are ignored
     // because looksLikePath will filter out anything starting with `-`.
   }
 
   return positional;
+}
+
+function getFlagValue(
+  args: string[],
+  shortName: string,
+  longName: string,
+): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === shortName || arg === longName) {
+      return args[i + 1];
+    }
+    if (arg.startsWith(`${longName}=`)) {
+      return arg.slice(longName.length + 1);
+    }
+    if (isAttachedShortFlagValue(arg, shortName)) {
+      return arg.slice(shortName.length).replace(/^=/, '');
+    }
+    if (hasCombinedShortFlag(arg, shortName.slice(1))) {
+      return args[i + 1];
+    }
+  }
+  return undefined;
+}
+
+function targetDirectoryPath(args: string[], cwd: string): string | undefined {
+  const target = getFlagValue(args, '-t', '--target-directory');
+  if (!target || !looksLikePath(target)) return undefined;
+  return resolvePath(target, cwd);
+}
+
+function targetDirectoryWrites(
+  targetDir: string,
+  sources: string[],
+): ShellOperation[] {
+  return sources.map((source) => ({
+    virtualTool: 'write_file',
+    filePath: nodePath.posix.join(
+      targetDir,
+      nodePath.posix.basename(source.replace(/\\/g, '/')),
+    ),
+  }));
+}
+
+function writeOpForFlag(
+  args: string[],
+  cwd: string,
+  shortName: string,
+  longName: string,
+): ShellOperation | undefined {
+  const target = getFlagValue(args, shortName, longName);
+  if (!target || !looksLikePath(target)) return undefined;
+  return { virtualTool: 'write_file', filePath: resolvePath(target, cwd) };
+}
+
+function hasCombinedShortFlag(arg: string, flag: string): boolean {
+  return (
+    arg.startsWith('-') && !arg.startsWith('--') && arg.slice(1).includes(flag)
+  );
+}
+
+function isAttachedShortFlagValue(arg: string, flag: string): boolean {
+  return (
+    flag.startsWith('-') &&
+    !flag.startsWith('--') &&
+    flag.length === 2 &&
+    arg.startsWith(flag) &&
+    arg.length > flag.length
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -330,7 +873,7 @@ function listOps(
 function webOp(url: string): ShellOperation | null {
   try {
     const normalized = url.includes('://') ? url : `https://${url}`;
-    const domain = new URL(normalized).hostname;
+    const domain = normalizeDomainHostname(new URL(normalized).hostname);
     return domain ? { virtualTool: 'web_fetch', domain } : null;
   } catch {
     return null;
@@ -586,26 +1129,31 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
         '--width',
       ]),
     ),
-  sort: (a, d) =>
-    readOps(
-      a,
-      d,
-      new Set([
-        '-k',
-        '-t',
-        '-T',
-        '--output',
-        '-o',
-        '--field-separator',
-        '--key',
-        '--temporary-directory',
-        '--compress-program',
-        '--batch-size',
-        '--parallel',
-        '--random-source',
-        '--sort',
-      ]),
-    ),
+  sort: (a, d) => {
+    const output = writeOpForFlag(a, d, '-o', '--output');
+    return [
+      ...readOps(
+        a,
+        d,
+        new Set([
+          '-k',
+          '-t',
+          '-T',
+          '--output',
+          '-o',
+          '--field-separator',
+          '--key',
+          '--temporary-directory',
+          '--compress-program',
+          '--batch-size',
+          '--parallel',
+          '--random-source',
+          '--sort',
+        ]),
+      ),
+      ...(output ? [output] : []),
+    ];
+  },
   uniq: (a, d) =>
     readOps(
       a,
@@ -721,8 +1269,8 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
       '--max-count',
       '--after-context',
       '--before-context',
-      '-n',
-      '--line-number',
+      // -n/--line-number only print line numbers. They take no argument;
+      // treating them as value flags consumes the pattern and drops the file.
       '--label',
       '-D',
       '--devices',
@@ -948,12 +1496,18 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
       if (looksLikePath(arg)) startingPoints.push(resolvePath(arg, cwd));
     }
     if (startingPoints.length === 0) {
-      return [{ virtualTool: 'list_directory', filePath: cwd }];
+      return [
+        { virtualTool: 'list_directory', filePath: cwd },
+        ...extractFindExecOps(args, cwd),
+      ];
     }
-    return startingPoints.map((p) => ({
-      virtualTool: 'list_directory' as const,
-      filePath: p,
-    }));
+    return [
+      ...startingPoints.map((p) => ({
+        virtualTool: 'list_directory' as const,
+        filePath: p,
+      })),
+      ...extractFindExecOps(args, cwd),
+    ];
   },
 
   tree: (args, cwd) =>
@@ -1036,6 +1590,7 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
       })),
 
   cp: (args, cwd) => {
+    const targetDir = targetDirectoryPath(args, cwd);
     const flagsWithValue = new Set([
       '-S',
       '--suffix',
@@ -1053,6 +1608,15 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
       looksLikePath,
     );
     if (positional.length === 0) return [];
+    if (targetDir) {
+      return [
+        ...positional.map((p) => ({
+          virtualTool: 'read_file' as const,
+          filePath: resolvePath(p, cwd),
+        })),
+        ...targetDirectoryWrites(targetDir, positional),
+      ];
+    }
     if (positional.length === 1) {
       return [
         {
@@ -1073,6 +1637,7 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
   },
 
   mv: (args, cwd) => {
+    const targetDir = targetDirectoryPath(args, cwd);
     const flagsWithValue = new Set([
       '-S',
       '--suffix',
@@ -1085,6 +1650,15 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
     const positional = getPositionalArgs(args, flagsWithValue).filter(
       looksLikePath,
     );
+    if (targetDir && positional.length > 0) {
+      return [
+        ...positional.map((p) => ({
+          virtualTool: 'edit' as const,
+          filePath: resolvePath(p, cwd),
+        })),
+        ...targetDirectoryWrites(targetDir, positional),
+      ];
+    }
     if (positional.length < 2) return [];
     const srcs = positional.slice(0, -1);
     const dst = positional[positional.length - 1]!;
@@ -1099,6 +1673,7 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
   },
 
   install: (args, cwd) => {
+    const targetDir = targetDirectoryPath(args, cwd);
     const flagsWithValue = new Set([
       '-m',
       '--mode',
@@ -1120,9 +1695,25 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
     const positional = getPositionalArgs(args, flagsWithValue).filter(
       looksLikePath,
     );
+    if (targetDir && positional.length > 0) {
+      return [
+        ...positional.map((p) => ({
+          virtualTool: 'read_file' as const,
+          filePath: resolvePath(p, cwd),
+        })),
+        ...targetDirectoryWrites(targetDir, positional),
+      ];
+    }
     if (positional.length < 2) return [];
+    const srcs = positional.slice(0, -1);
     const dst = positional[positional.length - 1]!;
-    return [{ virtualTool: 'write_file', filePath: resolvePath(dst, cwd) }];
+    return [
+      ...srcs.map((p) => ({
+        virtualTool: 'read_file' as const,
+        filePath: resolvePath(p, cwd),
+      })),
+      { virtualTool: 'write_file', filePath: resolvePath(dst, cwd) },
+    ];
   },
 
   dd: (args, cwd) => {
@@ -1147,15 +1738,65 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
     return ops;
   },
 
+  rsync: (args, cwd) => {
+    const positional = getPositionalArgs(
+      args,
+      new Set([
+        '-e',
+        '--rsh',
+        '--rsync-path',
+        '--backup-dir',
+        '--suffix',
+        '--files-from',
+        '--include-from',
+        '--exclude-from',
+        '--filter',
+      ]),
+    ).filter(looksLikePath);
+    if (positional.length === 0) return [];
+    if (positional.length === 1) {
+      return [
+        {
+          virtualTool: 'read_file',
+          filePath: resolvePath(positional[0]!, cwd),
+        },
+      ];
+    }
+    const srcs = positional.slice(0, -1);
+    const dst = positional[positional.length - 1]!;
+    return [
+      ...srcs.map((p) => ({
+        virtualTool: 'read_file' as const,
+        filePath: resolvePath(p, cwd),
+      })),
+      { virtualTool: 'write_file' as const, filePath: resolvePath(dst, cwd) },
+    ];
+  },
+
   ln: (args, cwd) => {
     // ln [-s] TARGET LINKNAME — the link being created is a write operation
+    const targetDir = targetDirectoryPath(args, cwd);
     const positional = getPositionalArgs(
       args,
       new Set(['-S', '--suffix', '-t', '--target-directory', '-b', '--backup']),
     ).filter(looksLikePath);
+    if (targetDir && positional.length > 0) {
+      return [
+        ...positional.map((p) => ({
+          virtualTool: 'read_file' as const,
+          filePath: resolvePath(p, cwd),
+        })),
+        ...targetDirectoryWrites(targetDir, positional),
+      ];
+    }
     if (positional.length < 2) return [];
+    const targets = positional.slice(0, -1);
     const linkname = positional[positional.length - 1]!;
     return [
+      ...targets.map((p) => ({
+        virtualTool: 'read_file' as const,
+        filePath: resolvePath(p, cwd),
+      })),
       { virtualTool: 'write_file', filePath: resolvePath(linkname, cwd) },
     ];
   },
@@ -1273,12 +1914,77 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
     }));
   },
 
+  patch: (args, cwd) => {
+    const output = getFlagValue(args, '-o', '--output');
+    const outputOps =
+      output && looksLikePath(output)
+        ? [
+            {
+              virtualTool: 'edit' as const,
+              filePath: resolvePath(output, cwd),
+            },
+          ]
+        : [];
+
+    return [
+      ...outputOps,
+      ...getPositionalArgs(
+        args,
+        new Set(['-i', '--input', '-d', '--directory', '-o', '--output']),
+      )
+        .filter(looksLikePath)
+        .map((p) => ({
+          virtualTool: 'edit' as const,
+          filePath: resolvePath(p, cwd),
+        })),
+    ];
+  },
+
+  perl: (args, cwd) => {
+    const hasInPlace = args.some(
+      (a) =>
+        a === '-i' ||
+        a.startsWith('-i') ||
+        a === '--in-place' ||
+        a.startsWith('--in-place=') ||
+        hasCombinedShortFlag(a, 'i'),
+    );
+    const hasExplicitScript = args.some(
+      (a) =>
+        a === '-e' ||
+        a === '-f' ||
+        a.startsWith('-e') ||
+        hasCombinedShortFlag(a, 'e'),
+    );
+    const positional = getPositionalArgs(
+      args,
+      new Set(['-e', '-f', '-I', '-M', '-m', '-0']),
+    ).filter(looksLikePath);
+    const files = hasExplicitScript ? positional : positional.slice(1);
+    const tool: 'edit' | 'read_file' = hasInPlace ? 'edit' : 'read_file';
+    return files.map((p) => ({
+      virtualTool: tool,
+      filePath: resolvePath(p, cwd),
+    }));
+  },
+
   sed: (args, cwd) => {
     // sed [-i] SCRIPT file... or sed -e SCRIPT file...
     // With -i: in-place edit (virtualTool = 'edit'); otherwise read (virtualTool = 'read_file')
-    const hasInPlace = args.some((a) => a === '-i' || a.startsWith('-i'));
+    const hasInPlace = args.some(
+      (a) =>
+        a === '-i' ||
+        a.startsWith('-i') ||
+        a === '--in-place' ||
+        a.startsWith('--in-place=') ||
+        hasCombinedShortFlag(a, 'i'),
+    );
     const hasExplicitScript = args.some(
-      (a) => a === '-e' || a === '-f' || a.startsWith('-e'),
+      (a) =>
+        a === '-e' ||
+        a === '-f' ||
+        a.startsWith('-e') ||
+        hasCombinedShortFlag(a, 'e'),
     );
     const flagsWithValue = new Set([
       '-e',
@@ -1310,6 +2016,7 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
     // awk [-F sep] [-v var=val] PROGRAM file...
     // The PROGRAM is the first positional — it will contain `{...}` which is
     // filtered out by looksLikePath, so we don't need special handling.
+    const hasInPlace = getFlagValue(args, '-i', '--include') === 'inplace';
     const flagsWithValue = new Set([
       '-F',
       '-f',
@@ -1341,17 +2048,19 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
       '-t',
       '-V',
     ]);
+    const tool: 'edit' | 'read_file' = hasInPlace ? 'edit' : 'read_file';
     return getPositionalArgs(args, flagsWithValue)
       .filter(looksLikePath)
       .map((p) => ({
-        virtualTool: 'read_file' as const,
+        virtualTool: tool,
         filePath: resolvePath(p, cwd),
       }));
   },
+  gawk: (a, d) => (COMMANDS['awk'] as CommandHandler)(a, d),
 
   // ── WebFetch commands ─────────────────────────────────────────────────────
 
-  curl: (args) => {
+  curl: (args, cwd) => {
     const flagsWithValue = new Set([
       '-o',
       '-O',
@@ -1412,18 +2121,22 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
       '--cert-type',
       '--key-type',
     ]);
-    return getPositionalArgs(args, flagsWithValue)
-      .filter(
-        (p) =>
-          p.includes('://') || /^https?:\/\//.test(p) || /^ftp:\/\//.test(p),
-      )
-      .flatMap((url) => {
-        const op = webOp(url);
-        return op ? [op] : [];
-      });
+    const output = writeOpForFlag(args, cwd, '-o', '--output');
+    return [
+      ...(output ? [output] : []),
+      ...getPositionalArgs(args, flagsWithValue)
+        .filter(
+          (p) =>
+            p.includes('://') || /^https?:\/\//.test(p) || /^ftp:\/\//.test(p),
+        )
+        .flatMap((url) => {
+          const op = webOp(url);
+          return op ? [op] : [];
+        }),
+    ];
   },
 
-  wget: (args) => {
+  wget: (args, cwd) => {
     const flagsWithValue = new Set([
       '-O',
       '--output-document',
@@ -1475,12 +2188,16 @@ const COMMANDS: Readonly<Record<string, CommandHandler>> = {
       '--certificate',
       '--private-key',
     ]);
-    return getPositionalArgs(args, flagsWithValue)
-      .filter((p) => p.includes('://') || /^https?:\/\//.test(p))
-      .flatMap((url) => {
-        const op = webOp(url);
-        return op ? [op] : [];
-      });
+    const output = writeOpForFlag(args, cwd, '-O', '--output-document');
+    return [
+      ...(output ? [output] : []),
+      ...getPositionalArgs(args, flagsWithValue)
+        .filter((p) => p.includes('://') || /^https?:\/\//.test(p))
+        .flatMap((url) => {
+          const op = webOp(url);
+          return op ? [op] : [];
+        }),
+    ];
   },
 
   fetch: (args) => {
@@ -1541,6 +2258,27 @@ const PREFIX_COMMAND_FLAGS_WITH_VALUE = new Map<string, ReadonlySet<string>>([
     ]),
   ],
   ['timeout', new Set(['-s', '--signal', '-k', '--kill-after'])],
+  ['exec', new Set(['-a'])],
+  ['env', new Set(['-u', '--unset', '-C', '--chdir'])],
+  ['nice', new Set(['-n', '--adjustment'])],
+  ['stdbuf', new Set(['-i', '-o', '-e', '--input', '--output', '--error'])],
+  ['ionice', new Set(['-c', '-n', '--class', '--classdata'])],
+  ['doas', new Set(['-a', '-C', '-g', '-t', '-u'])],
+]);
+
+/**
+ * Wrapper flags that relocate the effective cwd of the wrapped command, in
+ * their separate-operand and attached-operand forms. Mirrors
+ * `ENV_FLAGS_SHIFT_CWD` / `SUDO_FLAGS_SHIFT_CWD` in `tools/shell.ts`.
+ * `sudo -C` is `--close-from` (a file descriptor), never a chdir, so it is
+ * absent here.
+ */
+const WRAPPER_CHDIR_FLAGS = new Map<
+  string,
+  { separate: ReadonlySet<string>; attached: RegExp }
+>([
+  ['env', { separate: new Set(['-C', '--chdir']), attached: /^-[i0v]*C(.+)$/ }],
+  ['sudo', { separate: new Set(['-D', '--chdir']), attached: /^-D(.+)$/ }],
 ]);
 
 /**
@@ -1563,11 +2301,347 @@ const PREFIX_COMMANDS = new Set([
   'timeout',
   'unbuffer',
   'stdbuf',
+  'command',
+  'exec',
 ]);
+
+/**
+ * Normalize a command executable token to its bare command name so
+ * path-qualified invocations such as `/usr/bin/cat`, `/bin/curl`, or
+ * `C:\Windows\System32\curl.exe` match the command table identically.
+ */
+function normalizeCommandName(rawName: string): string {
+  const slashIdx = Math.max(
+    rawName.lastIndexOf('/'),
+    rawName.lastIndexOf('\\'),
+  );
+  const base = slashIdx >= 0 ? rawName.slice(slashIdx + 1) : rawName;
+  return base.toLowerCase().endsWith('.exe')
+    ? base.slice(0, -4).toLowerCase()
+    : base;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main entry point
 // ─────────────────────────────────────────────────────────────────────────────
+
+const POSIX_SHELL_INTERPRETERS = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'ash',
+]);
+
+/**
+ * Extract the inline script string from a tokenized shell-interpreter
+ * invocation (e.g. `bash -lc 'cat secret'`, `/bin/sh -o pipefail -c -- '...'`,
+ * `cmd.exe /c ...`, `pwsh -Command ...`). Returns null when the invocation does
+ * not execute a statically provided script string.
+ */
+function extractShellInterpreterScript(
+  cmdName: string,
+  args: readonly string[],
+): string | null {
+  const lowerName = cmdName.toLowerCase();
+  if (POSIX_SHELL_INTERPRETERS.has(lowerName)) {
+    let i = 0;
+    let inline = false;
+    while (i < args.length) {
+      const token = args[i]!;
+      if (token === '--') {
+        i++;
+        break;
+      }
+      if (token === '-o' || token === '+o') {
+        i += 2;
+        continue;
+      }
+      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(token)) {
+        inline = true;
+      }
+      if (!token.startsWith('-') && !token.startsWith('+')) {
+        break;
+      }
+      i++;
+    }
+    const script = args[i];
+    return inline && script?.trim() ? script : null;
+  }
+
+  if (lowerName === 'cmd') {
+    let i = 0;
+    while (i < args.length) {
+      const lower = args[i]!.toLowerCase();
+      if (lower === '/c' || lower === '/k') {
+        const script = args.slice(i + 1).join(' ');
+        return script.trim() ? script : null;
+      }
+      if (lower.startsWith('/')) {
+        i++;
+        continue;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  if (lowerName === 'powershell' || lowerName === 'pwsh') {
+    let i = 0;
+    while (i < args.length) {
+      const lower = args[i]!.toLowerCase();
+      if (lower === '-command' || lower === '-c') {
+        const script = args.slice(i + 1).join(' ');
+        return script.trim() ? script : null;
+      }
+      if (
+        lower === '-executionpolicy' ||
+        lower === '-ep' ||
+        lower === '-file' ||
+        lower === '-encodedcommand'
+      ) {
+        i += 2;
+        continue;
+      }
+      if (lower.startsWith('-')) {
+        i++;
+        continue;
+      }
+      return null;
+    }
+    return null;
+  }
+
+  return null;
+}
+
+function extractOperationsFromTokens(
+  rawTokens: readonly string[],
+  cwd: string,
+  depth: number,
+  cwdUnknown: boolean,
+): { ops: ShellOperation[]; unwrapped: boolean; opsCwdUnknown: boolean } {
+  let idx = 0;
+  while (idx < rawTokens.length && isEnvAssignmentToken(rawTokens[idx]!)) {
+    idx++;
+  }
+
+  const rawCmdName = rawTokens[idx];
+  if (!rawCmdName)
+    return { ops: [], unwrapped: false, opsCwdUnknown: cwdUnknown };
+
+  const cmdName = normalizeCommandName(rawCmdName);
+
+  // ── Transparent prefix commands ───────────────────────────────────────────
+  if (PREFIX_COMMANDS.has(cmdName)) {
+    const flagsWithVal = PREFIX_COMMAND_FLAGS_WITH_VALUE.get(cmdName);
+    const chdirSpec = WRAPPER_CHDIR_FLAGS.get(cmdName);
+    // Find where the actual command starts (after flags, flag-values, and env
+    // variable assignments).  For example:
+    //   sudo -u root cat /file  →  startIdx skips '-u' AND 'root'
+    let startIdx = idx + 1;
+    let isLookupOnly = false;
+    let nextCwd = cwd;
+    let nextCwdUnknown = cwdUnknown;
+    const applyWrapperChdir = (dir: string | undefined): void => {
+      if (!dir || isDynamicShellPath(dir)) {
+        nextCwdUnknown = true;
+        return;
+      }
+      nextCwd = resolvePath(dir, nextCwd);
+      if (isShellAbsolutePath(dir)) {
+        nextCwdUnknown = false;
+      }
+    };
+    while (startIdx < rawTokens.length) {
+      const t = rawTokens[startIdx]!;
+      if (t === '--') {
+        startIdx++;
+        break;
+      }
+      if (t.startsWith('-')) {
+        if (cmdName === 'command' && /[vV]/.test(t.slice(1))) {
+          isLookupOnly = true;
+        }
+        if (cmdName === 'env') {
+          const attachedSplit = /^-[i0v]*S(.+)$/.exec(t)?.[1];
+          const isSeparateSplit =
+            t === '-S' || t === '--split-string' || /^-[i0v]+S$/.test(t);
+          const splitArg = isSeparateSplit
+            ? rawTokens[startIdx + 1]
+            : t.startsWith('--split-string=')
+              ? t.slice('--split-string='.length)
+              : attachedSplit;
+          if (splitArg !== undefined) {
+            if (!splitArg || depth >= MAX_SHELL_UNWRAP_DEPTH) {
+              return {
+                ops: [],
+                unwrapped: false,
+                opsCwdUnknown: nextCwdUnknown,
+              };
+            }
+            const restIdx = isSeparateSplit ? startIdx + 2 : startIdx + 1;
+            const splitTokens = tokenize(
+              preserveWindowsExecutablePaths(splitArg),
+            );
+            // GNU env re-parses the split result as its own argv, so options
+            // and assignments inside it (`-u FOO`, `-i`, `-C DIR`, `NAME=VAL`)
+            // must go through this env loop again instead of being read as a
+            // command name.
+            return extractOperationsFromTokens(
+              ['env', ...splitTokens, ...rawTokens.slice(restIdx)],
+              nextCwd,
+              depth + 1,
+              nextCwdUnknown,
+            );
+          }
+        }
+        const attachedChdir = chdirSpec
+          ? t.startsWith('--chdir=')
+            ? t.slice('--chdir='.length)
+            : chdirSpec.attached.exec(t)?.[1]
+          : undefined;
+        if (attachedChdir !== undefined) {
+          applyWrapperChdir(attachedChdir);
+          startIdx++;
+          continue;
+        }
+        // Skip the flag itself
+        startIdx++;
+        // Only operand-free `env` short flags (`-i`, `-0`, `-v`) may precede
+        // `-u`/`-C` in a cluster; attached operands like `-uCC` already carry
+        // their value inside `t` and must not consume the following command.
+        const takesEnvShortOperand =
+          cmdName === 'env' && /^-[i0v]+[uC]$/.test(t);
+        const takesValue = flagsWithVal?.has(t) || takesEnvShortOperand;
+        // If this flag takes a separate value argument, skip that too
+        if (
+          takesValue &&
+          startIdx < rawTokens.length &&
+          (cmdName === 'env' || !rawTokens[startIdx]!.startsWith('-'))
+        ) {
+          if (
+            chdirSpec?.separate.has(t) ||
+            (cmdName === 'env' && /^-[i0v]+C$/.test(t))
+          ) {
+            applyWrapperChdir(rawTokens[startIdx]);
+          }
+          startIdx++;
+        }
+      } else if (isEnvAssignmentToken(t)) {
+        // Environment variable assignment: skip
+        startIdx++;
+      } else {
+        break;
+      }
+    }
+    // `timeout DURATION command` — the duration is a numeric positional that
+    // precedes the actual command.  Skip it.
+    if (
+      cmdName === 'timeout' &&
+      startIdx < rawTokens.length &&
+      /^\d/.test(rawTokens[startIdx]!)
+    ) {
+      startIdx++;
+    }
+    if (!isLookupOnly && startIdx < rawTokens.length) {
+      // Preserve exact token boundaries when unwrapping prefix commands
+      // (avoid joining with spaces and re-tokenizing stripped quotes).
+      return extractOperationsFromTokens(
+        rawTokens.slice(startIdx),
+        nextCwd,
+        depth,
+        nextCwdUnknown,
+      );
+    }
+    return { ops: [], unwrapped: false, opsCwdUnknown: nextCwdUnknown };
+  }
+
+  const args = rawTokens.slice(idx + 1);
+  const interpreterScript = extractShellInterpreterScript(cmdName, args);
+  if (interpreterScript !== null) {
+    if (depth < MAX_SHELL_UNWRAP_DEPTH) {
+      return {
+        ops: walkCompoundCommand(interpreterScript, cwd, depth + 1, cwdUnknown),
+        unwrapped: true,
+        opsCwdUnknown: cwdUnknown,
+      };
+    }
+    shellSemanticsDebugLogger.warn(
+      `Shell wrapper unwrap depth limit reached (${MAX_SHELL_UNWRAP_DEPTH}); analysing remaining command as-is.`,
+    );
+    return { ops: [], unwrapped: false, opsCwdUnknown: cwdUnknown };
+  }
+
+  return {
+    ops: extractShellArgumentOperations(cmdName, args, cwd),
+    unwrapped: false,
+    opsCwdUnknown: cwdUnknown,
+  };
+}
+
+/**
+ * Preserve backslash separators inside Windows drive-qualified `.exe` paths
+ * (both unquoted and double-quoted, at command start or after wrappers/env
+ * assignments) before POSIX escape decoding strips them during tokenization.
+ */
+function preserveWindowsExecutablePaths(simpleCommand: string): string {
+  return simpleCommand.replace(
+    /(^|\s)("(?:[a-z]:\\[^"<>|&;]+\.exe)"|[a-z]:\\[^\s"'<>|&;]+\.exe)(?=\s|[<>]|$)/gi,
+    (_match, lead: string, token: string) =>
+      `${lead}${token.replaceAll('\\', '/')}`,
+  );
+}
+
+function extractShellOperationsWithDepth(
+  simpleCommand: string,
+  cwd: string,
+  depth: number,
+  cwdUnknown: boolean,
+): ShellOperation[] {
+  if (!simpleCommand.trim()) return [];
+
+  const fdRedirects = new Set<number>();
+  const fdCloses = new Set<number>();
+  const bares: string[] = [];
+  // Preserve drive-path separators before shell escape decoding consumes them.
+  const command = preserveWindowsExecutablePaths(simpleCommand);
+  const tokens = tokenize(command, fdRedirects, fdCloses, bares);
+  if (tokens.length === 0) return [];
+
+  // Extract I/O redirections before dispatching to the command handler.
+  // This mutates `tokens` in-place by removing redirect tokens.
+  const { readFiles: redirectReads, writeFiles: redirectWrites } =
+    extractRedirects(tokens, cwd, fdRedirects, fdCloses, bares);
+
+  const { ops, unwrapped, opsCwdUnknown } = extractOperationsFromTokens(
+    tokens,
+    cwd,
+    depth,
+    cwdUnknown,
+  );
+  const redirectOps = toRedirectOperations({
+    readFiles: redirectReads,
+    writeFiles: redirectWrites,
+  });
+
+  if (!cwdUnknown) {
+    // A wrapper chdir with a dynamic target (`env -C "$DIR"`, `sudo -D "$DIR"`)
+    // leaves the wrapped command's cwd unknown even though the caller's is
+    // known. The caller's shell sets up outer redirects in its own cwd, so only
+    // the command's own operations carry the escalation.
+    return opsCwdUnknown && !unwrapped
+      ? [...markCwdUnknownOps(ops, simpleCommand, cwd), ...redirectOps]
+      : [...ops, ...redirectOps];
+  }
+  if (unwrapped) {
+    // Inner interpreter operations already carry accurate cwdUnknown metadata
+    // from walkCompoundCommand; only outer redirects need outer-segment marking.
+    return [...ops, ...markCwdUnknownOps(redirectOps, simpleCommand, cwd)];
+  }
+  return markCwdUnknownOps([...ops, ...redirectOps], simpleCommand, cwd);
+}
 
 /**
  * Extract virtual file/network operations from a single simple shell command.
@@ -1588,98 +2662,402 @@ export function extractShellOperations(
   simpleCommand: string,
   cwd: string,
 ): ShellOperation[] {
-  if (!simpleCommand.trim()) return [];
+  return extractShellOperationsWithDepth(simpleCommand, cwd, 0, false);
+}
 
-  const tokens = tokenize(simpleCommand);
-  if (tokens.length === 0) return [];
+export function extractShellArgumentOperations(
+  name: string,
+  args: string[],
+  cwd: string,
+): ShellOperation[] {
+  const normalizedName = normalizeCommandName(name);
+  return Object.hasOwn(COMMANDS, normalizedName)
+    ? COMMANDS[normalizedName]!(args, cwd)
+    : [];
+}
 
-  // Extract I/O redirections before dispatching to the command handler.
-  // This mutates `tokens` in-place by removing redirect tokens.
-  const { readFiles: redirectReads, writeFiles: redirectWrites } =
-    extractRedirects(tokens, cwd);
+// ─────────────────────────────────────────────────────────────────────────────
+// Compound-aware extractor
+// ─────────────────────────────────────────────────────────────────────────────
 
-  const cmdName = tokens[0];
-  if (!cmdName) {
-    // Only redirections were present (e.g. `> file` or `< file`)
-    return [
-      ...redirectReads.map((p) => ({
-        virtualTool: 'read_file' as const,
-        filePath: p,
-      })),
-      ...redirectWrites.map((p) => ({
-        virtualTool: 'write_file' as const,
-        filePath: p,
-      })),
-    ];
+/**
+ * Cap on recursive shell-wrapper unwrapping. A pathological command can wrap
+ * itself many levels deep (`bash -lc "bash -lc \"...\""`) to obscure intent;
+ * after this many unwraps we stop and analyse whatever remains as-is. Four is
+ * enough for every legitimate wrapper combination observed in the wild
+ * (login shells, sandbox shells, tmux send-keys).
+ */
+const MAX_SHELL_UNWRAP_DEPTH = 4;
+
+/**
+ * Classify a literal `cd` command and resolve its target cwd when static.
+ * Dynamic targets (command substitutions, variable expansions, `cd -`) are
+ * reported separately so callers can mark subsequent relative paths as
+ * uncertain instead of trusting a guessed cwd.
+ *
+ * Used by {@link extractShellOperationsAcrossCommand} to track the effective
+ * cwd left-to-right across compound segments, so a segment like
+ * `cd .qwen && echo > settings.json` correctly attributes the write to
+ * `<cwd>/.qwen/settings.json`.
+ */
+type CdResolution =
+  | { kind: 'not-cd' }
+  | { kind: 'dynamic'; redirects: RedirectResult }
+  | {
+      kind: 'static';
+      cwd: string;
+      cwdUnknown: boolean;
+      redirects: RedirectResult;
+    };
+
+function isDynamicShellPath(word: string): boolean {
+  return word.includes('$') || word.includes('`');
+}
+
+function resolveCdTargetCwd(
+  command: string,
+  cwd: string,
+  cwdUnknown: boolean,
+): CdResolution {
+  const fdRedirects = new Set<number>();
+  const fdCloses = new Set<number>();
+  const bares: string[] = [];
+  const words = tokenize(command, fdRedirects, fdCloses, bares);
+  // extractRedirects compacts `words` and `bares` together, so the target and
+  // its marking are read from the filtered arrays.
+  const redirects = extractRedirects(words, cwd, fdRedirects, fdCloses, bares);
+
+  if (words[0] === 'popd') return { kind: 'dynamic', redirects };
+  if (words[0] !== 'cd' && words[0] !== 'pushd') return { kind: 'not-cd' };
+
+  if (words[0] === 'pushd') {
+    if (words.length === 1) return { kind: 'dynamic', redirects };
+    if (/^[+-]\d+$/.test(words[1]!)) return { kind: 'dynamic', redirects };
+    if (words[1] === '-n') return { kind: 'dynamic', redirects };
   }
 
-  // Skip pure environment variable assignments: `FOO=bar`, `FOO=bar BAR=baz`
-  if (cmdName.includes('=')) return [];
+  // Skip POSIX `cd` flags (-L, -P, --, -e, -@) without consuming the special
+  // `cd -` (previous directory) which is non-static and should bail out.
+  let targetIndex = 1;
+  while (
+    targetIndex < words.length &&
+    words[targetIndex]!.startsWith('-') &&
+    words[targetIndex] !== '-' &&
+    words[targetIndex] !== '--'
+  ) {
+    targetIndex++;
+  }
+  if (words[targetIndex] === '--') {
+    targetIndex++;
+  }
 
+  const target = words[targetIndex] ?? process.env['HOME'];
+  if (!target || target === '-' || isDynamicShellPath(target)) {
+    return { kind: 'dynamic', redirects };
+  }
+  const targetBare = bares[targetIndex];
+  // A target the shell had to decode (`cd $'\x7e'` is the literal directory
+  // `~`, never $HOME) may not exist at all — bash then fails the cd and the
+  // rest of the segment runs where it already was — so resolve it without
+  // tilde expansion and keep the fail-closed marking. An ABSOLUTE target does
+  // not depend on the cwd whichever way the cd goes, so quoting alone must not
+  // escalate every later write in the segment.
+  const targetIsDecoded =
+    targetBare !== undefined &&
+    targetBare.length === target.length &&
+    (!targetBare.includes('1') ||
+      (targetBare.startsWith('0') &&
+        (target === '~' || target.startsWith('~/')))) &&
+    !isShellAbsolutePath(target);
+
+  return {
+    kind: 'static',
+    cwd: resolvePath(target, cwd, targetBare),
+    cwdUnknown: targetIsDecoded || (cwdUnknown && !isShellAbsolutePath(target)),
+    redirects,
+  };
+}
+
+function toRedirectOperations({
+  readFiles,
+  writeFiles,
+}: RedirectResult): ShellOperation[] {
+  return [
+    ...readFiles.map((filePath) => ({
+      virtualTool: 'read_file' as const,
+      filePath,
+    })),
+    ...writeFiles.map((filePath) => ({
+      virtualTool: 'write_file' as const,
+      filePath,
+    })),
+  ];
+}
+
+/**
+ * Compound-aware shell-operation extractor.
+ *
+ * Unlike {@link extractShellOperations} (which only handles ONE simple
+ * command), this walks an arbitrary compound shell string and returns every
+ * virtual file / network operation it can statically resolve, while
+ * tracking effective cwd through literal `cd` segments and recursively
+ * unwrapping shell wrappers (`bash -lc '...'`, `sh -c "..."`).
+ *
+ * Behaviour:
+ *   - `splitCompoundCommand` produces the segment boundaries.
+ *   - Literal `cd <dir>` segments shift the effective cwd for subsequent
+ *     segments; redirects on a `cd` segment are reported from the cwd where
+ *     that segment starts.
+ *   - Dynamic `cd` targets (variables, substitutions, `cd -`) keep the last
+ *     known cwd for best-effort path extraction and mark subsequent relative
+ *     file operations with `cwdUnknown`.
+ *   - Shell wrappers are unwrapped after the outer command is split, so
+ *     wrapper suffixes remain visible while inner compound operators
+ *     (`&&`, `;`, `|`) are still recursively discovered.
+ *   - Operation order is preserved across segments.
+ *
+ * Single source of truth for compound shell analysis: both the
+ * PermissionManager (matching `Edit/Write` rules against shell writes) and
+ * AUTO mode (force-reviewing protected shell writes) call into this
+ * function so a deny / ask / force-review verdict is consistent regardless
+ * of how the shell call was wrapped.
+ *
+ * @example
+ *   extractShellOperationsAcrossCommand(
+ *     "cd .qwen && bash -lc 'echo {} > settings.json'",
+ *     '/repo',
+ *   )
+ *   // → [{ virtualTool: 'write_file', filePath: '/repo/.qwen/settings.json' }]
+ */
+export function extractShellOperationsAcrossCommand(
+  command: string,
+  cwd: string,
+): ShellOperation[] {
+  return walkCompoundCommand(command, cwd, 0, false);
+}
+
+function extractFindExecOps(args: string[], cwd: string): ShellOperation[] {
   const ops: ShellOperation[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const marker = args[i]!;
+    if (
+      marker !== '-exec' &&
+      marker !== '-execdir' &&
+      marker !== '-ok' &&
+      marker !== '-okdir'
+    ) {
+      continue;
+    }
 
-  // ── Transparent prefix commands ───────────────────────────────────────────
-  if (PREFIX_COMMANDS.has(cmdName)) {
-    const flagsWithVal = PREFIX_COMMAND_FLAGS_WITH_VALUE.get(cmdName);
-    // Find where the actual command starts (after flags, flag-values, and env
-    // variable assignments).  For example:
-    //   sudo -u root cat /file  →  startIdx skips '-u' AND 'root'
-    let startIdx = 1;
-    while (startIdx < tokens.length) {
-      const t = tokens[startIdx]!;
-      if (t.startsWith('-')) {
-        // Skip the flag itself
-        startIdx++;
-        // If this flag takes a separate value argument, skip that too
-        if (
-          flagsWithVal?.has(t) &&
-          startIdx < tokens.length &&
-          !tokens[startIdx]!.startsWith('-')
-        ) {
-          startIdx++;
-        }
-      } else if (t.includes('=')) {
-        // Environment variable assignment: skip
-        startIdx++;
-      } else {
+    const inner: string[] = [];
+    i++;
+    while (i < args.length && args[i] !== ';' && args[i] !== '+') {
+      inner.push(args[i]!);
+      i++;
+    }
+    if (inner.length === 0) continue;
+
+    const innerCommand = inner
+      .map((arg) => arg.replaceAll('{}', '__find_exec_path__'))
+      .join(' ');
+    const innerOps = extractShellOperationsAcrossCommand(innerCommand, cwd);
+    ops.push(
+      ...(marker.endsWith('dir')
+        ? markCwdUnknownOps(innerOps, innerCommand, cwd)
+        : innerOps),
+    );
+  }
+  return ops;
+}
+
+function stripHeredocBodies(command: string): string {
+  const lines = command.split('\n');
+  const kept: string[] = [];
+  const pendingDelimiters: string[] = [];
+
+  for (const line of lines) {
+    if (pendingDelimiters.length > 0) {
+      if (line.trim() === pendingDelimiters[0]) {
+        pendingDelimiters.shift();
+      }
+      continue;
+    }
+
+    kept.push(line);
+    pendingDelimiters.push(...getHeredocDelimiters(line));
+  }
+
+  return kept.join('\n');
+}
+
+function getHeredocDelimiters(line: string): string[] {
+  const delimiters: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (inSingle || inDouble || ch !== '<' || line[i + 1] !== '<') {
+      continue;
+    }
+    if (line[i + 2] === '<') {
+      i += 2;
+      continue;
+    }
+
+    let wordStart = i + 2;
+    if (line[wordStart] === '-') wordStart++;
+    while (line[wordStart] === ' ' || line[wordStart] === '\t') {
+      wordStart++;
+    }
+
+    const quote = line[wordStart];
+    const quoted = quote === "'" || quote === '"';
+    if (quoted) wordStart++;
+
+    let wordEnd = wordStart;
+    while (wordEnd < line.length) {
+      const wordCh = line[wordEnd]!;
+      if (quoted ? wordCh === quote : !/[A-Za-z0-9_./-]/.test(wordCh)) {
         break;
       }
+      wordEnd++;
     }
-    // `timeout DURATION command` — the duration is a numeric positional that
-    // precedes the actual command.  Skip it.
-    if (
-      cmdName === 'timeout' &&
-      startIdx < tokens.length &&
-      /^\d/.test(tokens[startIdx]!)
-    ) {
-      startIdx++;
+
+    if (wordEnd > wordStart) {
+      delimiters.push(line.slice(wordStart, wordEnd));
     }
-    if (startIdx < tokens.length) {
-      // Reconstruct the inner command and recurse
-      const innerCommand = tokens.slice(startIdx).join(' ');
-      ops.push(...extractShellOperations(innerCommand, cwd));
+    i = wordEnd;
+  }
+  return delimiters;
+}
+
+function walkCompoundCommand(
+  command: string,
+  cwd: string,
+  depth: number,
+  initialCwdUnknown: boolean,
+): ShellOperation[] {
+  const subCommands = splitCompoundCommandSegments(stripHeredocBodies(command));
+
+  const ops: ShellOperation[] = [];
+  let effectiveCwd = cwd;
+  let cwdUnknown = initialCwdUnknown;
+
+  for (const { command: sub, terminator } of subCommands) {
+    // `cd x & …` runs the `cd` in a background subshell, so it does not move
+    // the cwd the following segments run in. Treating it as a foreground `cd`
+    // would attribute their relative writes to the wrong directory — for
+    // `cd /tmp & echo {} > settings.json` the write lands in the *original*
+    // cwd, which is exactly where a protected settings file would be.
+    const backgrounded = terminator === '&';
+
+    const cdTarget = resolveCdTargetCwd(sub, effectiveCwd, cwdUnknown);
+    if (cdTarget.kind !== 'not-cd') {
+      const redirectOps = toRedirectOperations(cdTarget.redirects);
+      ops.push(
+        ...(cwdUnknown
+          ? markCwdUnknownOps(redirectOps, sub, effectiveCwd)
+          : redirectOps),
+      );
+      if (!backgrounded) {
+        if (cdTarget.kind === 'static') {
+          effectiveCwd = cdTarget.cwd;
+          cwdUnknown = cdTarget.cwdUnknown;
+        } else {
+          cwdUnknown = true;
+        }
+      }
+      continue;
     }
-  } else {
-    // ── Dispatch to the known-command handler ─────────────────────────────
-    const handler = COMMANDS[cmdName];
-    if (handler) {
-      const args = tokens.slice(1);
-      ops.push(...handler(args, cwd));
+
+    // Unwrap per segment, after the outer split, so wrapper suffixes like
+    // `bash -lc 'safe' && echo > file` are not discarded.
+    if (depth < MAX_SHELL_UNWRAP_DEPTH) {
+      const subUnwrapped = stripShellWrapper(sub);
+      if (subUnwrapped !== sub) {
+        ops.push(
+          ...walkCompoundCommand(
+            subUnwrapped,
+            effectiveCwd,
+            depth + 1,
+            cwdUnknown,
+          ),
+        );
+        continue;
+      }
     }
-    // Unknown commands: return no ops (safe — we don't guess what we don't know)
+
+    ops.push(
+      ...extractShellOperationsWithDepth(sub, effectiveCwd, depth, cwdUnknown),
+    );
   }
 
-  // Append redirect-derived operations
-  ops.push(
-    ...redirectReads.map((p) => ({
-      virtualTool: 'read_file' as const,
-      filePath: p,
-    })),
-    ...redirectWrites.map((p) => ({
-      virtualTool: 'write_file' as const,
-      filePath: p,
-    })),
-  );
-
   return ops;
+}
+
+function hasAbsolutePathTokenForOperation(
+  command: string,
+  cwd: string,
+  filePath: string,
+): boolean {
+  for (const token of tokenize(command)) {
+    // `[12]?>&` and `<&` come before `1>`, `>` and `<`, or those would match
+    // first and leave `&/abs/path`. A quoted `&` (`>"&"/tmp/x` writes the
+    // relative `&/tmp/x`) can't match by mistake: the resolved path must
+    // equal the operation's path.
+    const redirectTarget = token.match(
+      // `>|` / `N>|` are the clobber spellings and must be tried before the
+      // bare `>` alternatives, or `>|/abs/p.txt` yields `|/abs/p.txt` — not a
+      // shell-absolute path, so a `cd $D && … >|/abs/p.txt` was flagged
+      // `pathMayDependOnCwd` while the `>` form was not.
+      /^(?:1>>|[12]?>\||[12]?>&|<&|1>|>>|>|2>>|2>|&>>|&>|<)([\s\S]+)$/,
+    )?.[1];
+    const candidate = redirectTarget ?? token;
+    if (
+      looksLikePath(candidate) &&
+      isShellAbsolutePath(candidate) &&
+      resolvePath(candidate, cwd) === filePath
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function markCwdUnknownOps(
+  ops: ShellOperation[],
+  command: string,
+  cwd: string,
+): ShellOperation[] {
+  return ops.map((op) => {
+    if (!op.filePath) return op;
+    return {
+      ...op,
+      cwdUnknown: true,
+      pathMayDependOnCwd: !hasAbsolutePathTokenForOperation(
+        command,
+        cwd,
+        op.filePath,
+      ),
+    };
+  });
 }

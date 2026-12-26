@@ -5,8 +5,7 @@
  */
 
 import path from 'node:path';
-import { promises as fs, unlinkSync } from 'node:fs';
-import * as os from 'os';
+import { promises as fs, readFileSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 
 import type { IQwenOAuth2Client } from './qwenOAuth2.js';
@@ -18,17 +17,19 @@ import {
   CredentialsClearRequiredError,
 } from './qwenOAuth2.js';
 import { createDebugLogger } from '../utils/debugLogger.js';
+import { atomicWriteFile } from '../utils/atomicFileWrite.js';
+import { Storage } from '../config/storage.js';
 
 const debugLogger = createDebugLogger('QWEN_OAUTH');
 
 // File System Configuration
-const QWEN_DIR = '.qwen';
 const QWEN_CREDENTIAL_FILENAME = 'oauth_creds.json';
 const QWEN_LOCK_FILENAME = 'oauth_creds.lock';
 
 // Token and Cache Configuration
 const TOKEN_REFRESH_BUFFER_MS = 30 * 1000; // 30 seconds
-const LOCK_TIMEOUT_MS = 10000; // 10 seconds lock timeout
+// Must exceed QWEN_OAUTH_REFRESH_TIMEOUT_MS so an in-flight refresh keeps its lock.
+const LOCK_TIMEOUT_MS = 35_000;
 const CACHE_CHECK_INTERVAL_MS = 5000; // 5 seconds cache check interval (increased from 1 second)
 
 // Lock acquisition configuration (can be overridden for testing)
@@ -149,6 +150,14 @@ export class SharedTokenManager {
   private cleanupFunction: (() => void) | null = null;
 
   /**
+   * Ownership token of the lock file this instance currently holds, or null
+   * when it holds no lock. Used to avoid deleting another process's lock.
+   * Refreshes are deduplicated through `refreshPromise`, so a single instance
+   * never holds two locks at once.
+   */
+  private lockOwnerId: string | null = null;
+
+  /**
    * Lock configuration for testing purposes
    */
   private lockConfig: LockConfig = DEFAULT_LOCK_CONFIG;
@@ -180,12 +189,25 @@ export class SharedTokenManager {
     }
 
     this.cleanupFunction = () => {
+      if (this.lockOwnerId === null) {
+        return;
+      }
+
       try {
         const lockPath = this.getLockFilePath();
-        // Use synchronous unlink for process exit handlers
-        unlinkSync(lockPath);
-      } catch (_error) {
-        // Ignore cleanup errors - lock file might not exist or already be cleaned up
+        // Only remove the lock while this process still owns it. Our lock may
+        // have been evicted as stale and replaced by another process's lock.
+        if (readFileSync(lockPath, 'utf8') === this.lockOwnerId) {
+          // Use synchronous unlink for process exit handlers
+          unlinkSync(lockPath);
+        }
+        this.lockOwnerId = null;
+      } catch (error) {
+        // A missing lock means ownership has already ended; any other failure
+        // keeps the token so a later handler invocation can retry.
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          this.lockOwnerId = null;
+        }
       }
     };
 
@@ -474,7 +496,6 @@ export class SharedTokenManager {
       // Check if we have a refresh token before attempting refresh
       const currentCredentials = qwenClient.getCredentials();
       if (!currentCredentials.refresh_token) {
-        // console.debug('create a NO_REFRESH_TOKEN error');
         throw new TokenManagerError(
           TokenError.NO_REFRESH_TOKEN,
           'No refresh token available for token refresh',
@@ -615,7 +636,6 @@ export class SharedTokenManager {
   ): Promise<void> {
     const filePath = this.getCredentialFilePath();
     const dirPath = path.dirname(filePath);
-    const tempPath = `${filePath}.tmp.${randomUUID()}`;
 
     // Create directory with restricted permissions
     try {
@@ -635,19 +655,16 @@ export class SharedTokenManager {
     const credString = JSON.stringify(credentials, null, 2);
 
     try {
-      // Write to temporary file first with restricted permissions
-      await this.withTimeout(
-        fs.writeFile(tempPath, credString, { mode: 0o600 }),
-        5000,
-        'File operation',
-      );
-
-      // Atomic move to final location
-      await this.withTimeout(
-        fs.rename(tempPath, filePath),
-        5000,
-        'File operation',
-      );
+      // Don't wrap atomicWriteFile in withTimeout: a timeout would reject
+      // our caller while the rename can still complete after the lock is
+      // released, potentially overwriting another process's newer
+      // credentials. Atomic write is durable by design — accept whatever
+      // latency the I/O takes. (See PR #4095 Phase 2 Codex review round 3.)
+      await atomicWriteFile(filePath, credString, {
+        mode: 0o600,
+        forceMode: true,
+        noFollow: true,
+      });
 
       // Update cached file modification time atomically after successful write
       const stats = await this.withTimeout(
@@ -657,13 +674,6 @@ export class SharedTokenManager {
       );
       this.memoryCache.fileModTime = stats.mtimeMs;
     } catch (error) {
-      // Clean up temp file if it exists
-      try {
-        await this.withTimeout(fs.unlink(tempPath), 1000, 'File operation');
-      } catch (_cleanupError) {
-        // Ignore cleanup errors - temp file might not exist
-      }
-
       throw new TokenManagerError(
         TokenError.FILE_ACCESS_ERROR,
         `Failed to write credentials file: ${error instanceof Error ? error.message : String(error)}`,
@@ -691,7 +701,7 @@ export class SharedTokenManager {
    * @returns The absolute path to the credentials file
    */
   private getCredentialFilePath(): string {
-    return path.join(os.homedir(), QWEN_DIR, QWEN_CREDENTIAL_FILENAME);
+    return path.join(Storage.getGlobalQwenDir(), QWEN_CREDENTIAL_FILENAME);
   }
 
   /**
@@ -700,7 +710,7 @@ export class SharedTokenManager {
    * @returns The absolute path to the lock file
    */
   private getLockFilePath(): string {
-    return path.join(os.homedir(), QWEN_DIR, QWEN_LOCK_FILENAME);
+    return path.join(Storage.getGlobalQwenDir(), QWEN_LOCK_FILENAME);
   }
 
   /**
@@ -719,6 +729,7 @@ export class SharedTokenManager {
       try {
         // Attempt to create lock file atomically (exclusive mode)
         await fs.writeFile(lockPath, lockId, { flag: 'wx' });
+        this.lockOwnerId = lockId;
         return; // Successfully acquired lock
       } catch (error: unknown) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -781,12 +792,23 @@ export class SharedTokenManager {
    * @param lockPath - Path to the lock file
    */
   private async releaseLock(lockPath: string): Promise<void> {
+    const ownerId = this.lockOwnerId;
     try {
-      await fs.unlink(lockPath);
+      // Only remove the lock while this process still owns it. A slow refresh
+      // may have let another process evict our lock and take over.
+      if (
+        ownerId !== null &&
+        (await fs.readFile(lockPath, 'utf8')) === ownerId
+      ) {
+        await fs.unlink(lockPath);
+      }
+      this.lockOwnerId = null;
     } catch (error) {
-      // Lock file might already be removed by another process or timeout cleanup
-      // This is not an error condition, but log for debugging
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      // A missing lock means ownership has already ended; any other failure
+      // keeps the token so the exit handler can retry.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.lockOwnerId = null;
+      } else {
         debugLogger.warn(
           `Failed to release lock file ${lockPath}: ${error instanceof Error ? error.message : String(error)}`,
         );

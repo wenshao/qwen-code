@@ -4,7 +4,7 @@ import com.alibaba.fastjson2.JSON;
 import com.alibaba.qwen.code.cli.QwenCodeCli;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.TextAssistantContent;
-import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ThingkingAssistantContent;
+import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ThinkingAssistantContent;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ToolResultAssistantContent;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantContent.ToolUseAssistantContent;
 import com.alibaba.qwen.code.cli.protocol.data.AssistantUsage;
@@ -163,7 +163,7 @@ public class SessionExample {
     public static void runPromptUseLowLevelEventExample(Session session) {
         try {
             session.setPermissionMode(PermissionMode.YOLO);
-            session.sendPrompt("devlop Fibonacci function by python", new SessionEventSimpleConsumers() {
+            session.sendPrompt("develop Fibonacci function by python", new SessionEventSimpleConsumers() {
                 @Override
                 public void onAssistantMessage(Session session, SDKAssistantMessage assistantMessage) {
                     logger.info("Received assistantMessage {}", JSON.toJSONString(assistantMessage));
@@ -192,7 +192,10 @@ public class SessionExample {
                 @Override
                 public CLIControlResponse<? extends ControlResponsePayload> onControlRequest(Session session, CLIControlRequest<?> cliControlRequest) {
                     logger.info("Received controlRequest {}", JSON.toJSONString(cliControlRequest));
-                    return new CLIControlResponse<>();
+                    CLIControlResponse<ControlResponsePayload> response = new CLIControlResponse<>();
+                    response.createResponse().setRequestId(cliControlRequest.getRequestId()).setSubtype("error")
+                            .setError("This example does not implement control requests");
+                    return response;
                 }
 
                 @Override
@@ -212,15 +215,15 @@ public class SessionExample {
 
     public static void runPromptUseHighLevelEventExample(Session session) {
         try {
-            session.sendPrompt("devlop Fibonacci function by python", new SessionEventSimpleConsumers().setAssistantContentConsumer(new AssistantContentSimpleConsumers(){
+            session.sendPrompt("develop Fibonacci function by python", new SessionEventSimpleConsumers().setAssistantContentConsumer(new AssistantContentSimpleConsumers(){
                 @Override
                 public void onText(Session session, TextAssistantContent textAssistantContent) {
                     logger.info("Received textAssistantContent {}", textAssistantContent.getText());
                 }
 
                 @Override
-                public void onThinking(Session session, ThingkingAssistantContent thingkingAssistantContent) {
-                    logger.info("Received thingkingAssistantContent {}", thingkingAssistantContent.getThinking());
+                public void onThinking(Session session, ThinkingAssistantContent thinkingAssistantContent) {
+                    logger.info("Received thinkingAssistantContent {}", thinkingAssistantContent.getThinking());
                 }
 
                 @Override

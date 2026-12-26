@@ -15,7 +15,6 @@ import {
   isSDKAssistantMessage,
   isSDKResultMessage,
   isSDKSystemMessage,
-  isSDKUserMessage,
   type SDKMessage,
   type ToolUseBlock,
   type SDKSystemMessage,
@@ -26,6 +25,7 @@ import {
   createMCPServer,
   extractText,
   findToolUseBlocks,
+  findToolResult,
   createSharedTestOptions,
   createResultWaiter,
 } from './test-helper.js';
@@ -38,6 +38,28 @@ const SHARED_TEST_OPTIONS = {
 // MCP tool names are generated with the pattern: mcp__<serverName>__<toolName>
 const MCP_ADD_TOOL = 'mcp__test-math-server__add';
 const MCP_MULTIPLY_TOOL = 'mcp__test-math-server__multiply';
+
+function getInvokedToolName(block: ToolUseBlock): string {
+  if (
+    block.name !== 'tool_call' ||
+    typeof block.input !== 'object' ||
+    block.input === null
+  ) {
+    return block.name;
+  }
+
+  const targetName = (block.input as { name?: unknown }).name;
+  return typeof targetName === 'string' ? targetName : block.name;
+}
+
+function findMcpToolUseBlocks(
+  message: Parameters<typeof findToolUseBlocks>[0],
+  toolName: string,
+): ToolUseBlock[] {
+  return findToolUseBlocks(message).filter(
+    (block) => getInvokedToolName(block) === toolName,
+  );
+}
 
 describe('MCP Server Integration (E2E)', () => {
   let helper: SDKTestHelper;
@@ -86,7 +108,7 @@ describe('MCP Server Integration (E2E)', () => {
           messages.push(message);
 
           if (isSDKAssistantMessage(message)) {
-            const toolUseBlocks = findToolUseBlocks(message, MCP_ADD_TOOL);
+            const toolUseBlocks = findMcpToolUseBlocks(message, MCP_ADD_TOOL);
             if (toolUseBlocks.length > 0) {
               foundToolUse = true;
             }
@@ -137,7 +159,10 @@ describe('MCP Server Integration (E2E)', () => {
           messages.push(message);
 
           if (isSDKAssistantMessage(message)) {
-            const toolUseBlocks = findToolUseBlocks(message, MCP_MULTIPLY_TOOL);
+            const toolUseBlocks = findMcpToolUseBlocks(
+              message,
+              MCP_MULTIPLY_TOOL,
+            );
             if (toolUseBlocks.length > 0) {
               foundToolUse = true;
             }
@@ -235,7 +260,7 @@ describe('MCP Server Integration (E2E)', () => {
           if (isSDKAssistantMessage(message)) {
             const toolUseBlocks = findToolUseBlocks(message);
             toolUseBlocks.forEach((block) => {
-              toolCalls.push(block.name);
+              toolCalls.push(getInvokedToolName(block));
             });
             assistantText += extractText(message.message.content);
           }
@@ -282,7 +307,7 @@ describe('MCP Server Integration (E2E)', () => {
           messages.push(message);
 
           if (isSDKAssistantMessage(message)) {
-            const toolUseBlocks = findToolUseBlocks(message, MCP_ADD_TOOL);
+            const toolUseBlocks = findMcpToolUseBlocks(message, MCP_ADD_TOOL);
             addToolCalls.push(...toolUseBlocks);
             assistantText += extractText(message.message.content);
           }
@@ -364,7 +389,7 @@ describe('MCP Server Integration (E2E)', () => {
           if (isSDKAssistantMessage(message)) {
             const toolUseBlocks = findToolUseBlocks(message);
             toolUseBlocks.forEach((block) => {
-              toolCalls.push(block.name);
+              toolCalls.push(getInvokedToolName(block));
             });
             assistantText += extractText(message.message.content);
           }
@@ -452,7 +477,7 @@ describe('MCP Server Integration (E2E)', () => {
           if (isSDKAssistantMessage(message)) {
             const toolUseBlocks = findToolUseBlocks(message);
             toolUseBlocks.forEach((block) => {
-              toolCalls.push(block.name);
+              toolCalls.push(getInvokedToolName(block));
             });
             assistantText += extractText(message.message.content);
           }
@@ -477,7 +502,8 @@ describe('MCP Server Integration (E2E)', () => {
   describe('MCP Tool Message Flow', () => {
     it('should receive proper message sequence for MCP tool usage', async () => {
       const q = query({
-        prompt: 'Use add to calculate 2 + 3',
+        prompt:
+          'Use the add tool to calculate 2 + 3. You must call the tool. Just give me the result.',
         options: {
           ...SHARED_TEST_OPTIONS,
           cwd: testDir,
@@ -492,39 +518,30 @@ describe('MCP Server Integration (E2E)', () => {
       });
 
       const messageTypes: string[] = [];
-      let foundToolUse = false;
-      let foundToolResult = false;
+      const messages: SDKMessage[] = [];
+      let addToolUseId: string | undefined;
 
       try {
         for await (const message of q) {
+          messages.push(message);
           messageTypes.push(message.type);
 
           if (isSDKAssistantMessage(message)) {
-            const toolUseBlocks = findToolUseBlocks(message);
-            if (toolUseBlocks.length > 0) {
-              foundToolUse = true;
-              expect(toolUseBlocks[0].name).toBe(MCP_ADD_TOOL);
-              expect(toolUseBlocks[0].input).toBeDefined();
-            }
-          }
-
-          if (isSDKUserMessage(message)) {
-            const content = message.message.content;
-            const contentArray = Array.isArray(content)
-              ? content
-              : [{ type: 'text', text: content }];
-            const toolResultBlock = contentArray.find(
-              (block) => block.type === 'tool_result',
-            );
-            if (toolResultBlock) {
-              foundToolResult = true;
+            const toolUseBlocks = findMcpToolUseBlocks(message, MCP_ADD_TOOL);
+            const addToolUseBlock = toolUseBlocks[0];
+            if (addToolUseBlock) {
+              addToolUseId = addToolUseId ?? addToolUseBlock.id;
+              expect(addToolUseBlock.input).toBeDefined();
             }
           }
         }
 
         // Validate message flow
-        expect(foundToolUse).toBe(true);
-        expect(foundToolResult).toBe(true);
+        expect(addToolUseId).toBeDefined();
+        const addToolResult = addToolUseId
+          ? findToolResult(messages, addToolUseId)
+          : null;
+        expect(addToolResult).not.toBeNull();
         expect(messageTypes).toContain('system');
         expect(messageTypes).toContain('assistant');
         expect(messageTypes).toContain('user');

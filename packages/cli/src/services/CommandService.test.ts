@@ -9,12 +9,55 @@ import { CommandService } from './CommandService.js';
 import { type ICommandLoader } from './types.js';
 import { CommandKind, type SlashCommand } from '../ui/commands/types.js';
 
+const mocks = vi.hoisted(() => ({
+  logger: {
+    isEnabled: () => true,
+    debug: vi.fn(),
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+  },
+}));
+
+vi.mock('@qwen-code/qwen-code-core/utils/debugLogger.js', () => ({
+  createDebugLogger: () => mocks.logger,
+}));
+
 const createMockCommand = (name: string, kind: CommandKind): SlashCommand => ({
   name,
   description: `Description for ${name}`,
   kind,
   action: vi.fn(),
 });
+
+const skillCommand = (name: string, authoredName?: string): SlashCommand => ({
+  name,
+  description: `Description for ${name}`,
+  kind: CommandKind.SKILL,
+  skillDetail: {
+    name,
+    ...(authoredName ? { authoredName } : {}),
+    level: 'extension',
+    extensionName: 'rust',
+  },
+  action: async () => {},
+});
+
+const serviceFor = (
+  commands: SlashCommand[],
+  disabledNames?: string[],
+): Promise<CommandService> =>
+  CommandService.create(
+    [new MockCommandLoader(commands)],
+    new AbortController().signal,
+    disabledNames ? new Set(disabledNames) : undefined,
+  );
+
+const commandNamed = (
+  service: CommandService,
+  name: string,
+): SlashCommand | undefined =>
+  service.getCommands().find((cmd) => cmd.name === name);
 
 const mockCommandA = createMockCommand('command-a', CommandKind.BUILT_IN);
 const mockCommandB = createMockCommand('command-b', CommandKind.BUILT_IN);
@@ -174,6 +217,53 @@ describe('CommandService', () => {
     expect(loader2.loadCommands).toHaveBeenCalledWith(signal);
   });
 
+  it('should exclude non-user-invocable commands from user command modes', async () => {
+    const userCommand = {
+      ...createMockCommand('user-command', CommandKind.FILE),
+      userInvocable: true,
+      modelInvocable: true,
+    };
+    const modelOnlyCommand = {
+      ...createMockCommand('model-only-command', CommandKind.FILE),
+      userInvocable: false,
+      modelInvocable: true,
+    };
+    const service = await CommandService.create(
+      [new MockCommandLoader([userCommand, modelOnlyCommand])],
+      new AbortController().signal,
+    );
+
+    expect(service.getCommands().map((cmd) => cmd.name)).toEqual([
+      'user-command',
+      'model-only-command',
+    ]);
+    expect(
+      service.getCommandsForMode('interactive').map((cmd) => cmd.name),
+    ).toEqual(['user-command']);
+    expect(service.getModelInvocableCommands().map((cmd) => cmd.name)).toEqual([
+      'user-command',
+      'model-only-command',
+    ]);
+  });
+
+  it('should exclude commands that are neither user nor model invocable', async () => {
+    const hiddenCommand = {
+      ...createMockCommand('hidden-command', CommandKind.FILE),
+      userInvocable: false,
+      modelInvocable: false,
+    };
+    const service = await CommandService.create(
+      [new MockCommandLoader([hiddenCommand])],
+      new AbortController().signal,
+    );
+
+    expect(service.getCommands().map((cmd) => cmd.name)).toEqual([
+      'hidden-command',
+    ]);
+    expect(service.getCommandsForMode('interactive')).toEqual([]);
+    expect(service.getModelInvocableCommands()).toEqual([]);
+  });
+
   it('should rename extension commands when they conflict', async () => {
     const builtinCommand = createMockCommand('deploy', CommandKind.BUILT_IN);
     const userCommand = createMockCommand('sync', CommandKind.FILE);
@@ -230,6 +320,73 @@ describe('CommandService', () => {
     );
     expect(syncExtension).toBeDefined();
     expect(syncExtension?.extensionName).toBe('git-helper');
+  });
+
+  // Shaped like SavedWorkflowLoader's extension commands.
+  const extensionWorkflowCommand = (name: string): SlashCommand => ({
+    ...createMockCommand(name, CommandKind.FILE),
+    source: 'workflow-command',
+    modelInvocable: true,
+    whenToUse: 'When the user asks for an audit',
+    extensionName: 'gcp',
+    workflowName: name,
+  });
+
+  it('renames an extension workflow that collides with its skill, keeping both reachable and disableable', async () => {
+    const loaders = () => [
+      new MockCommandLoader([
+        { ...skillCommand('gcp:audit'), modelInvocable: true },
+      ]),
+      new MockCommandLoader([extensionWorkflowCommand('gcp:audit')]),
+    ];
+
+    const service = await CommandService.create(
+      loaders(),
+      new AbortController().signal,
+    );
+    expect(commandNamed(service, 'gcp:audit')?.kind).toBe(CommandKind.SKILL);
+    expect(commandNamed(service, 'gcp.gcp:audit')?.source).toBe(
+      'workflow-command',
+    );
+    // Both stay reachable in every mode and for the model, under distinct
+    // names; the renamed workflow command still runs `gcp:audit` by name.
+    expect(service.getCommandsForMode('acp').map((cmd) => cmd.name)).toEqual(
+      expect.arrayContaining(['gcp:audit', 'gcp.gcp:audit']),
+    );
+    expect(service.getModelInvocableCommands().map((cmd) => cmd.name)).toEqual(
+      expect.arrayContaining(['gcp:audit', 'gcp.gcp:audit']),
+    );
+
+    const disabled = await CommandService.create(
+      loaders(),
+      new AbortController().signal,
+      new Set(['gcp:audit']),
+    );
+    expect(
+      disabled.getCommands().filter((cmd) => cmd.name.includes('audit')),
+    ).toEqual([]);
+  });
+
+  it('lets a same-named custom command, which loads last, keep the slash command over an extension workflow', async () => {
+    const service = await CommandService.create(
+      [
+        new MockCommandLoader([extensionWorkflowCommand('gcp:audit')]),
+        new MockCommandLoader([
+          {
+            ...createMockCommand('gcp:audit', CommandKind.FILE),
+            source: 'skill-dir-command',
+          },
+        ]),
+      ],
+      new AbortController().signal,
+    );
+
+    expect(
+      service
+        .getCommands()
+        .filter((cmd) => cmd.name.includes('audit'))
+        .map((cmd) => cmd.source),
+    ).toEqual(['skill-dir-command']);
   });
 
   it('should handle user/project command override correctly', async () => {
@@ -344,5 +501,158 @@ describe('CommandService', () => {
     );
     expect(deployExtension).toBeDefined();
     expect(deployExtension?.description).toBe('[gcp] Deploy to Google Cloud');
+  });
+
+  describe('disabled commands (disabledNames parameter)', () => {
+    it('should exclude commands whose names are in the disabledNames set', async () => {
+      const mockLoader = new MockCommandLoader([
+        mockCommandA,
+        mockCommandB,
+        mockCommandC,
+      ]);
+      const service = await CommandService.create(
+        [mockLoader],
+        new AbortController().signal,
+        new Set(['command-a']),
+      );
+
+      const commands = service.getCommands();
+      expect(commands).toHaveLength(2);
+      expect(commands.find((c) => c.name === 'command-a')).toBeUndefined();
+      expect(commands.find((c) => c.name === 'command-b')).toBeDefined();
+      expect(commands.find((c) => c.name === 'command-c')).toBeDefined();
+    });
+
+    it('should match disabled names case-insensitively', async () => {
+      const mockLoader = new MockCommandLoader([mockCommandA, mockCommandB]);
+      const service = await CommandService.create(
+        [mockLoader],
+        new AbortController().signal,
+        new Set(['COMMAND-A', 'Command-B']),
+      );
+
+      expect(service.getCommands()).toHaveLength(0);
+    });
+
+    it('should match disabled names case-insensitively against a capitalized command name', async () => {
+      // The denylist side is normalized, so the command side has to be too: a
+      // user file command `/Report.md` is disabled by the entry `report`.
+      const service = await serviceFor(
+        [createMockCommand('Report', CommandKind.FILE)],
+        ['report'],
+      );
+
+      expect(service.getCommands()).toHaveLength(0);
+    });
+
+    it('should not filter any commands when disabledNames is empty', async () => {
+      const mockLoader = new MockCommandLoader([mockCommandA, mockCommandB]);
+      const service = await CommandService.create(
+        [mockLoader],
+        new AbortController().signal,
+        new Set(),
+      );
+
+      expect(service.getCommands()).toHaveLength(2);
+    });
+
+    it('should not filter any commands when disabledNames is undefined', async () => {
+      const mockLoader = new MockCommandLoader([mockCommandA, mockCommandB]);
+      const service = await CommandService.create(
+        [mockLoader],
+        new AbortController().signal,
+        undefined,
+      );
+
+      expect(service.getCommands()).toHaveLength(2);
+    });
+
+    it.each([
+      { label: 'the legacy bare entry', disabled: ['pdf'] },
+      { label: 'the registry entry', disabled: ['rust:pdf'] },
+    ])(
+      'hides a qualified skill command named by $label',
+      async ({ disabled }) => {
+        const service = await serviceFor(
+          [
+            skillCommand('rust:pdf', 'pdf'),
+            createMockCommand('help', CommandKind.BUILT_IN),
+          ],
+          disabled,
+        );
+
+        expect(commandNamed(service, 'rust:pdf')).toBeUndefined();
+        expect(commandNamed(service, 'help')).toBeDefined();
+      },
+    );
+
+    it('hides a command that only an alias in the denylist names', async () => {
+      // The gate matches through `commandRestrictionNames`, which appends every
+      // normalized `altNames` entry. `/compress` really does carry `summarize`
+      // (compressCommand.ts:27), so `slashCommands.disabled: ['summarize']` has
+      // to remove the command — a gate that read only `name`, or only the first
+      // alias, or skipped the trim/lowercase, would leave the alias live at
+      // dispatch while the settings entry claims the command is off.
+      const service = await serviceFor(
+        [
+          {
+            ...createMockCommand('compress', CommandKind.BUILT_IN),
+            altNames: ['COMP', ' summarize'],
+          },
+          createMockCommand('help', CommandKind.BUILT_IN),
+        ],
+        ['summarize'],
+      );
+
+      expect(commandNamed(service, 'compress')).toBeUndefined();
+      expect(commandNamed(service, 'help')).toBeDefined();
+    });
+
+    it('still hides every other command a bare entry names', async () => {
+      // `slashCommands.disabled` is a global denylist on main: an entry already
+      // hides a built-in of that name (`getDisabledSlashCommands`, config.ts:6121).
+      // This change adds the authored-spelling match for skill commands and must
+      // not narrow the global one, so the bare entry bites both.
+      const service = await serviceFor(
+        [
+          createMockCommand('pdf', CommandKind.BUILT_IN),
+          skillCommand('rust:pdf', 'pdf'),
+        ],
+        ['pdf'],
+      );
+
+      expect(commandNamed(service, 'pdf')).toBeUndefined();
+      expect(commandNamed(service, 'rust:pdf')).toBeUndefined();
+    });
+  });
+
+  describe('shadowing diagnostic', () => {
+    beforeEach(() => {
+      mocks.logger.warn.mockClear();
+    });
+
+    it('names the replacement when a later command shadows an earlier one', async () => {
+      // The outcome is unchanged — FileCommandLoader loads last and still wins.
+      // The log only names what happened to a command the user can no longer run.
+      const service = await serviceFor([
+        skillCommand('pdf', 'pdf'),
+        createMockCommand('pdf', CommandKind.FILE),
+      ]);
+
+      expect(commandNamed(service, 'pdf')?.kind).toBe(CommandKind.FILE);
+      expect(mocks.logger.warn).toHaveBeenCalledWith(
+        'Slash command "/pdf" from skill command "pdf" is replaced by ' +
+          'file command "pdf"',
+      );
+    });
+
+    it('does not warn when nothing is replaced', async () => {
+      await serviceFor([
+        createMockCommand('alpha', CommandKind.BUILT_IN),
+        createMockCommand('beta', CommandKind.FILE),
+      ]);
+
+      expect(mocks.logger.warn).not.toHaveBeenCalled();
+    });
   });
 });

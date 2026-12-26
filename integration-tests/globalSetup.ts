@@ -4,133 +4,114 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Unset NO_COLOR environment variable to ensure consistent theme behavior between local and CI test runs
-if (process.env['NO_COLOR'] !== undefined) {
-  delete process.env['NO_COLOR'];
-}
-
-import {
-  mkdir,
-  readdir,
-  rm,
-  readFile,
-  writeFile,
-  unlink,
-} from 'node:fs/promises';
-import { join, dirname } from 'node:path';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as os from 'node:os';
 
-import {
-  QWEN_CONFIG_DIR,
-  DEFAULT_CONTEXT_FILENAME,
-} from '../packages/core/src/tools/memoryTool.js';
+import { removeScratchDir } from './scratch-dir.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = join(__dirname, '..');
 const integrationTestsDir = join(rootDir, '.integration-tests');
-let runDir = ''; // Make runDir accessible in teardown
-let sdkE2eRunDir = ''; // SDK E2E test run directory
-
-const memoryFilePath = join(
-  os.homedir(),
-  QWEN_CONFIG_DIR,
-  DEFAULT_CONTEXT_FILENAME,
-);
-let originalMemoryContent: string | null = null;
+let runDir: string | undefined;
+let sdkE2eRunDir: string | undefined;
+let scratchDir: string | undefined;
+const previousEnv = new Map<string, string | undefined>();
 
 export async function setup() {
+  scratchDir = await mkdtemp(resolve(tmpdir(), 'qwen-e2e-home-'));
   try {
-    originalMemoryContent = await readFile(memoryFilePath, 'utf-8');
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw e;
-    }
-    // File doesn't exist, which is fine.
-  }
+    const home = join(scratchDir, 'home');
+    const qwenHome = join(home, '.qwen');
+    const runtime = join(scratchDir, 'runtime');
+    const temp = join(scratchDir, 'tmp');
+    await mkdir(qwenHome, { recursive: true });
+    await mkdir(runtime);
+    await mkdir(temp);
 
-  // Setup for CLI integration tests
-  runDir = join(integrationTestsDir, `${Date.now()}`);
-  await mkdir(runDir, { recursive: true });
+    await mkdir(integrationTestsDir, { recursive: true });
+    runDir = await mkdtemp(join(integrationTestsDir, `${Date.now()}-`));
+    sdkE2eRunDir = await mkdtemp(join(integrationTestsDir, 'sdk-e2e-'));
 
-  // Setup for SDK E2E tests (separate directory with prefix)
-  sdkE2eRunDir = join(integrationTestsDir, `sdk-e2e-${Date.now()}`);
-  await mkdir(sdkE2eRunDir, { recursive: true });
-
-  // Clean up old test runs, but keep the latest few for debugging
-  try {
-    const testRuns = await readdir(integrationTestsDir);
-
-    // Clean up old CLI integration test runs (without sdk-e2e- prefix)
-    const cliTestRuns = testRuns.filter((run) => !run.startsWith('sdk-e2e-'));
-    if (cliTestRuns.length > 5) {
-      const oldRuns = cliTestRuns.sort().slice(0, cliTestRuns.length - 5);
-      await Promise.all(
-        oldRuns.map((oldRun) =>
-          rm(join(integrationTestsDir, oldRun), {
-            recursive: true,
-            force: true,
-          }),
-        ),
+    // Playwright resolves its installed browsers from HOME in each new worker.
+    const browsers =
+      process.env['PLAYWRIGHT_BROWSERS_PATH'] ??
+      process.env['npm_config_playwright_browsers_path'] ??
+      process.env['npm_package_config_playwright_browsers_path'];
+    if (!browsers) {
+      const cache =
+        process.platform === 'darwin'
+          ? join(homedir(), 'Library', 'Caches')
+          : process.platform === 'win32'
+            ? process.env['LOCALAPPDATA'] || join(homedir(), 'AppData', 'Local')
+            : process.env['XDG_CACHE_HOME'] || join(homedir(), '.cache');
+      previousEnv.set(
+        'PLAYWRIGHT_BROWSERS_PATH',
+        process.env['PLAYWRIGHT_BROWSERS_PATH'],
       );
+      process.env['PLAYWRIGHT_BROWSERS_PATH'] = join(cache, 'ms-playwright');
     }
 
-    // Clean up old SDK E2E test runs (with sdk-e2e- prefix)
-    const sdkTestRuns = testRuns.filter((run) => run.startsWith('sdk-e2e-'));
-    if (sdkTestRuns.length > 5) {
-      const oldRuns = sdkTestRuns.sort().slice(0, sdkTestRuns.length - 5);
-      await Promise.all(
-        oldRuns.map((oldRun) =>
-          rm(join(integrationTestsDir, oldRun), {
-            recursive: true,
-            force: true,
-          }),
-        ),
-      );
+    // Never seed a test run from host files, even when QWEN_HOME is pinned.
+    const env = {
+      HOME: home,
+      USERPROFILE: home,
+      QWEN_HOME: qwenHome,
+      QWEN_RUNTIME_DIR: runtime,
+      TMPDIR: temp,
+      TEMP: temp,
+      TMP: temp,
+      QWEN_CODE_MODELS_DEV_REFRESH: 'off',
+      INTEGRATION_TEST_FILE_DIR: runDir,
+      QWEN_CODE_INTEGRATION_TEST: 'true',
+      TELEMETRY_LOG_FILE: join(runDir, 'telemetry.log'),
+      E2E_TEST_FILE_DIR: sdkE2eRunDir,
+      TEST_CLI_PATH: join(rootDir, 'dist/cli.js'),
+      VERBOSE: process.env['VERBOSE'] ?? 'false',
+    };
+    for (const [key, value] of Object.entries(env)) {
+      previousEnv.set(key, process.env[key]);
+      process.env[key] = value;
     }
-  } catch (e) {
-    console.error('Error cleaning up old test runs:', e);
+    for (const key of ['NO_COLOR', 'QWEN_CODE_MEMORY_BASE_DIR']) {
+      previousEnv.set(key, process.env[key]);
+      delete process.env[key];
+    }
+
+    if (process.env['KEEP_OUTPUT'] === 'true') {
+      console.log(`Keeping output for test run in: ${runDir}`);
+      console.log(`Keeping output for SDK E2E test run in: ${sdkE2eRunDir}`);
+    }
+    console.log(`\nIntegration test output directory: ${runDir}`);
+    console.log(`SDK E2E test output directory: ${sdkE2eRunDir}`);
+    console.log(`CLI path: ${env.TEST_CLI_PATH}`);
+  } catch (error) {
+    await teardown();
+    throw error;
   }
-
-  // Environment variables for CLI integration tests
-  process.env['INTEGRATION_TEST_FILE_DIR'] = runDir;
-  process.env['QWEN_CODE_INTEGRATION_TEST'] = 'true';
-  process.env['TELEMETRY_LOG_FILE'] = join(runDir, 'telemetry.log');
-
-  // Environment variables for SDK E2E tests
-  process.env['E2E_TEST_FILE_DIR'] = sdkE2eRunDir;
-  process.env['TEST_CLI_PATH'] = join(rootDir, 'dist/cli.js');
-
-  if (process.env['KEEP_OUTPUT']) {
-    console.log(`Keeping output for test run in: ${runDir}`);
-    console.log(`Keeping output for SDK E2E test run in: ${sdkE2eRunDir}`);
-  }
-  process.env['VERBOSE'] = process.env['VERBOSE'] ?? 'false';
-
-  console.log(`\nIntegration test output directory: ${runDir}`);
-  console.log(`SDK E2E test output directory: ${sdkE2eRunDir}`);
-  console.log(`CLI path: ${process.env['TEST_CLI_PATH']}`);
 }
 
 export async function teardown() {
-  // Cleanup the CLI test run directory unless KEEP_OUTPUT is set
-  if (process.env['KEEP_OUTPUT'] !== 'true' && runDir) {
-    await rm(runDir, { recursive: true, force: true });
-  }
-
-  // Cleanup the SDK E2E test run directory unless KEEP_OUTPUT is set
-  if (process.env['KEEP_OUTPUT'] !== 'true' && sdkE2eRunDir) {
-    await rm(sdkE2eRunDir, { recursive: true, force: true });
-  }
-
-  if (originalMemoryContent !== null) {
-    await mkdir(dirname(memoryFilePath), { recursive: true });
-    await writeFile(memoryFilePath, originalMemoryContent, 'utf-8');
-  } else {
-    try {
-      await unlink(memoryFilePath);
-    } catch {
-      // File might not exist if the test failed before creating it.
+  for (const [key, value] of previousEnv) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
     }
+  }
+  previousEnv.clear();
+
+  const outputs = [runDir, sdkE2eRunDir];
+  const scratch = scratchDir;
+  runDir = sdkE2eRunDir = scratchDir = undefined;
+  try {
+    if (process.env['KEEP_OUTPUT'] !== 'true') {
+      for (const dir of outputs) {
+        if (dir) await rm(dir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    if (scratch) await removeScratchDir(scratch);
   }
 }

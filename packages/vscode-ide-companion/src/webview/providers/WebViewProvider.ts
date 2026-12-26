@@ -5,54 +5,187 @@
  */
 
 import * as vscode from 'vscode';
+import { DaemonClient } from '@qwen-code/sdk/daemon';
+import { runNativeSubscriptionAction } from '../handlers/native-subscription-auth.js';
+import { execFile } from 'child_process';
+import { existsSync, realpathSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import * as path from 'node:path';
 import { QwenAgentManager } from '../../services/qwenAgentManager.js';
 import { ConversationStore } from '../../services/conversationStore.js';
-import type {
-  RequestPermissionRequest,
-  ModelInfo,
-} from '@agentclientprotocol/sdk';
-import type { AskUserQuestionRequest } from '../../types/acpTypes.js';
-import type {
-  PermissionResponseMessage,
-  AskUserQuestionResponseMessage,
-} from '../../types/webviewMessageTypes.js';
+import type { AvailableCommand, ModelInfo } from '@agentclientprotocol/sdk';
 import { PanelManager, getLocalResourceRoots } from './PanelManager.js';
 import { MessageHandler } from './MessageHandler.js';
 import { WebViewContent } from './WebViewContent.js';
 import { getFileName } from '../utils/webviewUtils.js';
+import { truncatePanelTitle } from '../utils/panelTitleUtils.js';
 import { createImagePathResolver } from '../utils/imageHandler.js';
+import { isDiscontinuedModel } from '../utils/discontinuedModel.js';
 import { type ApprovalModeValue } from '../../types/approvalModeValueTypes.js';
 import { isAuthenticationRequiredError } from '../../utils/authErrors.js';
 import { getErrorMessage } from '../../utils/errorMessage.js';
+import {
+  applyProviderInstallPlanToFile,
+  snapshotSettingsForRollback,
+  resolveProviderSettings,
+  restoreSettingsSnapshot,
+  writeCodingPlanConfig,
+  readQwenSettingsForVSCode,
+  clearPersistedAuth,
+} from '../../services/settingsWriter.js';
+import {
+  buildInstallPlan,
+  getModelsForProviderProtocol,
+  type ProviderProtocolConfig,
+  parseInsightMessage,
+  type ModelProvidersConfig,
+} from '@qwen-code/qwen-code-core';
+import { isLogLevel, logger } from '../../utils/logger.js';
+import {
+  QwenDaemonProcess,
+  type QwenDaemonListenerHandle,
+} from '../../services/qwenDaemonProcess.js';
+import { isLoopbackHostname } from '../../services/daemonIdeConnection.js';
+import { probePreAuthHostGateRejection } from './preAuthHostGateProbe.js';
+import {
+  DAEMON_PROXY_BASE_URL,
+  DAEMON_PROXY_TRANSPORT,
+} from '../daemonProxyProtocol.js';
+import { WebviewDaemonProxy } from './webviewDaemonProxy.js';
+
+/** Threshold (ms) before a completed task triggers a notification. */
+const LONG_TASK_THRESHOLD_MS = 20_000;
+const MAX_WEBVIEW_LOG_LENGTH = 10_000;
+
+const daemonProcesses = new WeakMap<
+  vscode.ExtensionContext,
+  QwenDaemonProcess
+>();
+
+function getDaemonProcess(context: vscode.ExtensionContext): QwenDaemonProcess {
+  const current = daemonProcesses.get(context);
+  if (current) return current;
+  const daemon = new QwenDaemonProcess();
+  daemonProcesses.set(context, daemon);
+  context.subscriptions.push(daemon);
+  return daemon;
+}
+
+/** Possible tab-dot colours. */
+const DotColor = {
+  /** Task completed while tab was not active. */
+  Orange: 'orange',
+} as const;
+type DotColor = (typeof DotColor)[keyof typeof DotColor];
+
+/** Asset file names for tab dot icon states. */
+const DOT_ICON: Record<DotColor | 'default', string> = {
+  orange: 'icon-orange.png',
+  default: 'icon.png',
+};
+
+const AUTH_RELATED_QWEN_SETTINGS = [
+  'qwen-code.provider',
+  'qwen-code.apiKey',
+  'qwen-code.codingPlanRegion',
+] as const;
+
+export function resolveQwenCliEntryPath(
+  extensionUri: vscode.Uri,
+  extensionMode: vscode.ExtensionMode | undefined,
+): string {
+  if (extensionMode === vscode.ExtensionMode.Development) {
+    const devCliEntry = path.resolve(
+      extensionUri.fsPath,
+      '..',
+      '..',
+      'scripts',
+      'dev.js',
+    );
+    if (existsSync(devCliEntry)) {
+      return devCliEntry;
+    }
+  }
+
+  return vscode.Uri.joinPath(extensionUri, 'dist', 'qwen-cli', 'cli.js').fsPath;
+}
+
+function isInsightCommand(command: string): boolean {
+  const [firstToken = ''] = command.trim().split(/\s+/, 1);
+  return firstToken.replace(/^\/+/, '') === 'insight';
+}
+
+const WEB_SHELL_SESSION_STATE_PREFIX = 'qwenCode.webShellSessionId:';
+
+function getRestorableDaemonSessionId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const sessionId = value.trim();
+  if (
+    !sessionId ||
+    /^conv_/i.test(sessionId) ||
+    /^temp(?:$|[-_])/i.test(sessionId)
+  ) {
+    return undefined;
+  }
+  return sessionId;
+}
+
+function webShellSessionStateKey(workspaceCwd: string): string {
+  return `${WEB_SHELL_SESSION_STATE_PREFIX}${workspaceCwd}`;
+}
 
 export class WebViewProvider {
   private panelManager: PanelManager;
   private messageHandler: MessageHandler;
   private agentManager: QwenAgentManager;
   private conversationStore: ConversationStore;
+  private daemonProcess: QwenDaemonProcess;
+  private subscriptionRuntime?: {
+    client: DaemonClient;
+    workspaceCwd: string;
+    sessionId?: string;
+  };
+  private subscriptionAuth?: AbortController;
+  private subscriptionModelKey?: string;
+  private sidebarSubscription?: {
+    id: string;
+    owner: NonNullable<WebViewProvider['subscriptionRuntime']>;
+    controller: AbortController;
+    activating?: boolean;
+  };
+  private readonly subscriptionRuntimeWaiters = new Set<
+    (error?: Error) => void
+  >();
+  /** Daemon subscriptions held by the most recent successful bootstrap. */
+  private daemonListenerHandles: QwenDaemonListenerHandle[] = [];
+  /**
+   * Daemon client identity for this host. The daemon uses it to attribute
+   * session-scoped requests, so it has to stay stable across webview reloads
+   * (a reload re-runs the bootstrap) while staying distinct per chat host.
+   */
+  private readonly daemonClientId = `vscode-${randomUUID()}`;
   private disposables: vscode.Disposable[] = [];
   private agentInitialized = false; // Track if agent has been initialized
-  // Track a pending permission request and its resolver so extension commands
-  // can "simulate" user choice from the command palette (e.g. after accepting
-  // a diff, auto-allow read/execute, or auto-reject on cancel).
-  private pendingPermissionRequest: RequestPermissionRequest | null = null;
-  private pendingPermissionResolve: ((optionId: string) => void) | null = null;
-  // Track a pending ask user question request and its resolver
-  private pendingAskUserQuestionRequest: AskUserQuestionRequest | null = null;
-  private pendingAskUserQuestionResolve:
-    | ((result: { optionId: string; answers?: Record<string, string> }) => void)
-    | null = null;
+  private isSyncingToVSCode = false; // Guard to prevent config change loop
+  private readonly webShellPermissionOwners = new Map<vscode.Webview, string>();
+  private readonly daemonProxy = new WebviewDaemonProxy();
   // Track current ACP mode id to influence permission/diff behavior
   private currentModeId: ApprovalModeValue | null = null;
   private authState: boolean | null = null;
+  /** Global tracker: the provider whose webview most recently received a contextmenu event */
+  private static lastContextMenuProvider: WebViewProvider | null = null;
+  /** Cached available commands for re-sending on webview ready */
+  private cachedAvailableCommands: AvailableCommand[] | null = null;
+  /** Cached available skills for re-sending on webview ready */
+  private cachedAvailableSkills: string[] | null = null;
   /** Cached available models for re-sending on webview ready */
   private cachedAvailableModels: ModelInfo[] | null = null;
   /** Model to apply once a new editor-tab session is initialized */
   private initialModelId: string | null = null;
-  /** Reference to a WebviewView webview (sidebar/panel/secondary) when attached via attachToView */
+  /** Reference to a WebviewView webview when attached via attachToView */
   private attachedWebview: vscode.Webview | null = null;
   /**
-   * Whether this provider is hosted inside a WebviewView (sidebar / secondary bar).
+   * Whether this provider is hosted inside the Activity Bar sidebar.
    * When true, "New Session" resets the conversation in-place instead of opening
    * a new editor tab.
    */
@@ -60,25 +193,34 @@ export class WebViewProvider {
   /** Guards against concurrent auth-restore / connection init */
   private initializationPromise: Promise<void> | null = null;
   private isReconnecting = false;
+  /** Timer for the deferred auto-auth launch inside doInitializeAgentConnection */
+  private autoAuthTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Whether an explicit interactive auth flow is currently active */
+  private authFlowActive = false;
+  /** Timestamp (ms) when the current agent task started (first stream chunk) */
+  private agentStartTime: number | null = null;
+  /** Current tab-dot state: null = no dot, 'orange' = task done. */
+  private dotState: DotColor | null = null;
+  /** Guard: idle notification already sent for the current task (prevents multi-turn duplicates) */
+  private idleNotificationSent = false;
 
   constructor(
     private context: vscode.ExtensionContext,
     private extensionUri: vscode.Uri,
   ) {
+    this.daemonProcess = getDaemonProcess(context);
     this.agentManager = new QwenAgentManager();
     this.conversationStore = new ConversationStore(context);
     this.panelManager = new PanelManager(extensionUri, () => {
-      // Panel dispose callback — unblock any pending ACP Promises
-      if (this.pendingPermissionResolve) {
-        this.pendingPermissionResolve('cancel');
-        this.pendingPermissionResolve = null;
-        this.pendingPermissionRequest = null;
+      for (const webview of this.webShellPermissionOwners.keys()) {
+        if (webview !== this.attachedWebview) {
+          this.webShellPermissionOwners.delete(webview);
+        }
       }
-      if (this.pendingAskUserQuestionResolve) {
-        this.pendingAskUserQuestionResolve({ optionId: 'cancel' });
-        this.pendingAskUserQuestionResolve = null;
-        this.pendingAskUserQuestionRequest = null;
-      }
+      this.daemonProxy.unbindExcept(this.attachedWebview);
+      this.subscriptionAuth?.abort();
+      this.subscriptionRuntime = undefined;
+      this.settleSubscriptionRuntime(new Error('Qwen Code view closed.'));
       // Disconnect the ACP agent process to prevent orphan processes
       this.agentManager.disconnect();
       this.disposables.forEach((d) => d.dispose());
@@ -90,10 +232,75 @@ export class WebViewProvider {
       (message) => this.sendMessageToWebView(message),
     );
 
-    // Set login handler for /login command - direct force re-login
-    this.messageHandler.setLoginHandler(async () => {
-      await this.forceReLogin();
-    });
+    this.messageHandler.setSubscriptionAuthHandler((action) =>
+      this.handleSubscriptionAuth(action),
+    );
+
+    // Set auth interactive handler — interactive auth flow (QuickPick → InputBox → write settings → reconnect)
+    this.messageHandler.setAuthInteractiveHandler(
+      async (providerConfig, inputs) => {
+        await this.handleAuthInteractive(providerConfig, inputs);
+      },
+    );
+
+    // Watch for auth-related VSCode settings changes — auto-sync and reconnect.
+    // The isSyncingToVSCode guard prevents a loop when we programmatically populate VSCode settings.
+    const configChangeDisposable = vscode.workspace.onDidChangeConfiguration(
+      async (e) => {
+        const authSettingsChanged = AUTH_RELATED_QWEN_SETTINGS.some((setting) =>
+          e.affectsConfiguration(setting),
+        );
+
+        if (authSettingsChanged && !this.isSyncingToVSCode) {
+          logger.log(
+            '[WebViewProvider] Auth-related qwen-code settings changed by user, syncing...',
+          );
+          const synced = await this.syncVSCodeSettingsToQwenConfig();
+          if (synced && this.agentInitialized) {
+            // Settings changed and we have an active connection — reconnect
+            try {
+              this.agentManager.disconnect();
+              this.agentInitialized = false;
+              await new Promise((resolve) => setTimeout(resolve, 300));
+              await this.doInitializeAgentConnection({
+                autoAuthenticate: false,
+              });
+            } catch (e) {
+              logger.error(
+                '[WebViewProvider] Reconnect after settings change failed:',
+                e,
+              );
+            }
+          } else if (
+            !synced &&
+            this.agentInitialized &&
+            e.affectsConfiguration('qwen-code.apiKey')
+          ) {
+            // Only de-auth when qwen-code.apiKey itself was cleared.
+            // Other auth-related settings (provider, codingPlanRegion) returning
+            // synced=false is normal for api-key providers — those are managed by
+            // the interactive auth flow, not VS Code Settings sync.
+            const apiKey = vscode.workspace
+              .getConfiguration('qwen-code')
+              .get<string>('apiKey', '');
+            if (!apiKey) {
+              logger.log(
+                '[WebViewProvider] apiKey cleared — de-authenticating and clearing persisted credentials',
+              );
+              clearPersistedAuth();
+              this.agentManager.disconnect();
+              this.agentInitialized = false;
+              this.authState = false;
+              this.sendMessageToWebView({
+                type: 'authState',
+                data: { authenticated: false },
+              });
+            }
+          }
+        }
+      },
+    );
+    this.disposables.push(configChangeDisposable);
 
     // Setup file watchers for cache invalidation
     const fileWatcherDisposable = this.messageHandler.setupFileWatchers();
@@ -107,6 +314,28 @@ export class WebViewProvider {
       // legitimate history replay messages (e.g., session/load) or
       // assistant replies when a new prompt starts while an async save is
       // still finishing.
+      if (message.source?.startsWith('background_notification')) {
+        // Prefer the originating ACP session id (forwarded on the message)
+        // over the currently active conversation. The notification was
+        // generated using the originating conversation's full chat history
+        // as context; persisting it under whichever conversation is active
+        // *now* would leak that context into an unrelated conversation if
+        // the user switched panels between triggering the background task
+        // and the notification being delivered.
+        const conversationId =
+          message.sessionId ??
+          this.conversationStore.getCurrentConversationId();
+        if (conversationId) {
+          void this.conversationStore
+            .addMessage(conversationId, message)
+            .catch((error) => {
+              logger.warn(
+                '[WebViewProvider] Failed to persist background notification:',
+                error,
+              );
+            });
+        }
+      }
       this.sendMessageToWebView({
         type: 'message',
         data: message,
@@ -116,6 +345,9 @@ export class WebViewProvider {
     this.agentManager.onStreamChunk((chunk: string) => {
       // Always forward stream chunks; do not gate on checkpoint saves.
       // See note in onMessage() above.
+      if (this.agentStartTime === null) {
+        this.agentStartTime = Date.now();
+      }
       this.messageHandler.appendStreamContent(chunk);
       this.sendMessageToWebView({
         type: 'streamChunk',
@@ -133,15 +365,62 @@ export class WebViewProvider {
       });
     });
 
+    this.agentManager.onSlashCommandNotification((event) => {
+      if (isInsightCommand(event.command) && event.messageType === 'error') {
+        this.sendMessageToWebView({
+          type: 'insightProgressCleared',
+          data: {},
+        });
+      }
+
+      // Try to parse as structured insight message
+      if (isInsightCommand(event.command) && event.messageType === 'info') {
+        const parsed = parseInsightMessage(event.message);
+        if (parsed?.type === 'insight_progress') {
+          this.sendMessageToWebView({
+            type: 'insightProgress',
+            data: {
+              stage: parsed.stage,
+              progress: parsed.progress,
+              detail: parsed.detail,
+            },
+          });
+          return;
+        }
+
+        if (parsed?.type === 'insight_ready') {
+          this.sendMessageToWebView({
+            type: 'insightReportReady',
+            data: {
+              path: parsed.path,
+            },
+          });
+          return;
+        }
+      }
+
+      const chunk = event.message.endsWith('\n')
+        ? event.message
+        : `${event.message}\n`;
+      this.messageHandler.appendStreamContent(chunk);
+      this.sendMessageToWebView({
+        type: 'streamChunk',
+        data: { chunk },
+      });
+    });
+
+    // Forward raw ACP session/update notifications for the WebShell transcript UI.
+    this.agentManager.onTranscriptUpdate((notification) => {
+      this.sendMessageToWebView({
+        type: 'transcriptUpdate',
+        data: notification,
+      });
+    });
+
     // Surface available modes and current mode (from ACP initialize)
     this.agentManager.onModeInfo((info) => {
       try {
-        const current = (info?.currentModeId || null) as
-          | 'plan'
-          | 'default'
-          | 'auto-edit'
-          | 'yolo'
-          | null;
+        const current = info?.currentModeId ?? null;
         this.currentModeId = current;
       } catch (_error) {
         // Ignore error when parsing mode info
@@ -189,15 +468,25 @@ export class WebViewProvider {
 
     // Surface available commands (from ACP available_commands_update)
     this.agentManager.onAvailableCommands((commands) => {
+      this.cachedAvailableCommands = commands;
       this.sendMessageToWebView({
         type: 'availableCommands',
         data: { commands },
       });
     });
 
+    // Surface available skills for the /skills secondary picker
+    this.agentManager.onAvailableSkills((skills) => {
+      this.cachedAvailableSkills = skills;
+      this.sendMessageToWebView({
+        type: 'availableSkills',
+        data: { skills },
+      });
+    });
+
     // Surface available models (from session/new response)
     this.agentManager.onAvailableModels((models) => {
-      console.log(
+      logger.log(
         '[WebViewProvider] onAvailableModels received, sending to webview:',
         models,
       );
@@ -210,15 +499,29 @@ export class WebViewProvider {
     });
 
     // Setup end-turn handler from ACP stopReason notifications
-    this.agentManager.onEndTurn((reason) => {
+    this.agentManager.onEndTurn((reason, source) => {
       // Ensure WebView exits streaming state even if no explicit streamEnd was emitted elsewhere
+      const data: {
+        timestamp: number;
+        reason: string;
+        source?: string;
+      } = {
+        timestamp: Date.now(),
+        reason: reason || 'end_turn',
+      };
+      if (source) {
+        data.source = source;
+      }
       this.sendMessageToWebView({
         type: 'streamEnd',
-        data: {
-          timestamp: Date.now(),
-          reason: reason || 'end_turn',
-        },
+        data,
       });
+      // Fire the idle notification from here (authoritative "task done" event) rather
+      // than relying on the webview's isStreaming transition, which fires on every
+      // intermediate streamEnd in multi-tool-call sequences and on cancellation.
+      if (source !== 'background_notification') {
+        this.handleAgentIdle();
+      }
     });
 
     // Note: Tool call updates are handled in handleSessionUpdate within QwenAgentManager
@@ -259,192 +562,13 @@ export class WebViewProvider {
       });
     });
 
-    this.agentManager.onPermissionRequest(
-      async (request: RequestPermissionRequest) => {
-        // Send permission request to WebView
-        this.sendMessageToWebView({
-          type: 'permissionRequest',
-          data: request,
-        });
-
-        // If a previous permission request is still pending, cancel it so its
-        // promise settles instead of leaking (issue: handler overwrite leak).
-        if (this.pendingPermissionResolve) {
-          this.pendingPermissionResolve('cancel');
-        }
-
-        // Wait for user response
-        return new Promise((resolve) => {
-          // Cache the pending request and its resolver so extension commands
-          // (e.g. diff accept/cancel) can resolve it externally.
-          this.pendingPermissionRequest = request;
-          this.pendingPermissionResolve = (optionId: string) => {
-            // Clear pending state BEFORE resolving to prevent re-entrant calls
-            this.pendingPermissionRequest = null;
-            this.pendingPermissionResolve = null;
-            // Resolve the ACP promise
-            resolve(optionId);
-            // Instruct the webview UI to close its drawer
-            this.sendMessageToWebView({
-              type: 'permissionResolved',
-              data: { optionId },
-            });
-            // NOTE: Diff management (closeAll, suppressBriefly) is handled
-            // exclusively in the message handler below to avoid double execution.
-          };
-
-          const handler = (message: PermissionResponseMessage) => {
-            if (message.type !== 'permissionResponse') {
-              return;
-            }
-
-            const optionId = message.data.optionId || '';
-
-            // Resolve the optionId back to ACP so the agent isn't blocked
-            this.pendingPermissionResolve?.(optionId);
-
-            const isCancel =
-              optionId === 'cancel' ||
-              optionId.toLowerCase().includes('reject');
-
-            // Always close open qwen-diff editors after any permission decision
-            void vscode.commands.executeCommand('qwen.diff.closeAll');
-
-            if (isCancel) {
-              // Fire and forget — cancel generation and update UI
-              void (async () => {
-                try {
-                  await this.agentManager.cancelCurrentPrompt();
-                } catch (err) {
-                  console.warn(
-                    '[WebViewProvider] cancelCurrentPrompt error:',
-                    err,
-                  );
-                }
-
-                this.sendMessageToWebView({
-                  type: 'streamEnd',
-                  data: { timestamp: Date.now(), reason: 'user_cancelled' },
-                });
-
-                // Synthesize a failed tool_call_update to match CLI UX
-                try {
-                  const toolCallId =
-                    (request.toolCall as { toolCallId?: string } | undefined)
-                      ?.toolCallId || '';
-                  const title =
-                    (request.toolCall as { title?: string } | undefined)
-                      ?.title || '';
-                  let kind = ((
-                    request.toolCall as { kind?: string } | undefined
-                  )?.kind || 'execute') as string;
-                  if (!kind && title) {
-                    const t = title.toLowerCase();
-                    if (t.includes('read') || t.includes('cat')) {
-                      kind = 'read';
-                    } else if (t.includes('write') || t.includes('edit')) {
-                      kind = 'edit';
-                    } else {
-                      kind = 'execute';
-                    }
-                  }
-
-                  this.sendMessageToWebView({
-                    type: 'toolCall',
-                    data: {
-                      type: 'tool_call_update',
-                      toolCallId,
-                      title,
-                      kind,
-                      status: 'failed',
-                      rawInput: (request.toolCall as { rawInput?: unknown })
-                        ?.rawInput,
-                      locations: (
-                        request.toolCall as {
-                          locations?: Array<{
-                            path: string;
-                            line?: number | null;
-                          }>;
-                        }
-                      )?.locations,
-                    },
-                  });
-                } catch (err) {
-                  console.warn(
-                    '[WebViewProvider] failed to synthesize failed tool_call_update:',
-                    err,
-                  );
-                }
-              })();
-            } else {
-              // Allowed/proceeded — suppress diff re-open briefly
-              void vscode.commands.executeCommand('qwen.diff.suppressBriefly');
-            }
-          };
-          // Store handler in message handler
-          this.messageHandler.setPermissionHandler(handler);
-        });
-      },
-    );
-
-    this.agentManager.onAskUserQuestion(
-      async (request: AskUserQuestionRequest) => {
-        // Send ask user question request to WebView
-        this.sendMessageToWebView({
-          type: 'askUserQuestion',
-          data: request,
-        });
-
-        // Wait for user response
-        return new Promise<{
-          optionId: string;
-          answers?: Record<string, string>;
-        }>((resolve) => {
-          // Cache the pending request and its resolver
-          this.pendingAskUserQuestionRequest = request;
-          this.pendingAskUserQuestionResolve = (result) => {
-            try {
-              resolve(result);
-            } finally {
-              // Always clear pending state
-              this.pendingAskUserQuestionRequest = null;
-              this.pendingAskUserQuestionResolve = null;
-              // Instruct the webview UI to close the dialog
-              this.sendMessageToWebView({
-                type: 'askUserQuestionResolved',
-                data: { optionId: result.optionId },
-              });
-            }
-          };
-          const handler = (message: AskUserQuestionResponseMessage) => {
-            if (message.type !== 'askUserQuestionResponse') {
-              return;
-            }
-
-            const { optionId, answers, cancelled } = message.data;
-
-            // Resolve with the result
-            if (cancelled) {
-              this.pendingAskUserQuestionResolve?.({
-                optionId: 'cancel',
-              });
-            } else {
-              this.pendingAskUserQuestionResolve?.({
-                optionId: optionId || 'proceed_once',
-                answers,
-              });
-            }
-          };
-          // Store handler in message handler
-          this.messageHandler.setAskUserQuestionHandler(handler);
-        });
-      },
-    );
-
     this.agentManager.onDisconnected((code, signal) => {
-      console.log(
+      logger.log(
         `[WebViewProvider] Agent disconnected (code: ${code}, signal: ${signal})`,
       );
+      // Reset task timing to prevent phantom notifications after reconnect.
+      this.agentStartTime = null;
+      this.idleNotificationSent = false;
       // Only auto-reconnect for unexpected disconnects
       if (this.agentInitialized && !this.isReconnecting) {
         this.attemptAutoReconnect();
@@ -452,19 +576,38 @@ export class WebViewProvider {
     });
   }
 
+  private async openInsightReport(path: string): Promise<void> {
+    await vscode.env.openExternal(vscode.Uri.file(path));
+  }
+
+  private async handleOpenInsightReportMessage(message: {
+    type: string;
+    data?: unknown;
+  }): Promise<boolean> {
+    if (message.type !== 'openInsightReport') {
+      return false;
+    }
+
+    const path = (message.data as { path?: unknown } | undefined)?.path;
+    if (typeof path === 'string' && path.length > 0) {
+      await this.openInsightReport(path);
+    }
+    return true;
+  }
+
   /**
-   * Attach the provider to a WebviewView (sidebar / panel / secondary sidebar).
+   * Attach the provider to a WebviewView.
    * Called from ChatWebviewViewProvider.resolveWebviewView when VS Code opens
    * the view for the first time.
    *
    * @param webviewView - The WebviewView provided by VS Code
-   * @param viewType - The view identifier (e.g. sidebar, panel, secondary)
+   * @param viewType - The view identifier
    */
   async attachToView(
     webviewView: vscode.WebviewView,
     viewType: string,
   ): Promise<void> {
-    console.log(
+    logger.log(
       `[WebViewProvider] Attaching to WebviewView (viewType=${viewType})`,
     );
 
@@ -481,7 +624,7 @@ export class WebViewProvider {
 
     // Store reference so sendMessageToWebView can reach it
     this.attachedWebview = webview;
-    // Mark this provider as a view host (sidebar / secondary bar)
+    // Mark this provider as a view host.
     this.isViewHost = true;
 
     // Generate HTML content
@@ -490,15 +633,7 @@ export class WebViewProvider {
     // Handle messages from WebView
     webview.onDidReceiveMessage(
       async (message: { type: string; data?: unknown }) => {
-        if (message.type === 'openDiff' && this.isAutoMode()) {
-          return;
-        }
-        if (message.type === 'webviewReady') {
-          this.handleWebviewReady();
-          return;
-        }
-        if (message.type === 'resolveImagePaths') {
-          this.handleResolveImagePaths(message.data, webview);
+        if (await this.handleCommonWebviewMessage(message, webview)) {
           return;
         }
         if (this.handleNewChatByContext(message)) {
@@ -582,9 +717,12 @@ export class WebViewProvider {
       });
     }
 
-    // Re-initialize when the view becomes visible after being hidden,
-    // in case the agent was never connected (e.g. sidebar opened but collapsed).
+    // Re-check authentication when the view becomes visible in case the
+    // initial connection was never established.
     webviewView.onDidChangeVisibility(() => {
+      if (webviewView.visible) {
+        this.dotState = null;
+      }
       if (webviewView.visible && !this.agentInitialized) {
         void this.attemptAuthStateRestoration();
       }
@@ -592,16 +730,17 @@ export class WebViewProvider {
 
     // Clean up when the view is disposed
     webviewView.onDidDispose(() => {
+      this.subscriptionAuth?.abort();
+      this.subscriptionRuntime = undefined;
+      this.settleSubscriptionRuntime(new Error('Qwen Code view closed.'));
+      this.webShellPermissionOwners.delete(webview);
+      this.daemonProxy.unbind(webview);
       this.attachedWebview = null;
       // Disconnect the ACP agent process to prevent orphan processes
       this.agentManager.disconnect();
       this.disposables.forEach((d) => d.dispose());
     });
 
-    // Attempt to restore auth state and initialize connection
-    console.log(
-      '[WebViewProvider] Attempting to restore auth state and connection for view...',
-    );
     await this.attemptAuthStateRestoration();
   }
 
@@ -614,6 +753,9 @@ export class WebViewProvider {
       this.panelManager.captureTab();
       return;
     }
+
+    // Create new panel — reset stale dot state from a previous sidebar interaction.
+    this.dotState = null;
 
     // Create new panel
     const isNewPanel = await this.panelManager.createPanel();
@@ -628,11 +770,15 @@ export class WebViewProvider {
     }
 
     // Set up state serialization
-    newPanel.onDidChangeViewState(() => {
-      console.log(
-        '[WebViewProvider] Panel view state changed, triggering serialization check',
-      );
-    });
+    newPanel.onDidChangeViewState(
+      () => {
+        logger.log(
+          '[WebViewProvider] Panel view state changed, triggering serialization check',
+        );
+      },
+      null,
+      this.disposables,
+    );
 
     // Capture the Tab that corresponds to our WebviewPanel
     this.panelManager.captureTab();
@@ -648,16 +794,7 @@ export class WebViewProvider {
     // Handle messages from WebView
     newPanel.webview.onDidReceiveMessage(
       async (message: { type: string; data?: unknown }) => {
-        // Suppress UI-originated diff opens in auto/yolo mode
-        if (message.type === 'openDiff' && this.isAutoMode()) {
-          return;
-        }
-        if (message.type === 'webviewReady') {
-          this.handleWebviewReady();
-          return;
-        }
-        if (message.type === 'resolveImagePaths') {
-          this.handleResolveImagePaths(message.data, newPanel.webview);
+        if (await this.handleCommonWebviewMessage(message, newPanel.webview)) {
           return;
         }
         // Allow webview to request updating the VS Code tab title
@@ -667,7 +804,7 @@ export class WebViewProvider {
           ).trim();
           const panelRef = this.panelManager.getPanel();
           if (panelRef) {
-            panelRef.title = title || 'Qwen Code';
+            panelRef.title = title ? truncatePanelTitle(title) : 'Qwen Code';
           }
           return;
         }
@@ -675,6 +812,17 @@ export class WebViewProvider {
           return;
         }
         await this.messageHandler.route(message);
+      },
+      null,
+      this.disposables,
+    );
+
+    // Clear the tab dot when the user switches to this panel.
+    newPanel.onDidChangeViewState(
+      () => {
+        if (newPanel.visible) {
+          this.clearTabDot();
+        }
       },
       null,
       this.disposables,
@@ -769,11 +917,147 @@ export class WebViewProvider {
       });
     }
 
-    // Attempt to restore authentication state and initialize connection
-    console.log(
-      '[WebViewProvider] Attempting to restore auth state and connection...',
-    );
     await this.attemptAuthStateRestoration();
+  }
+
+  /**
+   * Launch the interactive auth flow (QuickPick → InputBox → write settings → reconnect).
+   * Guards against concurrent launches: if auto-auth was scheduled by
+   * doInitializeAgentConnection's deferred timeout, it is cancelled first.
+   */
+  async startInteractiveAuth(): Promise<void> {
+    this.sidebarSubscription?.controller.abort();
+    // Cancel any pending auto-auth from doInitializeAgentConnection so we
+    // don't end up with two overlapping auth flows.
+    if (this.autoAuthTimer) {
+      clearTimeout(this.autoAuthTimer);
+      this.autoAuthTimer = null;
+    }
+    if (this.authFlowActive) {
+      return;
+    }
+    this.authFlowActive = true;
+    try {
+      await this.messageHandler.route({
+        type: 'auth',
+        data: {
+          subscriptionEnabled: true,
+        },
+      });
+    } finally {
+      this.authFlowActive = false;
+    }
+  }
+
+  private settleSubscriptionRuntime(error?: Error): void {
+    for (const complete of [...this.subscriptionRuntimeWaiters])
+      complete(error);
+  }
+
+  async startSubscriptionAction(action: 'logout' | 'upgrade'): Promise<void> {
+    if (this.autoAuthTimer) {
+      clearTimeout(this.autoAuthTimer);
+      this.autoAuthTimer = null;
+    }
+    if (!this.subscriptionRuntime) {
+      await new Promise<void>((resolve, reject) => {
+        const complete = (error?: Error) => {
+          clearTimeout(timeout);
+          this.subscriptionRuntimeWaiters.delete(complete);
+          if (error) reject(error);
+          else resolve();
+        };
+        const timeout = setTimeout(
+          () =>
+            complete(
+              new Error(
+                'Qwen Code did not finish starting. Reload the window and retry.',
+              ),
+            ),
+          30000,
+        );
+        this.subscriptionRuntimeWaiters.add(complete);
+      });
+    }
+    await this.handleSubscriptionAuth(action);
+  }
+
+  private async handleSubscriptionAuth(
+    action?: 'logout' | 'upgrade',
+  ): Promise<void> {
+    const owner = this.subscriptionRuntime;
+    if (!owner)
+      throw new Error('Open a folder and wait for Qwen Code to connect.');
+    if (this.subscriptionAuth && !this.subscriptionAuth.signal.aborted) {
+      void vscode.window.showInformationMessage(
+        'A Qwen account operation is still running. Try again when it finishes.',
+      );
+      return;
+    }
+    const controller = new AbortController();
+    this.subscriptionAuth = controller;
+    if (!action) {
+      const id = randomUUID();
+      this.sidebarSubscription = { id, owner, controller };
+      controller.signal.addEventListener(
+        'abort',
+        () => {
+          if (this.sidebarSubscription?.id === id)
+            this.sidebarSubscription = undefined;
+          if (this.subscriptionAuth === controller)
+            this.subscriptionAuth = undefined;
+          this.sendMessageToWebView({
+            type: 'qwenSubscriptionClosed',
+            data: { flowId: id },
+          });
+        },
+        { once: true },
+      );
+      this.sendMessageToWebView({
+        type: 'qwenSubscriptionAuth',
+        data: { flowId: id },
+      });
+      return;
+    }
+    const assertOwner = () => {
+      controller.signal.throwIfAborted();
+      if (this.subscriptionRuntime !== owner)
+        throw new Error('Workspace or session changed.');
+    };
+    try {
+      const result = await runNativeSubscriptionAction({
+        transport: owner.client,
+        action,
+        signal: controller.signal,
+        isSubscriptionModel: async () => {
+          const authType = owner.sessionId
+            ? (
+                await owner.client.sessionContext(
+                  owner.sessionId,
+                  this.daemonClientId,
+                )
+              ).state._meta?.['authType']
+            : (
+                await owner.client
+                  .workspaceByCwd(owner.workspaceCwd)
+                  .workspaceProviders()
+              ).current?.authType;
+          assertOwner();
+          return authType === 'qwen-subscription';
+        },
+      });
+      assertOwner();
+      if (result.kind === 'signed-out') {
+        this.sendMessageToWebView({ type: 'authSignedOut' });
+      } else {
+        this.sendMessageToWebView({ type: 'authCancelled' });
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      if (this.subscriptionAuth === controller)
+        this.subscriptionAuth = undefined;
+    }
   }
 
   setInitialModelId(modelId: string | null | undefined): void {
@@ -784,8 +1068,113 @@ export class WebViewProvider {
   }
 
   /**
-   * Attempt to restore authentication state and initialize connection
-   * This is called when the webview is first shown
+   * Sync VSCode extension settings (qwen-code.*) to ~/.qwen/settings.json
+   * if an API key is configured. This enables auto-connect on startup
+   * without requiring the user to click "Connect" each time.
+   *
+   * @returns true if settings were synced (apiKey is configured), false otherwise
+   */
+  private async syncVSCodeSettingsToQwenConfig(): Promise<boolean> {
+    const config = vscode.workspace.getConfiguration('qwen-code');
+    const apiKey = config.get<string>('apiKey', '');
+
+    if (!apiKey) {
+      return false;
+    }
+
+    try {
+      const provider = config.get<string>('provider', 'coding-plan');
+
+      if (provider !== 'coding-plan') {
+        logger.log(
+          '[WebViewProvider] Skipping VSCode settings sync for api-key provider; interactive auth owns provider details',
+        );
+        return false;
+      }
+
+      const region = config.get<'china' | 'global'>(
+        'codingPlanRegion',
+        'china',
+      );
+      writeCodingPlanConfig(region, apiKey);
+
+      logger.log(
+        `[WebViewProvider] Synced VSCode settings → ~/.qwen/settings.json (provider=${provider})`,
+      );
+      return true;
+    } catch (error) {
+      logger.error('[WebViewProvider] Failed to sync VSCode settings:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Sync ~/.qwen/settings.json values back to VSCode Settings UI.
+   * This makes existing CLI-configured non-secret metadata visible in the
+   * VSCode Settings page without mirroring credentials into settings.json.
+   */
+  private async syncQwenConfigToVSCodeSettings(): Promise<void> {
+    try {
+      const qwenSettings = readQwenSettingsForVSCode();
+      if (!qwenSettings) {
+        return;
+      }
+
+      logger.log(
+        '[WebViewProvider] Syncing ~/.qwen/settings.json → VSCode settings',
+      );
+
+      // Set guard to prevent onDidChangeConfiguration from triggering a write-back
+      const config = vscode.workspace.getConfiguration('qwen-code');
+      const target = vscode.ConfigurationTarget.Global;
+      const updates: Array<Thenable<void>> = [];
+
+      if (
+        config.get<string>('provider', 'coding-plan') !== qwenSettings.provider
+      ) {
+        updates.push(config.update('provider', qwenSettings.provider, target));
+      }
+      if (
+        config.get<'china' | 'global'>('codingPlanRegion', 'china') !==
+        qwenSettings.codingPlanRegion
+      ) {
+        updates.push(
+          config.update(
+            'codingPlanRegion',
+            qwenSettings.codingPlanRegion,
+            target,
+          ),
+        );
+      }
+
+      if (updates.length === 0) {
+        logger.log(
+          '[WebViewProvider] VSCode settings already match ~/.qwen/settings.json',
+        );
+        return;
+      }
+
+      this.isSyncingToVSCode = true;
+
+      try {
+        await Promise.all(updates);
+      } finally {
+        this.isSyncingToVSCode = false;
+      }
+    } catch (error) {
+      logger.error(
+        '[WebViewProvider] Failed to sync qwen config to VSCode settings:',
+        error,
+      );
+    }
+  }
+
+  /**
+   * Attempt to restore authentication state and initialize connection.
+   * On startup, sync ~/.qwen/settings.json → VSCode settings so the Settings UI
+   * reflects existing non-secret CLI config, then attempt a connection.
+   * Writing back to ~/.qwen/settings.json happens through the auth flow and
+   * auth-related VSCode setting changes.
    */
   private async attemptAuthStateRestoration(): Promise<void> {
     // Prevent concurrent initialization attempts (e.g. visibility toggle + webviewReady race)
@@ -795,11 +1184,13 @@ export class WebViewProvider {
 
     this.initializationPromise = (async () => {
       try {
-        console.log('[WebViewProvider] Attempting connection...');
+        await this.syncQwenConfigToVSCodeSettings();
+
+        logger.log('[WebViewProvider] Attempting connection...');
         // Attempt a connection to detect prior auth without forcing login
         await this.initializeAgentConnection({ autoAuthenticate: false });
       } catch (error) {
-        console.error(
+        logger.error(
           '[WebViewProvider] Error in attemptAuthStateRestoration:',
           error,
         );
@@ -814,7 +1205,7 @@ export class WebViewProvider {
 
   /**
    * Initialize agent connection and session
-   * Can be called from show() or via /login command
+   * Can be called from show() or via /auth command
    */
   async initializeAgentConnection(options?: {
     autoAuthenticate?: boolean;
@@ -833,38 +1224,36 @@ export class WebViewProvider {
       const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
       const workingDir = workspaceFolder?.uri.fsPath || process.cwd();
 
-      console.log(
+      logger.log(
         '[WebViewProvider] Starting initialization, workingDir:',
         workingDir,
       );
-      console.log(
+      logger.log(
         `[WebViewProvider] Using CLI-managed authentication (autoAuth=${autoAuthenticate})`,
       );
 
-      const bundledCliEntry = vscode.Uri.joinPath(
+      const cliEntry = resolveQwenCliEntryPath(
         this.extensionUri,
-        'dist',
-        'qwen-cli',
-        'cli.js',
-      ).fsPath;
+        this.context.extensionMode,
+      );
 
       try {
-        console.log('[WebViewProvider] Connecting to agent...');
+        logger.log('[WebViewProvider] Connecting to agent...');
 
         // Pass the detected CLI path to ensure we use the correct installation
         const connectResult = await this.agentManager.connect(
           workingDir,
-          bundledCliEntry,
+          cliEntry,
           options,
         );
-        console.log('[WebViewProvider] Agent connected successfully');
+        logger.log('[WebViewProvider] Agent connected successfully');
         this.agentInitialized = true;
 
         // If authentication is required and autoAuthenticate is false,
         // send authState message and return without creating session
         if (connectResult.requiresAuth && !autoAuthenticate) {
-          console.log(
-            '[WebViewProvider] Authentication required but auto-auth disabled, sending authState and returning',
+          logger.log(
+            '[WebViewProvider] Authentication required, launching auth flow...',
           );
           this.sendMessageToWebView({
             type: 'authState',
@@ -872,6 +1261,29 @@ export class WebViewProvider {
           });
           // Initialize empty conversation to allow browsing history
           await this.initializeEmptyConversation();
+
+          // Auto-launch the interactive auth flow (QuickPick → InputBox)
+          // so the user is immediately guided to configure their provider,
+          // mirroring CLI's behavior of showing AuthDialog on first run.
+          // Deferred to avoid conflicting with the current connection init.
+          // The timer is stored so startInteractiveAuth() can cancel it
+          // to prevent two overlapping auth flows.
+          this.autoAuthTimer = setTimeout(() => {
+            this.autoAuthTimer = null;
+            if (!this.authFlowActive) {
+              this.authFlowActive = true;
+              void this.messageHandler
+                .route({
+                  type: 'auth',
+                  data: {
+                    subscriptionEnabled: true,
+                  },
+                })
+                .finally(() => {
+                  this.authFlowActive = false;
+                });
+            }
+          }, 100);
           return;
         }
 
@@ -892,13 +1304,13 @@ export class WebViewProvider {
             data: {},
           });
         } else {
-          console.log(
+          logger.log(
             '[WebViewProvider] Session creation deferred until user logs in.',
           );
         }
       } catch (_error) {
         const errorMsg = getErrorMessage(_error);
-        console.error('[WebViewProvider] Agent connection error:', _error);
+        logger.error('[WebViewProvider] Agent connection error:', _error);
         vscode.window.showWarningMessage(
           `Failed to connect to Qwen CLI: ${errorMsg}\nYou can still use the chat UI, but messages won't be sent to AI.`,
         );
@@ -919,70 +1331,171 @@ export class WebViewProvider {
   }
 
   /**
-   * Force re-login by clearing auth cache and reconnecting
-   * Called when user explicitly uses /login command
+   * Handle auth interactive — interactive auth flow result.
+   * Writes provider config to ~/.qwen/settings.json and reconnects.
+   * Mirrors the CLI's `qwen auth coding-plan` / `qwen auth` flow.
    */
-  async forceReLogin(): Promise<void> {
-    console.log('[WebViewProvider] Force re-login requested');
+  private async handleAuthInteractive(
+    providerConfig: import('@qwen-code/qwen-code-core').ProviderConfig,
+    inputs: import('@qwen-code/qwen-code-core').ProviderSetupInputs,
+  ): Promise<void> {
+    this.sidebarSubscription?.controller.abort();
+    if (!inputs.apiKey) {
+      this.sendMessageToWebView({
+        type: 'authError',
+        data: { message: 'API key is required.' },
+      });
+      return;
+    }
 
-    return vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        cancellable: false,
-      },
-      async (progress) => {
-        try {
-          progress.report({ message: 'Preparing sign-in...' });
-
-          // Disconnect existing connection if any
-          if (this.agentInitialized) {
-            try {
-              this.agentManager.disconnect();
-              console.log('[WebViewProvider] Existing connection disconnected');
-            } catch (_error) {
-              console.log('[WebViewProvider] Error disconnecting:', _error);
-            }
-            this.agentInitialized = false;
-          }
-
-          // Wait a moment for cleanup to complete
-          await new Promise((resolve) => setTimeout(resolve, 300));
-
-          progress.report({
-            message: 'Connecting to CLI and starting sign-in...',
-          });
-
-          // Reinitialize connection (will trigger fresh authentication)
-          await this.doInitializeAgentConnection({ autoAuthenticate: true });
-          console.log(
-            '[WebViewProvider] Force re-login completed successfully',
-          );
-
-          // Send success notification to WebView
-          this.sendMessageToWebView({
-            type: 'loginSuccess',
-            data: { message: 'Successfully logged in!' },
-          });
-        } catch (_error) {
-          const errorMsg = getErrorMessage(_error);
-          console.error('[WebViewProvider] Force re-login failed:', _error);
-          console.error(
-            '[WebViewProvider] Error stack:',
-            _error instanceof Error ? _error.stack : 'N/A',
-          );
-
-          // Send error notification to WebView
-          this.sendMessageToWebView({
-            type: 'loginError',
-            data: {
-              message: `Login failed: ${errorMsg}`,
-            },
-          });
-
-          throw _error;
-        }
-      },
+    // Log only the host so we don't leak credentials embedded in user-info
+    // (`https://user:sk-secret@host/v1`) or query strings into extension-host
+    // logs / diagnostic bundles.
+    const baseUrlHost = (() => {
+      try {
+        return new URL(inputs.baseUrl).hostname;
+      } catch {
+        return '[invalid]';
+      }
+    })();
+    logger.log(
+      `[WebViewProvider] authInteractive: provider=${providerConfig.id}, host=${baseUrlHost}`,
     );
+
+    // Snapshot the pre-write settings so we can roll back bad credentials if
+    // the reconnect below rejects them. applyProviderInstallPlanToFile's own
+    // backup/restore only covers failures *inside* the plan; the
+    // disconnect/reconnect runs after the plan commits (cleanupBackup), so
+    // without this a rejected key would persist and every VS Code restart
+    // would keep retrying it.
+    const rollbackSnapshot = snapshotSettingsForRollback();
+    // restoreSettingsSnapshot → writeSettings can itself throw (EPERM on
+    // Windows renameSync, disk full, EACCES). Never let a rollback failure
+    // mask the original auth error or skip the user-facing error message.
+    const safeRollback = () => {
+      try {
+        restoreSettingsSnapshot(rollbackSnapshot);
+      } catch (rollbackErr) {
+        logger.error(
+          '[WebViewProvider] settings rollback failed:',
+          rollbackErr,
+        );
+      }
+    };
+    // Tear down an agent left holding rejected/partial credentials in memory
+    // so a subsequent chat message doesn't hit a stale-credential error that
+    // looks unrelated to this auth failure; the next /auth reconnects clean.
+    const disconnectStaleAgent = () => {
+      if (!this.agentInitialized) return;
+      try {
+        this.agentManager.disconnect();
+      } catch (e) {
+        logger.warn('[WebViewProvider] Error disconnecting after rollback:', e);
+      }
+      this.agentInitialized = false;
+    };
+    try {
+      // Use core's buildInstallPlan to create a standardized install plan,
+      // then apply it via the VSCode settings adapter.
+      const resolvedSnapshot = rollbackSnapshot
+        ? resolveProviderSettings(rollbackSnapshot)
+        : null;
+      const existingProviders = resolvedSnapshot?.['modelProviders'] as
+        | ModelProvidersConfig
+        | undefined;
+      const protocol = inputs.protocol ?? providerConfig.protocol;
+      const existingModelsForProtocol = getModelsForProviderProtocol(
+        existingProviders,
+        protocol,
+        resolvedSnapshot?.['providerProtocol'] as
+          | ProviderProtocolConfig
+          | undefined,
+      );
+      const saved = resolvedSnapshot as {
+        model?: { name?: string; baseUrl?: string };
+        security?: { auth?: { selectedType?: string } };
+      } | null;
+      const plan = buildInstallPlan(
+        providerConfig,
+        inputs,
+        existingModelsForProtocol,
+        {
+          authType: saved?.security?.auth?.selectedType,
+          id: saved?.model?.name,
+          baseUrl: saved?.model?.baseUrl,
+        },
+      );
+      await applyProviderInstallPlanToFile(plan);
+
+      if (!plan.modelSelection && !this.authState) {
+        this.sendMessageToWebView({
+          type: 'authState',
+          data: { authenticated: false },
+        });
+        void vscode.window.showInformationMessage(
+          'Service models saved. Configure a conversation model to start chatting.',
+        );
+        return;
+      }
+
+      // Disconnect + reconnect
+      if (this.agentInitialized) {
+        try {
+          this.agentManager.disconnect();
+        } catch (e) {
+          logger.warn('[WebViewProvider] Error disconnecting:', e);
+        }
+        this.agentInitialized = false;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await this.doInitializeAgentConnection({ autoAuthenticate: false });
+
+      // Only emit authSuccess when the reconnection actually authenticated.
+      // doInitializeAgentConnection sets this.authState via sendMessageToWebView
+      // — when credentials are rejected (wrong key / bad endpoint) it stays
+      // false, and showing a success toast then would mislead the user.
+      if (this.authState === true) {
+        this.sendMessageToWebView({
+          type: 'authSuccess',
+          data: {
+            message: 'Provider configured successfully!',
+            ...(plan.modelSelection ? { chatProviderConfigured: true } : {}),
+          },
+        });
+      } else {
+        // Auth failed against the live backend — roll the bad credentials
+        // back off disk so a restart doesn't keep retrying them, and tear
+        // down the agent still holding the rejected key in memory.
+        safeRollback();
+        disconnectStaleAgent();
+        this.sendMessageToWebView({
+          type: 'authError',
+          data: {
+            message:
+              'Connection established but authentication failed. Please check your credentials.',
+          },
+        });
+      }
+    } catch (error) {
+      const errorMsg = getErrorMessage(error);
+      logger.error('[WebViewProvider] authInteractive failed:', error);
+      // A throw can land here after the plan committed but before/while
+      // reconnecting — restore the snapshot so partial/bad state doesn't
+      // linger. (Redundant but harmless if the plan's own rollback already
+      // ran: it just rewrites the same pre-state.) safeRollback swallows a
+      // rollback throw so it can't pre-empt the authError message below.
+      // doInitializeAgentConnection may have partially initialized the agent
+      // (agentInitialized=true) before throwing, so disconnect it too —
+      // mirrors the else-branch so a half-connected stale-credential agent
+      // doesn't linger.
+      safeRollback();
+      disconnectStaleAgent();
+      this.sendMessageToWebView({
+        type: 'authError',
+        data: { message: `Configuration failed: ${errorMsg}` },
+      });
+    }
   }
 
   /**
@@ -999,7 +1512,7 @@ export class WebViewProvider {
     const maxAttempts = 3;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      console.log(
+      logger.log(
         `[WebViewProvider] Auto-reconnect attempt ${attempt}/${maxAttempts}`,
       );
 
@@ -1008,11 +1521,11 @@ export class WebViewProvider {
 
       try {
         await this.doInitializeAgentConnection();
-        console.log('[WebViewProvider] Auto-reconnect succeeded');
+        logger.log('[WebViewProvider] Auto-reconnect succeeded');
         this.isReconnecting = false;
         return;
       } catch (error) {
-        console.error(
+        logger.error(
           `[WebViewProvider] Auto-reconnect attempt ${attempt} failed:`,
           error,
         );
@@ -1021,7 +1534,7 @@ export class WebViewProvider {
 
     // All attempts exhausted
     this.isReconnecting = false;
-    console.error('[WebViewProvider] Auto-reconnect failed after all attempts');
+    logger.error('[WebViewProvider] Auto-reconnect failed after all attempts');
 
     this.sendMessageToWebView({
       type: 'agentConnectionError',
@@ -1037,15 +1550,15 @@ export class WebViewProvider {
    * Called when restoring WebView after VSCode restart
    */
   async refreshConnection(): Promise<void> {
-    console.log('[WebViewProvider] Refresh connection requested');
+    logger.log('[WebViewProvider] Refresh connection requested');
 
     // Disconnect existing connection if any
     if (this.agentInitialized) {
       try {
         this.agentManager.disconnect();
-        console.log('[WebViewProvider] Existing connection disconnected');
+        logger.log('[WebViewProvider] Existing connection disconnected');
       } catch (_error) {
-        console.log('[WebViewProvider] Error disconnecting:', _error);
+        logger.warn('[WebViewProvider] Error disconnecting:', _error);
       }
       this.agentInitialized = false;
     }
@@ -1056,9 +1569,7 @@ export class WebViewProvider {
     // Reinitialize connection (will use cached auth if available)
     try {
       await this.initializeAgentConnection();
-      console.log(
-        '[WebViewProvider] Connection refresh completed successfully',
-      );
+      logger.log('[WebViewProvider] Connection refresh completed successfully');
 
       // Notify webview that agent is connected after refresh
       this.sendMessageToWebView({
@@ -1067,7 +1578,7 @@ export class WebViewProvider {
       });
     } catch (_error) {
       const errorMsg = getErrorMessage(_error);
-      console.error('[WebViewProvider] Connection refresh failed:', _error);
+      logger.error('[WebViewProvider] Connection refresh failed:', _error);
 
       // Notify webview that agent connection failed after refresh
       this.sendMessageToWebView({
@@ -1091,7 +1602,7 @@ export class WebViewProvider {
     const autoAuthenticate = options?.autoAuthenticate ?? true;
     let sessionReady = false;
     try {
-      console.log(
+      logger.log(
         '[WebViewProvider] Initializing with new session (skipping restoration)',
       );
 
@@ -1101,7 +1612,7 @@ export class WebViewProvider {
       // avoid creating another session if connect() already created one.
       if (!this.agentManager.currentSessionId) {
         if (!autoAuthenticate) {
-          console.log(
+          logger.log(
             '[WebViewProvider] Skipping ACP session creation until user logs in.',
           );
           this.sendMessageToWebView({
@@ -1113,12 +1624,12 @@ export class WebViewProvider {
             await this.agentManager.createNewSession(workingDir, {
               autoAuthenticate,
             });
-            console.log('[WebViewProvider] ACP session created successfully');
+            logger.log('[WebViewProvider] ACP session created successfully');
             sessionReady = true;
           } catch (sessionError) {
             const requiresAuth = isAuthenticationRequiredError(sessionError);
             if (requiresAuth && !autoAuthenticate) {
-              console.log(
+              logger.log(
                 '[WebViewProvider] ACP session requires authentication; waiting for explicit login.',
               );
               this.sendMessageToWebView({
@@ -1127,7 +1638,7 @@ export class WebViewProvider {
               });
             } else {
               const errorMsg = getErrorMessage(sessionError);
-              console.error(
+              logger.error(
                 '[WebViewProvider] Failed to create ACP session:',
                 sessionError,
               );
@@ -1138,7 +1649,7 @@ export class WebViewProvider {
           }
         }
       } else {
-        console.log(
+        logger.log(
           '[WebViewProvider] Existing ACP session detected, skipping new session creation',
         );
         sessionReady = true;
@@ -1151,7 +1662,7 @@ export class WebViewProvider {
       await this.initializeEmptyConversation();
     } catch (_error) {
       const errorMsg = getErrorMessage(_error);
-      console.error(
+      logger.error(
         '[WebViewProvider] Failed to load session messages:',
         _error,
       );
@@ -1173,10 +1684,21 @@ export class WebViewProvider {
     const modelId = this.initialModelId;
     this.initialModelId = null;
 
+    // The discontinued Qwen OAuth free tier must not be re-applied to a
+    // fresh session through the initial-model route; the legacy setModel
+    // guard in SessionMessageHandler does not cover this path.
+    if (isDiscontinuedModel(modelId)) {
+      logger.warn(
+        '[WebViewProvider] Skipping discontinued initial model:',
+        modelId,
+      );
+      return;
+    }
+
     try {
       await this.agentManager.setModelFromUi(modelId);
     } catch (error) {
-      console.warn(
+      logger.warn(
         '[WebViewProvider] Failed to apply initial model selection:',
         error,
       );
@@ -1189,19 +1711,19 @@ export class WebViewProvider {
    */
   private async initializeEmptyConversation(): Promise<void> {
     try {
-      console.log('[WebViewProvider] Initializing empty conversation');
+      logger.log('[WebViewProvider] Initializing empty conversation');
       const newConv = await this.conversationStore.createConversation();
       this.messageHandler.setCurrentConversationId(newConv.id);
       this.sendMessageToWebView({
         type: 'conversationLoaded',
         data: newConv,
       });
-      console.log(
+      logger.log(
         '[WebViewProvider] Empty conversation initialized:',
         this.messageHandler.getCurrentConversationId(),
       );
     } catch (_error) {
-      console.error(
+      logger.error(
         '[WebViewProvider] Failed to initialize conversation:',
         _error,
       );
@@ -1234,12 +1756,18 @@ export class WebViewProvider {
         }
         break;
       case 'agentConnected':
-      case 'loginSuccess':
+      case 'authSuccess':
         this.authState = true;
         break;
       case 'agentConnectionError':
-      case 'loginError':
+      case 'authError':
+      case 'authSignedOut':
         this.authState = false;
+        break;
+      case 'authCancelled':
+        if (this.authState === null) {
+          this.authState = false;
+        }
         break;
       default:
         break;
@@ -1257,9 +1785,23 @@ export class WebViewProvider {
       });
     }
 
+    if (this.cachedAvailableCommands) {
+      this.sendMessageToWebView({
+        type: 'availableCommands',
+        data: { commands: this.cachedAvailableCommands },
+      });
+    }
+
+    if (this.cachedAvailableSkills !== null) {
+      this.sendMessageToWebView({
+        type: 'availableSkills',
+        data: { skills: this.cachedAvailableSkills },
+      });
+    }
+
     // Send cached available models to webview
     if (this.cachedAvailableModels && this.cachedAvailableModels.length > 0) {
-      console.log(
+      logger.log(
         '[WebViewProvider] Sending cached availableModels on webviewReady:',
         this.cachedAvailableModels.map((m) => m.modelId),
       );
@@ -1286,10 +1828,24 @@ export class WebViewProvider {
     }
   }
 
+  private async replayAuthState(webview: vscode.Webview): Promise<void> {
+    const authenticated =
+      typeof this.authState === 'boolean'
+        ? this.authState
+        : this.agentInitialized
+          ? Boolean(this.agentManager.currentSessionId)
+          : null;
+    if (authenticated === null) return;
+    await webview.postMessage({
+      type: 'authState',
+      data: { authenticated },
+    });
+  }
+
   /**
    * Context-aware handler for the "New Chat" action (openNewChatTab message).
    *
-   * - View host (sidebar / secondary bar): resets the conversation in-place by
+   * - View host: resets the conversation in-place by
    *   routing to the newQwenSession handler (includes auth checks and UI clearing).
    * - Editor tab: returns false so the message falls through to
    *   SessionMessageHandler which opens a brand-new editor tab.
@@ -1305,6 +1861,747 @@ export class WebViewProvider {
     }
     void this.messageHandler.route({ type: 'newQwenSession', data: {} });
     return true;
+  }
+
+  /**
+   * Send a copy command to the webview (triggered by native context menu).
+   * The webview resolves the content and posts back a 'copyToClipboard' message.
+   */
+  sendCopyCommand(action: string): boolean {
+    if (WebViewProvider.lastContextMenuProvider !== this) {
+      return false;
+    }
+    const webview = this.getActiveWebview();
+    if (!webview) {
+      return false;
+    }
+    webview.postMessage({ type: 'copyCommand', data: { action } });
+    return true;
+  }
+
+  /**
+   * Resolve how the webview should reach the workspace daemon.
+   *
+   * The daemon binds the loopback of the machine hosting this extension
+   * process. In a local desktop window the webview shares that loopback and
+   * connects directly. In a remote desktop window (SSH, Dev Container, WSL)
+   * `asExternalUri` forwards the port onto the client's loopback; the result
+   * is never cached so a restarted extension host forwards to a fresh port.
+   *
+   * In browser-based VS Code (code-server, openvscode-server, Codespaces web)
+   * — or whenever `asExternalUri` does not resolve to a CSP-compatible
+   * loopback URL (e.g. a relay origin, a relative proxy path, or a bracketed
+   * IPv6 literal) — traffic is proxied through this extension host over
+   * `postMessage`. That keeps the daemon loopback-only, leaves the webview CSP
+   * unchanged, and ensures the daemon bearer token never leaves the host.
+   */
+  private async resolveWebviewDaemonConnection(
+    baseUrl: string,
+  ): Promise<
+    | { mode: 'direct'; baseUrl: string }
+    | { mode: 'host-proxy'; baseUrl: string }
+  > {
+    if (
+      vscode.UIKind !== undefined &&
+      vscode.env.uiKind === vscode.UIKind.Web
+    ) {
+      return { mode: 'host-proxy', baseUrl: DAEMON_PROXY_BASE_URL };
+    }
+    if (!vscode.env.remoteName) {
+      return { mode: 'direct', baseUrl };
+    }
+    let externalUrl = '';
+    try {
+      const externalUri = await vscode.env.asExternalUri(
+        vscode.Uri.parse(baseUrl),
+      );
+      externalUrl = externalUri.toString();
+      const hostname = new URL(externalUrl).hostname;
+      if (!hostname.startsWith('[') && isLoopbackHostname(hostname)) {
+        return { mode: 'direct', baseUrl: externalUrl };
+      }
+    } catch {
+      // Fall through to host-proxy when asExternalUri rejects or returns a
+      // non-absolute URI (such as code-server's relative `./proxy/{{port}}`).
+    }
+    logger.log(
+      `[WebViewProvider] Routing webview daemon traffic through extension host proxy (asExternalUri=${JSON.stringify(externalUrl)})`,
+    );
+    return { mode: 'host-proxy', baseUrl: DAEMON_PROXY_BASE_URL };
+  }
+
+  /**
+   * Handle common webview message types shared across all host contexts
+   * (sidebar, new panel, restored panel). Returns true if the message was
+   * fully handled and the caller should skip further processing.
+   *
+   * Note: the `sendMessage` branch resets notification timers as a
+   * side effect but returns false so the message is still routed to
+   * handlers. This avoids duplicating the reset across 3 call sites.
+   */
+  private async handleCommonWebviewMessage(
+    message: { type: string; data?: unknown },
+    webview: vscode.Webview,
+  ): Promise<boolean> {
+    if (this.daemonProxy.handleMessage(message, webview)) {
+      return true;
+    }
+    if (message.type === 'auth') this.sidebarSubscription?.controller.abort();
+    if (message.type.startsWith('qwenSubscription')) {
+      const data = message.data as
+        | {
+            flowId?: string;
+            requestId?: string;
+            message?: string;
+          }
+        | undefined;
+      const flow = this.sidebarSubscription;
+      if (!flow || flow.id !== data?.flowId) return true;
+      if (message.type === 'qwenSubscriptionActivate') {
+        if (typeof data.requestId !== 'string' || flow.activating) return true;
+        flow.activating = true;
+        const { owner, controller } = flow;
+        const signal = controller.signal;
+        const assertOwner = () => {
+          signal.throwIfAborted();
+          if (this.subscriptionRuntime !== owner)
+            throw new Error('Workspace or session changed.');
+        };
+        try {
+          assertOwner();
+          const result = await owner.client
+            .workspaceByCwd(owner.workspaceCwd)
+            .activateSubscription({
+              signal,
+              settingsScope: 'user',
+            });
+          assertOwner();
+          if (result.runtimeSync.status === 'failed')
+            throw new Error('Subscription runtime activation failed.');
+          if (owner.sessionId) {
+            await owner.client.setSessionModel(
+              owner.sessionId,
+              `${result.modelId}(qwen-subscription)`,
+              undefined,
+              { persistDefault: false },
+            );
+            assertOwner();
+          }
+          this.sendMessageToWebView({
+            type: 'qwenSubscriptionActivationResult',
+            data: {
+              flowId: flow.id,
+              requestId: data.requestId,
+              modelId: result.modelId,
+              draft: !owner.sessionId,
+            },
+          });
+        } catch (error) {
+          if (!signal.aborted && this.subscriptionRuntime === owner) {
+            const body = (
+              error as {
+                status?: number;
+                body?: {
+                  code?: string;
+                  message?: string;
+                  errorStage?: string;
+                  errorStatus?: number;
+                  retryAfterMs?: number;
+                };
+              } | null
+            )?.body;
+            if (
+              body?.code === 'subscription_models_unavailable' ||
+              body?.code === 'subscription_model_unavailable'
+            ) {
+              controller.abort();
+              this.sendMessageToWebView({
+                type: 'authState',
+                data: { authenticated: true },
+              });
+              return true;
+            }
+            this.sendMessageToWebView({
+              type: 'qwenSubscriptionActivationResult',
+              data: {
+                flowId: flow.id,
+                requestId: data.requestId,
+                error: true,
+                body: body
+                  ? {
+                      code: body.code,
+                      message: body.message,
+                      errorStage: body.errorStage,
+                      errorStatus:
+                        body.errorStatus ??
+                        (error as { status?: number }).status,
+                      retryAfterMs: body.retryAfterMs,
+                    }
+                  : undefined,
+              },
+            });
+          }
+        } finally {
+          flow.activating = false;
+        }
+      } else if (message.type === 'qwenSubscriptionComplete') {
+        flow.controller.abort();
+        this.sendMessageToWebView({
+          type: 'authSuccess',
+          data: { message: data.message },
+        });
+      } else if (message.type === 'qwenSubscriptionError') {
+        flow.controller.abort();
+        this.sendMessageToWebView({
+          type: 'authError',
+          data: {
+            message:
+              typeof data.message === 'string'
+                ? data.message
+                : 'Qwen sign-in failed.',
+          },
+        });
+      } else if (message.type === 'qwenSubscriptionSignedOut') {
+        flow.controller.abort();
+        this.sendMessageToWebView({ type: 'authSignedOut' });
+      } else if (
+        message.type === 'qwenSubscriptionCancel' ||
+        message.type === 'qwenSubscriptionOtherProviders'
+      ) {
+        flow.controller.abort();
+        this.sendMessageToWebView({ type: 'authCancelled' });
+        if (message.type === 'qwenSubscriptionOtherProviders')
+          await this.messageHandler.route({
+            type: 'auth',
+            data: { subscriptionEnabled: true },
+          });
+      }
+      return true;
+    }
+    if (message.type === 'webShellPermissionState') {
+      const data = message.data as
+        | { pending?: unknown; requestId?: unknown }
+        | undefined;
+      if (data?.pending === true && typeof data.requestId === 'string') {
+        this.webShellPermissionOwners.set(webview, data.requestId);
+      } else {
+        this.webShellPermissionOwners.delete(webview);
+      }
+      return true;
+    }
+    if (message.type === 'webShellModelChanged') {
+      const data = message.data as
+        | { workspaceCwd?: unknown; modelId?: unknown; authType?: unknown }
+        | undefined;
+      if (data?.workspaceCwd !== this.subscriptionRuntime?.workspaceCwd)
+        return true;
+      const key = JSON.stringify([data?.modelId, data?.authType]);
+      if (key !== this.subscriptionModelKey) {
+        this.subscriptionModelKey = key;
+        if (!this.sidebarSubscription) this.subscriptionAuth?.abort();
+      }
+      return true;
+    }
+    if (message.type === 'webShellSessionChanged') {
+      this.webShellPermissionOwners.delete(webview);
+      const data = message.data as
+        | {
+            sessionId?: unknown;
+            workspaceCwd?: unknown;
+          }
+        | undefined;
+      const sessionId = getRestorableDaemonSessionId(data?.sessionId) ?? null;
+      this.messageHandler.setCurrentConversationId(sessionId);
+      const currentRuntime = this.subscriptionRuntime;
+      if (
+        currentRuntime &&
+        currentRuntime.workspaceCwd === data?.workspaceCwd &&
+        currentRuntime.sessionId !== (sessionId ?? undefined)
+      ) {
+        this.subscriptionAuth?.abort();
+        this.subscriptionRuntime = {
+          ...currentRuntime,
+          sessionId: sessionId ?? undefined,
+        };
+      }
+      if (this.isViewHost && typeof data?.workspaceCwd === 'string') {
+        await this.context.workspaceState.update(
+          webShellSessionStateKey(data.workspaceCwd),
+          sessionId ?? undefined,
+        );
+      }
+      return true;
+    }
+    if (message.type === 'webShellReady') {
+      this.webShellPermissionOwners.delete(webview);
+      this.daemonProxy.unbind(webview);
+      const workspaceCwd =
+        (vscode.window.activeTextEditor
+          ? vscode.workspace.getWorkspaceFolder(
+              vscode.window.activeTextEditor.document.uri,
+            )?.uri.fsPath
+          : undefined) ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      this.subscriptionAuth?.abort();
+      this.subscriptionRuntime = undefined;
+      if (!workspaceCwd) {
+        this.settleSubscriptionRuntime(
+          new Error('Open a folder to use Qwen Code.'),
+        );
+        await webview.postMessage({
+          type: 'webShellBootstrapError',
+          data: { message: 'Open a folder to use Qwen Code.' },
+        });
+        return true;
+      }
+      // Re-bootstrap replaces this host's previous daemon subscriptions; a
+      // workspace switch this host itself triggers must not notify its own
+      // stale listener.
+      for (const handle of this.daemonListenerHandles.splice(0)) {
+        handle.dispose();
+      }
+      try {
+        const canonicalWorkspaceCwd = existsSync(workspaceCwd)
+          ? realpathSync.native(workspaceCwd)
+          : workspaceCwd;
+        const runtime = await this.daemonProcess.start(
+          resolveQwenCliEntryPath(
+            this.extensionUri,
+            this.context.extensionMode,
+          ),
+          canonicalWorkspaceCwd,
+        );
+        const serializedSessionId = getRestorableDaemonSessionId(
+          this.messageHandler.getCurrentConversationId(),
+        );
+        let viewSessionId: string | undefined;
+        if (this.isViewHost) {
+          // Ids persisted before this canonicalization are keyed by the
+          // folder's raw (symlinked) spelling. Read that entry once so
+          // upgrading does not silently start a fresh sidebar conversation —
+          // and retire it in the same bootstrap. The only writer
+          // (`webShellSessionChanged`) keys off the canonical spelling the
+          // payload below carries, so an alias entry left behind is never
+          // overwritten or cleared: a session the user has since cleared would
+          // be resurrected by the fallback on every later bootstrap, with no
+          // action able to clear it again.
+          const canonicalKey = webShellSessionStateKey(canonicalWorkspaceCwd);
+          const canonicalSessionId =
+            this.context.workspaceState.get<string>(canonicalKey);
+          const legacyKey = webShellSessionStateKey(workspaceCwd);
+          const legacySessionId =
+            canonicalWorkspaceCwd !== workspaceCwd
+              ? this.context.workspaceState.get<string>(legacyKey)
+              : undefined;
+          if (legacySessionId !== undefined) {
+            // Move the id rather than dropping it: the canonical key's only
+            // other writer (`webShellSessionChanged`) does not run until the
+            // shell has attached, so retiring the alias first would lose the
+            // binding for good if this bootstrap is interrupted before the
+            // echo. Both writes are best-effort — neither is needed for this
+            // bootstrap, whose id comes from the fallback below, and a
+            // rejecting `Memento.update` (locked `state.vscdb`, full disk,
+            // read-only profile) must not abort a bootstrap whose daemon has
+            // already started. Leaving the alias entry behind is safe because
+            // the next bootstrap reads it and retries the migration.
+            const migrated = getRestorableDaemonSessionId(legacySessionId);
+            const migrationSettled =
+              canonicalSessionId === undefined && migrated !== undefined
+                ? await this.context.workspaceState
+                    .update(canonicalKey, migrated)
+                    .then(
+                      () => true,
+                      (error: unknown) => {
+                        logger.warn(
+                          '[WebViewProvider] Failed to migrate legacy web-shell session key:',
+                          error,
+                        );
+                        return false;
+                      },
+                    )
+                : true;
+            if (migrationSettled) {
+              await this.context.workspaceState
+                .update(legacyKey, undefined)
+                .then(
+                  () => undefined,
+                  (error: unknown) => {
+                    logger.warn(
+                      '[WebViewProvider] Failed to retire legacy web-shell session key:',
+                      error,
+                    );
+                  },
+                );
+            }
+          }
+          // The fallback binds an id to a folder's *spelling* rather than to
+          // folder identity, so it is only sound as this one-shot migration.
+          viewSessionId = getRestorableDaemonSessionId(
+            canonicalSessionId ?? legacySessionId,
+          );
+        }
+        const restoredSessionId = this.isViewHost
+          ? viewSessionId
+          : serializedSessionId;
+        const webviewConnection = await this.resolveWebviewDaemonConnection(
+          runtime.baseUrl,
+        );
+        // A remote window whose client-side forwarded port differs from the
+        // daemon's bound port gets a pre-auth 403 from the Host gate on every
+        // daemon call — bootstrapping would hand the shell a baseUrl whose
+        // every request fails opaquely. That is deterministic config
+        // breakage, so fail fast with guidance instead. The gate sits ahead
+        // of the CORS middleware (DNS-rebinding defense), so the webview's
+        // browser can never read the 403; the extension host can, and the
+        // probe never rejects.
+        if (
+          webviewConnection.mode === 'direct' &&
+          vscode.env.remoteName &&
+          (await probePreAuthHostGateRejection(
+            runtime.baseUrl,
+            new URL(webviewConnection.baseUrl).host,
+          ))
+        ) {
+          this.settleSubscriptionRuntime(
+            new Error(
+              'The daemon rejected the forwarded connection. Check the remote connection settings.',
+            ),
+          );
+          await webview.postMessage({
+            type: 'webShellBootstrapError',
+            data: { reason: 'daemonPreAuthHostGate' },
+          });
+          return true;
+        }
+        this.subscriptionRuntime = {
+          client: new DaemonClient({
+            ...runtime,
+            subscriptionPaywallScene: 'plugin',
+          }),
+          workspaceCwd: canonicalWorkspaceCwd,
+          sessionId: restoredSessionId,
+        };
+        this.settleSubscriptionRuntime();
+        const isHostProxy = webviewConnection.mode === 'host-proxy';
+        if (isHostProxy) {
+          this.daemonProxy.bind(webview, {
+            baseUrl: runtime.baseUrl,
+            token: runtime.token,
+          });
+        }
+        const { token: runtimeToken, ...publicRuntime } = runtime;
+        await webview.postMessage({
+          type: 'webShellBootstrap',
+          data: {
+            ...publicRuntime,
+            ...(isHostProxy
+              ? { daemonTransport: DAEMON_PROXY_TRANSPORT }
+              : { token: runtimeToken }),
+            baseUrl: webviewConnection.baseUrl,
+            clientId: this.daemonClientId,
+            subscriptionEnabled: true,
+            workspaceCwd: canonicalWorkspaceCwd,
+            // The daemon matches workspaces by canonical path, but every
+            // `activeEditorChanged` sender posts VS Code's raw
+            // `editor.document.uri.fsPath`, which keeps the folder's symlinked
+            // spelling. The webview needs both to relativize the active file:
+            // with only the canonical one the prefix strip misses and the
+            // prompt silently degrades from `@src/foo.ts` to `@foo.ts`.
+            ...(canonicalWorkspaceCwd !== workspaceCwd
+              ? { editorWorkspaceCwd: workspaceCwd }
+              : {}),
+            hostKind: this.isViewHost ? 'view' : 'panel',
+            ...(restoredSessionId ? { sessionId: restoredSessionId } : {}),
+          },
+        });
+        // A daemon that dies after a successful start — or that gets
+        // replaced by another host's workspace switch — leaves this webview
+        // making requests against a dead port with no way to know; surface
+        // it so the panel can show the failure instead of silently hanging.
+        // The daemon is shared by every chat host, so each host holds its own
+        // subscription: a single overwritable slot only ever reached the
+        // last webview that bootstrapped.
+        const postDaemonFailure = (message: string) => {
+          this.daemonProxy.unbind(webview);
+          this.subscriptionAuth?.abort();
+          this.subscriptionRuntime = undefined;
+          this.settleSubscriptionRuntime(new Error(message));
+          void webview.postMessage({
+            type: 'webShellBootstrapError',
+            data: { message },
+          });
+        };
+        this.daemonListenerHandles.push(
+          this.daemonProcess.addExitListener(() =>
+            postDaemonFailure(
+              'Qwen Code stopped unexpectedly. Reload the panel to restart it.',
+            ),
+          ),
+          this.daemonProcess.addSupersededListener(() =>
+            postDaemonFailure(
+              'Qwen Code restarted against a different folder. Reload the panel to reconnect.',
+            ),
+          ),
+        );
+        await this.replayAuthState(webview);
+        const editor = vscode.window.activeTextEditor;
+        if (editor) {
+          const filePath = editor.document.uri.fsPath || null;
+          await webview.postMessage({
+            type: 'activeEditorChanged',
+            data: {
+              fileName: filePath ? getFileName(filePath) : null,
+              filePath,
+              selection: editor.selection.isEmpty
+                ? null
+                : {
+                    startLine: editor.selection.start.line + 1,
+                    endLine: editor.selection.end.line + 1,
+                  },
+            },
+          });
+        }
+      } catch (error) {
+        this.settleSubscriptionRuntime(
+          new Error('Qwen Code could not start. Reload the window and retry.'),
+        );
+        logger.error(
+          '[WebViewProvider] Failed to start WebShell daemon:',
+          error,
+        );
+        await webview.postMessage({
+          type: 'webShellBootstrapError',
+          data: {
+            message: error instanceof Error ? error.message : String(error),
+          },
+        });
+      }
+      return true;
+    }
+    if (message.type === 'log') {
+      const data = message.data as
+        | { level?: unknown; message?: unknown }
+        | undefined;
+      if (isLogLevel(data?.level) && typeof data.message === 'string') {
+        const logMessage =
+          data.message.length > MAX_WEBVIEW_LOG_LENGTH
+            ? `${data.message.slice(0, MAX_WEBVIEW_LOG_LENGTH)}...[truncated]`
+            : data.message;
+        logger[data.level](
+          '[Webview]',
+          logMessage.replace(/\r\n|\r|\n/g, '\\n'),
+        );
+      }
+      return true;
+    }
+    if (message.type === 'openDiff' && this.isAutoMode()) {
+      const source = (message.data as { source?: unknown } | undefined)?.source;
+      if (source !== 'web-shell') return true;
+    }
+    if (message.type === 'webviewReady') {
+      this.handleWebviewReady();
+      return true;
+    }
+    if (message.type === 'contextMenuTriggered') {
+      WebViewProvider.lastContextMenuProvider = this;
+      return true;
+    }
+    if (message.type === 'copyToClipboard') {
+      const { text, requestId } = message.data as {
+        text: string;
+        requestId?: string;
+      };
+      try {
+        await vscode.env.clipboard.writeText(text);
+        if (requestId) {
+          await webview.postMessage({
+            type: 'copyToClipboardResult',
+            data: { requestId, success: true },
+          });
+        }
+      } catch (error) {
+        if (requestId) {
+          await webview.postMessage({
+            type: 'copyToClipboardResult',
+            data: {
+              requestId,
+              success: false,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          });
+        }
+        if (!requestId) {
+          throw error;
+        }
+      }
+      return true;
+    }
+    if (message.type === 'resolveImagePaths') {
+      this.handleResolveImagePaths(message.data, webview);
+      return true;
+    }
+    if (await this.handleOpenInsightReportMessage(message)) {
+      return true;
+    }
+    // Reset task timer and notification guard when user sends a new message.
+    // Falls through (returns false) so the message is still routed to handlers.
+    if (message.type === 'sendMessage' || message.type === 'editMessage') {
+      this.agentStartTime = null;
+      this.idleNotificationSent = false;
+    }
+    return false;
+  }
+
+  /** Update the tab-dot icon. */
+  private setTabDot(color: DotColor): void {
+    const config = vscode.workspace.getConfiguration('qwen-code');
+    if (!config.get<boolean>('dotIndicator', true)) {
+      return;
+    }
+    this.dotState = color;
+    const panel = this.panelManager.getPanel();
+    if (!panel) {
+      // No-op in sidebar mode: WebviewView has no iconPath property.
+      return;
+    }
+    panel.iconPath = vscode.Uri.joinPath(
+      this.extensionUri,
+      'assets',
+      DOT_ICON[color],
+    );
+  }
+
+  /** Clear the tab-dot icon, restoring the default icon. */
+  private clearTabDot(): void {
+    if (this.dotState === null) {
+      return;
+    }
+    this.dotState = null;
+    const panel = this.panelManager.getPanel();
+    if (!panel) {
+      return;
+    }
+    panel.iconPath = vscode.Uri.joinPath(
+      this.extensionUri,
+      'assets',
+      DOT_ICON.default,
+    );
+  }
+
+  /**
+   * Play the user's system alert / notification sound.
+   *
+   * SECURITY: all arguments to execFile are hardcoded string literals.
+   * Never interpolate user-supplied data into these arguments — execFile
+   * bypasses the shell but PowerShell still interprets its -c argument.
+   */
+  private playNotificationSound(): void {
+    const onError = (err: Error | null) => {
+      if (err) {
+        logger.warn(
+          '[WebViewProvider] Notification sound failed:',
+          err.message,
+        );
+      }
+    };
+    if (process.platform === 'darwin') {
+      execFile('afplay', ['/System/Library/Sounds/Glass.aiff'], onError);
+    } else if (process.platform === 'win32') {
+      execFile(
+        'powershell',
+        ['-c', '[System.Media.SystemSounds]::Asterisk.Play()'],
+        onError,
+      );
+    } else {
+      // canberra-gtk-play is the most "native" option; fall back to paplay.
+      execFile('canberra-gtk-play', ['--id=bell'], (err) => {
+        if (err) {
+          execFile(
+            'paplay',
+            ['/usr/share/sounds/freedesktop/stereo/complete.oga'],
+            (paErr) => {
+              if (paErr) {
+                logger.warn(
+                  '[WebViewProvider] paplay fallback failed:',
+                  paErr.message,
+                );
+              }
+            },
+          );
+        }
+      });
+    }
+  }
+
+  /**
+   * Show a VS Code notification with sound and a "Show" button that focuses
+   * the Qwen Code panel (or sidebar view) when clicked.
+   */
+  private notifyUser(message: string): void {
+    void vscode.window
+      .showInformationMessage(`Qwen Code: ${message}`, 'Show')
+      .then((action) => {
+        if (action === 'Show') {
+          const panel = this.panelManager.getPanel();
+          if (panel) {
+            panel.reveal();
+          } else if (this.isViewHost) {
+            // Sidebar view host: focus the view via its command.
+            void vscode.commands.executeCommand('qwen-code.focusChat');
+          }
+        }
+      });
+    this.playNotificationSound();
+  }
+
+  /**
+   * Whether the user can currently see the Qwen Code panel.
+   * Only true when VS Code is the foreground app AND the panel tab is visible.
+   * If either condition is false the user needs a notification.
+   */
+  private isUserWatchingPanel(): boolean {
+    const panel = this.panelManager.getPanel();
+    const panelVisible = panel?.visible ?? false;
+    const windowFocused = vscode.window.state.focused;
+    return windowFocused && panelVisible;
+  }
+
+  /** Whether the qwen-code.notifications setting is enabled. */
+  private isNotificationsEnabled(): boolean {
+    return vscode.workspace
+      .getConfiguration('qwen-code')
+      .get<boolean>('notifications', true);
+  }
+
+  /** Called when the agent finishes a turn (authoritative end-of-task event). */
+  private handleAgentIdle(): void {
+    // Read agentStartTime but do NOT reset it here — multi-turn tasks fire
+    // onEndTurn multiple times and resetting would lose the true start time.
+    // It is reset when the user sends the next message (see onDidReceiveMessage).
+    const startTime = this.agentStartTime;
+    const panel = this.panelManager.getPanel();
+    const panelActive = panel?.active ?? false;
+
+    // Show orange dot when the tab is not the active/focused editor.
+    if (!panelActive) {
+      this.setTabDot(DotColor.Orange);
+    }
+
+    // System notification.
+    if (!this.isNotificationsEnabled()) {
+      return;
+    }
+
+    const userWatching = this.isUserWatchingPanel();
+    const taskDurationMs = startTime !== null ? Date.now() - startTime : 0;
+
+    if (
+      !userWatching &&
+      taskDurationMs >= LONG_TASK_THRESHOLD_MS &&
+      !this.idleNotificationSent
+    ) {
+      this.idleNotificationSent = true;
+      this.notifyUser('Waiting for your input.');
+    }
   }
 
   /**
@@ -1354,7 +2651,27 @@ export class WebViewProvider {
    * Whether there is a pending permission decision awaiting an option.
    */
   hasPendingPermission(): boolean {
-    return !!this.pendingPermissionResolve;
+    return this.webShellPermissionOwners.size > 0;
+  }
+
+  /**
+   * Tell the web shell that a diff it asked the host to open was closed
+   * without a vote, so it can take the edit preview back (#10557).
+   */
+  notifyPermissionDiffClosed(permissionRequestId: string): void {
+    if (!this.getActiveWebview()) {
+      // A dismissal with no attached webview is the drop point a field report
+      // ("closed the tab, row stayed locked") cannot otherwise be triaged
+      // from; the open direction logs at this level, so mirror it here (#10557).
+      logger.log(
+        '[Extension] Permission diff closed, no active webview to notify',
+      );
+      return;
+    }
+    this.sendMessageToWebView({
+      type: 'permissionDiffClosed',
+      data: { requestId: permissionRequestId },
+    });
   }
 
   /** Get current ACP mode id (if known). */
@@ -1373,75 +2690,32 @@ export class WebViewProvider {
   }
 
   /**
-   * Simulate selecting a permission option while a request drawer is open.
-   * The choice can be a concrete optionId or a shorthand intent.
+   * Forward a permission decision from a managed diff to its owning web shell.
    */
   respondToPendingPermission(
-    choice: { optionId: string } | 'accept' | 'allow' | 'reject' | 'cancel',
+    choice: 'allow' | 'cancel',
+    context?: { fromDiffEditor?: boolean; permissionRequestId?: string },
   ): void {
-    if (!this.pendingPermissionResolve || !this.pendingPermissionRequest) {
-      return; // nothing to do
-    }
-
-    const options = this.pendingPermissionRequest.options || [];
-
-    const pickByKind = (substr: string, preferOnce = false) => {
-      const lc = substr.toLowerCase();
-      const filtered = options.filter((o) =>
-        (o.kind || '').toLowerCase().includes(lc),
-      );
-      if (preferOnce) {
-        const once = filtered.find((o) =>
-          (o.optionId || '').toLowerCase().includes('once'),
-        );
-        if (once) {
-          return once.optionId;
-        }
-      }
-      return filtered[0]?.optionId;
-    };
-
-    const pickByOptionId = (substr: string) =>
-      options.find((o) => (o.optionId || '').toLowerCase().includes(substr))
-        ?.optionId;
-
-    let optionId: string | undefined;
-
-    if (typeof choice === 'object') {
-      optionId = choice.optionId;
-    } else {
-      const c = choice.toLowerCase();
-      if (c === 'accept' || c === 'allow') {
-        // Prefer an allow_once/proceed_once style option, then any allow/proceed
-        optionId =
-          pickByKind('allow', true) ||
-          pickByOptionId('proceed_once') ||
-          pickByKind('allow') ||
-          pickByOptionId('proceed') ||
-          options[0]?.optionId; // last resort: first option
-      } else if (c === 'cancel' || c === 'reject') {
-        // Prefer explicit cancel, then a reject option
-        optionId =
-          options.find((o) => o.optionId === 'cancel')?.optionId ||
-          pickByKind('reject') ||
-          pickByOptionId('cancel') ||
-          pickByOptionId('reject') ||
-          'cancel';
-      }
-    }
-
-    if (!optionId) {
+    // Web-shell approvals are bound to the request id stored on the managed
+    // diff. The target web shell validates that exact id again before voting,
+    // so an original file or a stale/stacked diff cannot resolve another
+    // session's approval.
+    if (!context?.fromDiffEditor || !context.permissionRequestId) {
       return;
     }
-
-    try {
-      this.pendingPermissionResolve(optionId);
-    } catch (_error) {
-      console.warn(
-        '[WebViewProvider] respondToPendingPermission failed:',
-        _error,
-      );
+    const webview = Array.from(this.webShellPermissionOwners).find(
+      ([, requestId]) => requestId === context.permissionRequestId,
+    )?.[0];
+    if (!webview) {
+      return;
     }
+    void webview.postMessage({
+      type: 'webShellPermissionDecision',
+      data: {
+        decision: choice === 'allow' ? 'allow' : 'reject',
+        requestId: context.permissionRequestId,
+      },
+    });
   }
 
   /**
@@ -1449,7 +2723,7 @@ export class WebViewProvider {
    * Call this when auth cache is cleared to force re-authentication
    */
   resetAgentState(): void {
-    console.log('[WebViewProvider] Resetting agent state');
+    logger.log('[WebViewProvider] Resetting agent state');
     this.agentInitialized = false;
     this.authState = null;
     // Disconnect existing connection
@@ -1461,18 +2735,22 @@ export class WebViewProvider {
    * This sets up the panel with all event listeners
    */
   async restorePanel(panel: vscode.WebviewPanel): Promise<void> {
-    console.log('[WebViewProvider] Restoring WebView panel');
-    console.log(
-      '[WebViewProvider] Using CLI-managed authentication in restore',
-    );
+    logger.log('[WebViewProvider] Restoring WebView panel');
+    logger.log('[WebViewProvider] Using CLI-managed authentication in restore');
     this.panelManager.setPanel(panel);
 
-    // Ensure restored tab title starts from default label
+    // Ensure restored tab starts from default label and icon
+    this.dotState = null;
     try {
       panel.title = 'Qwen Code';
+      panel.iconPath = vscode.Uri.joinPath(
+        this.extensionUri,
+        'assets',
+        DOT_ICON.default,
+      );
     } catch (e) {
-      console.warn(
-        '[WebViewProvider] Failed to reset restored panel title:',
+      logger.warn(
+        '[WebViewProvider] Failed to reset restored panel title/icon:',
         e,
       );
     }
@@ -1485,16 +2763,7 @@ export class WebViewProvider {
     // Handle messages from WebView (restored panel)
     panel.webview.onDidReceiveMessage(
       async (message: { type: string; data?: unknown }) => {
-        // Suppress UI-originated diff opens in auto/yolo mode
-        if (message.type === 'openDiff' && this.isAutoMode()) {
-          return;
-        }
-        if (message.type === 'webviewReady') {
-          this.handleWebviewReady();
-          return;
-        }
-        if (message.type === 'resolveImagePaths') {
-          this.handleResolveImagePaths(message.data, panel.webview);
+        if (await this.handleCommonWebviewMessage(message, panel.webview)) {
           return;
         }
         if (message.type === 'updatePanelTitle') {
@@ -1503,26 +2772,7 @@ export class WebViewProvider {
           ).trim();
           const panelRef = this.panelManager.getPanel();
           if (panelRef) {
-            panelRef.title = title || 'Qwen Code';
-          }
-          return;
-        }
-        // Handle ask user question response
-        if (message.type === 'askUserQuestionResponse') {
-          const askUserQuestionMsg = message as AskUserQuestionResponseMessage;
-          const answers = askUserQuestionMsg.data.answers || {};
-          const cancelled = askUserQuestionMsg.data.cancelled || false;
-
-          // Resolve the pending ask user question promise
-          if (cancelled) {
-            this.pendingAskUserQuestionResolve?.({
-              optionId: 'cancel',
-            });
-          } else {
-            this.pendingAskUserQuestionResolve?.({
-              optionId: 'proceed_once',
-              answers,
-            });
+            panelRef.title = title ? truncatePanelTitle(title) : 'Qwen Code';
           }
           return;
         }
@@ -1530,6 +2780,17 @@ export class WebViewProvider {
           return;
         }
         await this.messageHandler.route(message);
+      },
+      null,
+      this.disposables,
+    );
+
+    // Clear the tab dot when the user switches to this restored panel.
+    panel.onDidChangeViewState(
+      () => {
+        if (panel.visible) {
+          this.clearTabDot();
+        }
       },
       null,
       this.disposables,
@@ -1625,12 +2886,8 @@ export class WebViewProvider {
     // Capture the tab reference on restore
     this.panelManager.captureTab();
 
-    console.log('[WebViewProvider] Panel restored successfully');
+    logger.log('[WebViewProvider] Panel restored successfully');
 
-    // Attempt to restore authentication state and initialize connection
-    console.log(
-      '[WebViewProvider] Attempting to restore auth state and connection after restore...',
-    );
     await this.attemptAuthStateRestoration();
   }
 
@@ -1642,12 +2899,12 @@ export class WebViewProvider {
     conversationId: string | null;
     agentInitialized: boolean;
   } {
-    console.log('[WebViewProvider] Getting state for serialization');
-    console.log(
+    logger.log('[WebViewProvider] Getting state for serialization');
+    logger.log(
       '[WebViewProvider] Current conversationId:',
       this.messageHandler.getCurrentConversationId(),
     );
-    console.log(
+    logger.log(
       '[WebViewProvider] Current agentInitialized:',
       this.agentInitialized,
     );
@@ -1655,7 +2912,7 @@ export class WebViewProvider {
       conversationId: this.messageHandler.getCurrentConversationId(),
       agentInitialized: this.agentInitialized,
     };
-    console.log('[WebViewProvider] Returning state:', state);
+    logger.log('[WebViewProvider] Returning state:', state);
     return state;
   }
 
@@ -1673,11 +2930,11 @@ export class WebViewProvider {
     conversationId: string | null;
     agentInitialized: boolean;
   }): void {
-    console.log('[WebViewProvider] Restoring state:', state);
+    logger.log('[WebViewProvider] Restoring state:', state);
     this.messageHandler.setCurrentConversationId(state.conversationId);
     this.agentInitialized = state.agentInitialized;
     this.authState = null;
-    console.log(
+    logger.log(
       '[WebViewProvider] State restored. agentInitialized:',
       this.agentInitialized,
     );
@@ -1703,15 +2960,23 @@ export class WebViewProvider {
       const workingDir = workspaceFolder?.uri.fsPath || process.cwd();
 
       // Create new Qwen session via agent manager
-      await this.agentManager.createNewSession(workingDir);
+      await this.agentManager.createNewSession(workingDir, { forceNew: true });
+      this.messageHandler.setCurrentConversationId(null);
 
-      // Clear current conversation UI
+      // Clear current conversation UI. Publish the fresh ACP session id so
+      // the transcript guard drops trailing frames from the abandoned
+      // session (which may still be streaming) instead of adopting them
+      // into the new conversation.
       this.sendMessageToWebView({
         type: 'conversationCleared',
-        data: {},
+        data: {
+          ...(this.agentManager.currentSessionId
+            ? { sessionId: this.agentManager.currentSessionId }
+            : {}),
+        },
       });
     } catch (_error) {
-      console.error('[WebViewProvider] Failed to create new session:', _error);
+      logger.error('[WebViewProvider] Failed to create new session:', _error);
       vscode.window.showErrorMessage(
         `Failed to create new session: ${getErrorMessage(_error)}`,
       );
@@ -1722,16 +2987,15 @@ export class WebViewProvider {
    * Dispose the WebView provider and clean up resources
    */
   dispose(): void {
-    // Unblock any pending ACP Promises before tearing down
-    if (this.pendingPermissionResolve) {
-      this.pendingPermissionResolve('cancel');
-      this.pendingPermissionResolve = null;
-      this.pendingPermissionRequest = null;
+    this.daemonProxy.unbindAll();
+    this.subscriptionAuth?.abort();
+    this.subscriptionRuntime = undefined;
+    this.settleSubscriptionRuntime(new Error('Qwen Code view closed.'));
+    if (WebViewProvider.lastContextMenuProvider === this) {
+      WebViewProvider.lastContextMenuProvider = null;
     }
-    if (this.pendingAskUserQuestionResolve) {
-      this.pendingAskUserQuestionResolve({ optionId: 'cancel' });
-      this.pendingAskUserQuestionResolve = null;
-      this.pendingAskUserQuestionRequest = null;
+    for (const handle of this.daemonListenerHandles.splice(0)) {
+      handle.dispose();
     }
     this.panelManager.dispose();
     this.agentManager.disconnect();

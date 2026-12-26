@@ -14,16 +14,23 @@
  * Abstracts all permission logic from the session manager to keep it clean.
  */
 
+import { isDeepStrictEqual } from 'node:util';
+import type { AgentApprovalRequestEvent } from '@qwen-code/qwen-code-core/agents/runtime/agent-events.js';
+import type { TeammateApprovalRequestEvent } from '@qwen-code/qwen-code-core/agents/team/team-events.js';
+import type { WorkflowApproval } from '@qwen-code/qwen-code-core/agents/workflow-run-registry.js';
+import type { WaitingToolCall } from '@qwen-code/qwen-code-core/core/coreToolScheduler.js';
 import type {
-  WaitingToolCall,
   ToolExecuteConfirmationDetails,
   ToolMcpConfirmationDetails,
-  ApprovalMode,
-} from '@qwen-code/qwen-code-core';
+  ToolConfirmationPayload,
+} from '@qwen-code/qwen-code-core/tools/tools.js';
 import {
-  InputFormat,
-  ToolConfirmationOutcome,
-} from '@qwen-code/qwen-code-core';
+  ApprovalMode,
+  APPROVAL_MODES,
+} from '@qwen-code/qwen-code-core/config/approval-mode.js';
+import { InputFormat } from '@qwen-code/qwen-code-core/output/types.js';
+import { ToolNames } from '@qwen-code/qwen-code-core/tools/tool-names.js';
+import { ToolConfirmationOutcome } from '@qwen-code/qwen-code-core/tools/tools.js';
 import type {
   CLIControlPermissionRequest,
   CLIControlSetPermissionModeRequest,
@@ -32,9 +39,9 @@ import type {
   PermissionSuggestion,
 } from '../../types.js';
 import { BaseController } from './baseController.js';
+import { buildPermissionSuggestions } from '../../permission-suggestions.js';
 
-// Import ToolCallConfirmationDetails types for type alignment
-type ToolConfirmationType = 'edit' | 'exec' | 'mcp' | 'info' | 'plan';
+const DEFAULT_CAN_USE_TOOL_TIMEOUT_MS = 60_000;
 
 export class PermissionController extends BaseController {
   private pendingOutgoingRequests = new Set<string>();
@@ -142,21 +149,23 @@ export class PermissionController extends BaseController {
   private checkPermissionMode(): { allowed: boolean; message?: string } {
     const mode = this.context.permissionMode;
 
-    // Map permission modes to approval logic (aligned with VALID_APPROVAL_MODE_VALUES)
-    switch (mode) {
-      case 'yolo': // Allow all tools
-      case 'auto-edit': // Auto-approve edit operations
-      case 'plan': // Auto-approve planning operations
-        return { allowed: true };
-
-      case 'default': // TODO: allow all tools for test
-      default:
-        return {
-          allowed: false,
-          message:
-            'Tool execution requires manual approval. Update permission mode or approve via host.',
-        };
+    if (mode === ApprovalMode.DEFAULT) {
+      return {
+        allowed: false,
+        message:
+          'Tool execution requires manual approval. Update permission mode or approve via host.',
+      };
     }
+
+    const validModes = APPROVAL_MODES as readonly PermissionMode[];
+    if (validModes.includes(mode)) {
+      return { allowed: true };
+    }
+
+    return {
+      allowed: false,
+      message: `Invalid permission mode: ${mode}. Valid values are: ${validModes.join(', ')}`,
+    };
   }
 
   /**
@@ -212,12 +221,7 @@ export class PermissionController extends BaseController {
     }
 
     const mode = payload.mode;
-    const validModes: PermissionMode[] = [
-      'default',
-      'plan',
-      'auto-edit',
-      'yolo',
-    ];
+    const validModes = APPROVAL_MODES as readonly PermissionMode[];
 
     if (!validModes.includes(mode)) {
       throw new Error(
@@ -225,8 +229,15 @@ export class PermissionController extends BaseController {
       );
     }
 
-    this.context.permissionMode = mode;
+    // Apply the core approval mode first: in an untrusted folder
+    // `setApprovalMode` throws `TrustGateError`. Assigning the context mode
+    // before that call would leave this controller answering `allow` for every
+    // later `can_use_tool` (checkPermissionMode reads context.permissionMode)
+    // while core Config stayed in DEFAULT and the host had been told the
+    // escalation failed. The error keeps propagating so acpAgent can still map
+    // it to a typed `trust_gate` rejection.
     this.context.config.setApprovalMode(mode as ApprovalMode);
+    this.context.permissionMode = mode;
 
     this.debugLogger.info(
       `[PermissionController] Permission mode updated to: ${mode}`,
@@ -244,113 +255,7 @@ export class PermissionController extends BaseController {
   buildPermissionSuggestions(
     confirmationDetails: unknown,
   ): PermissionSuggestion[] | null {
-    if (
-      !confirmationDetails ||
-      typeof confirmationDetails !== 'object' ||
-      !('type' in confirmationDetails)
-    ) {
-      return null;
-    }
-
-    const details = confirmationDetails as Record<string, unknown>;
-    const type = String(details['type'] ?? '');
-    const title =
-      typeof details['title'] === 'string' ? details['title'] : undefined;
-
-    // Ensure type matches ToolCallConfirmationDetails union
-    const confirmationType = type as ToolConfirmationType;
-
-    switch (confirmationType) {
-      case 'exec': // ToolExecuteConfirmationDetails
-        return [
-          {
-            type: 'allow',
-            label: 'Allow Command',
-            description: `Execute: ${details['command']}`,
-          },
-          {
-            type: 'deny',
-            label: 'Deny',
-            description: 'Block this command execution',
-          },
-        ];
-
-      case 'edit': // ToolEditConfirmationDetails
-        return [
-          {
-            type: 'allow',
-            label: 'Allow Edit',
-            description: `Edit file: ${details['fileName']}`,
-          },
-          {
-            type: 'deny',
-            label: 'Deny',
-            description: 'Block this file edit',
-          },
-          {
-            type: 'modify',
-            label: 'Review Changes',
-            description: 'Review the proposed changes before applying',
-          },
-        ];
-
-      case 'plan': // ToolPlanConfirmationDetails
-        return [
-          {
-            type: 'allow',
-            label: 'Approve Plan',
-            description: title || 'Execute the proposed plan',
-          },
-          {
-            type: 'deny',
-            label: 'Reject Plan',
-            description: 'Do not execute this plan',
-          },
-        ];
-
-      case 'mcp': // ToolMcpConfirmationDetails
-        return [
-          {
-            type: 'allow',
-            label: 'Allow MCP Call',
-            description: `${details['serverName']}: ${details['toolName']}`,
-          },
-          {
-            type: 'deny',
-            label: 'Deny',
-            description: 'Block this MCP server call',
-          },
-        ];
-
-      case 'info': // ToolInfoConfirmationDetails
-        return [
-          {
-            type: 'allow',
-            label: 'Allow Info Request',
-            description: title || 'Allow information request',
-          },
-          {
-            type: 'deny',
-            label: 'Deny',
-            description: 'Block this information request',
-          },
-        ];
-
-      default:
-        // Fallback for unknown types
-        return [
-          {
-            type: 'allow',
-            label: 'Allow',
-            description: title || `Allow ${type} operation`,
-          },
-          {
-            type: 'deny',
-            label: 'Deny',
-            description: `Block ${type} operation`,
-          },
-        ];
-    }
+    return buildPermissionSuggestions(confirmationDetails);
   }
 
   /**
@@ -358,6 +263,7 @@ export class PermissionController extends BaseController {
    * This is passed to executeToolCall to hook into CoreToolScheduler updates
    */
   getToolCallUpdateCallback(): (toolCalls: unknown[]) => void {
+    const turnSignal = this.getTurnRequestAbortSignal();
     return (toolCalls: unknown[]) => {
       for (const call of toolCalls) {
         if (
@@ -371,11 +277,252 @@ export class PermissionController extends BaseController {
             !this.pendingOutgoingRequests.has(awaiting.request.callId)
           ) {
             this.pendingOutgoingRequests.add(awaiting.request.callId);
-            void this.handleOutgoingPermissionRequest(awaiting);
+            void this.handleOutgoingPermissionRequest(awaiting, turnSignal);
           }
         }
       }
     };
+  }
+
+  /**
+   * Build the confirmation payload for an approved (`allow`) tool call, or
+   * `undefined` for a plain confirmation.
+   *
+   * `updatedInput` replaces the whole input of the call. Hosts often send the
+   * input back as it was, or an empty object, when they change nothing. For
+   * `ask_user_question` only its `answers` count: the tool reads them from the
+   * payload and the questions stay. An approved plan stays as well.
+   */
+  private buildAllowConfirmationPayload(
+    toolName: string,
+    input: Record<string, unknown>,
+    updatedInput: unknown,
+  ): ToolConfirmationPayload | undefined {
+    if (updatedInput === undefined || updatedInput === null) return undefined;
+    if (typeof updatedInput !== 'object' || Array.isArray(updatedInput)) {
+      throw new Error('The host returned an updatedInput that is no object.');
+    }
+    const replacement = updatedInput as Record<string, unknown>;
+    if (toolName === ToolNames.EXIT_PLAN_MODE) return undefined;
+    if (toolName === ToolNames.ASK_USER_QUESTION) {
+      const answers = replacement['answers'];
+      return answers && typeof answers === 'object' && !Array.isArray(answers)
+        ? { answers: answers as Record<string, string> }
+        : undefined;
+    }
+    return Object.keys(replacement).length === 0 ||
+      // The host saw the input as JSON, which leaves out undefined fields.
+      isDeepStrictEqual(replacement, JSON.parse(JSON.stringify(input)))
+      ? undefined
+      : { updatedInput: replacement };
+  }
+
+  /**
+   * Handle a teammate tool approval request routed via the
+   * TEAMMATE_APPROVAL_REQUEST team event. Stream-json only —
+   * non-stream-json sessions handle teammate approvals directly
+   * in `nonInteractiveCli.ts` (mode-aware fallback that warns on
+   * stderr and cancels). The caller in nonInteractiveCli only
+   * forwards events here when `options.controlService` is set,
+   * which is itself stream-json-only. Defensive guard remains
+   * in case that contract is ever broken.
+   */
+  async handleTeammateApproval(
+    event: TeammateApprovalRequestEvent,
+  ): Promise<void> {
+    await this.askHostForAgent(
+      event,
+      `teammate-${event.teammateName}-${event.timestamp}`,
+      undefined,
+      this.context.abortSignal,
+    );
+  }
+
+  /** Handle a call that a foreground subagent waits to have approved. */
+  async handleSubagentApproval(
+    event: AgentApprovalRequestEvent,
+  ): Promise<void> {
+    await this.askHostForAgent(
+      event,
+      event.callId,
+      this.context.sdkCanUseToolTimeoutMs ?? DEFAULT_CAN_USE_TOOL_TIMEOUT_MS,
+      this.getTurnRequestAbortSignal(),
+    );
+  }
+
+  private async askHostForAgent(
+    event: TeammateApprovalRequestEvent | AgentApprovalRequestEvent,
+    toolUseId: string,
+    timeoutMs: number | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const isForegroundSubagent = 'subagentId' in event;
+    const toolName = isForegroundSubagent ? event.name : event.toolName;
+    try {
+      if (signal.aborted) {
+        await event.respond(ToolConfirmationOutcome.Cancel, {
+          cancelMessage: `The host approval request for "${toolName}" was aborted.`,
+        });
+        return;
+      }
+
+      const inputFormat = this.context.config.getInputFormat?.();
+      if (inputFormat !== InputFormat.STREAM_JSON) {
+        // Should not happen under the current wiring; cancel
+        // safely rather than silently auto-proceeding.
+        await event.respond(ToolConfirmationOutcome.Cancel, {
+          cancelMessage: this.getInteractionUnavailableMessage(toolName),
+        });
+        return;
+      }
+
+      // Compare against the JSON input the host sees, including omitted fields.
+      const input = isForegroundSubagent
+        ? (JSON.parse(JSON.stringify(event.args)) as Record<string, unknown>)
+        : event.toolInput;
+      const response = await this.sendControlRequest(
+        {
+          subtype: 'can_use_tool',
+          tool_name: toolName,
+          tool_use_id: toolUseId,
+          input,
+          permission_suggestions: buildPermissionSuggestions(
+            event.confirmationDetails,
+          ),
+          blocked_path: null,
+        } as CLIControlPermissionRequest,
+        timeoutMs,
+        signal,
+      );
+
+      if (response.subtype !== 'success') {
+        await event.respond(ToolConfirmationOutcome.Cancel, {
+          cancelMessage: this.getInteractionUnavailableMessage(toolName),
+        });
+        return;
+      }
+
+      const payload = (response.response || {}) as Record<string, unknown>;
+      const behavior = String(payload['behavior'] || '').toLowerCase();
+
+      if (behavior === 'allow') {
+        const respondPayload = this.buildAllowConfirmationPayload(
+          toolName,
+          input,
+          payload['updatedInput'],
+        );
+        await event.respond(
+          ToolConfirmationOutcome.ProceedOnce,
+          respondPayload,
+        );
+      } else {
+        const cancelMessage =
+          typeof payload['message'] === 'string'
+            ? payload['message']
+            : undefined;
+        await event.respond(
+          ToolConfirmationOutcome.Cancel,
+          cancelMessage ? { cancelMessage } : undefined,
+        );
+      }
+    } catch (error) {
+      this.debugLogger.error(
+        '[PermissionController] Agent approval failed:',
+        error,
+      );
+      // Best-effort: respond() can itself reject (the agent's
+      // scheduler re-throws, or the agent terminated mid-request).
+      // Swallow it so this method never rejects out of its
+      // own error path — call sites fire-and-forget this method, and
+      // an escaped rejection here is an unhandledRejection that can
+      // take down an SDK session.
+      try {
+        const errorMessage =
+          error instanceof Error ? error.message : String(error);
+        await event.respond(ToolConfirmationOutcome.Cancel, {
+          cancelMessage: `The host approval request for "${toolName}" failed: ${errorMessage}`,
+        });
+      } catch (cancelError) {
+        this.debugLogger.error(
+          '[PermissionController] Agent approval cancel failed:',
+          cancelError,
+        );
+      }
+    }
+  }
+
+  async handleWorkflowApproval(
+    runId: string,
+    approval: WorkflowApproval,
+    rawArgs: Record<string, unknown>,
+    approvalSignal: AbortSignal,
+  ): Promise<void> {
+    const registry = this.context.config.getWorkflowRunRegistry();
+    if (approvalSignal.aborted) {
+      await registry.resolvePendingApproval(
+        runId,
+        approval.approvalId,
+        ToolConfirmationOutcome.Cancel,
+      );
+      return;
+    }
+    const inputFormat = this.context.config.getInputFormat?.();
+    if (inputFormat !== InputFormat.STREAM_JSON) {
+      await registry.resolvePendingApproval(
+        runId,
+        approval.approvalId,
+        ToolConfirmationOutcome.Cancel,
+      );
+      return;
+    }
+    const signal = AbortSignal.any([this.context.abortSignal, approvalSignal]);
+    try {
+      const response = await this.sendControlRequest(
+        {
+          subtype: 'can_use_tool',
+          tool_name: approval.name,
+          tool_use_id: approval.approvalId,
+          input: rawArgs,
+          permission_suggestions: buildPermissionSuggestions(
+            approval.confirmationDetails,
+          ),
+          blocked_path: null,
+        } as CLIControlPermissionRequest,
+        this.context.sdkCanUseToolTimeoutMs ?? DEFAULT_CAN_USE_TOOL_TIMEOUT_MS,
+        signal,
+      );
+      const payload = (response.response || {}) as Record<string, unknown>;
+      const allowed =
+        response.subtype === 'success' &&
+        String(payload['behavior'] || '').toLowerCase() === 'allow';
+      const confirmationPayload = allowed
+        ? this.buildAllowConfirmationPayload(
+            approval.name,
+            rawArgs,
+            payload['updatedInput'],
+          )
+        : typeof payload['message'] === 'string'
+          ? ({ cancelMessage: payload['message'] } as ToolConfirmationPayload)
+          : undefined;
+      await registry.resolvePendingApproval(
+        runId,
+        approval.approvalId,
+        allowed
+          ? ToolConfirmationOutcome.ProceedOnce
+          : ToolConfirmationOutcome.Cancel,
+        confirmationPayload,
+      );
+    } catch (error) {
+      this.debugLogger.error(
+        '[PermissionController] Workflow approval failed:',
+        error,
+      );
+      await registry.resolvePendingApproval(
+        runId,
+        approval.approvalId,
+        ToolConfirmationOutcome.Cancel,
+      );
+    }
   }
 
   /**
@@ -387,10 +534,16 @@ export class PermissionController extends BaseController {
    */
   private async handleOutgoingPermissionRequest(
     toolCall: WaitingToolCall,
+    signal: AbortSignal,
   ): Promise<void> {
+    const requiresUserInteraction =
+      toolCall.invocation?.requiresUserInteraction?.() === true;
+    const interactionUnavailableMessage = this.getInteractionUnavailableMessage(
+      toolCall.request.name,
+    );
     try {
       // Check if already aborted
-      if (this.context.abortSignal?.aborted) {
+      if (signal.aborted) {
         await toolCall.confirmationDetails.onConfirm(
           ToolConfirmationOutcome.Cancel,
         );
@@ -399,8 +552,16 @@ export class PermissionController extends BaseController {
 
       const inputFormat = this.context.config.getInputFormat?.();
       const isStreamJsonMode = inputFormat === InputFormat.STREAM_JSON;
-
       if (!isStreamJsonMode) {
+        if (requiresUserInteraction) {
+          await toolCall.confirmationDetails.onConfirm(
+            ToolConfirmationOutcome.Cancel,
+            {
+              cancelMessage: interactionUnavailableMessage,
+            },
+          );
+          return;
+        }
         // No SDK available - use local permission check
         const modeCheck = this.checkPermissionMode();
         const outcome = modeCheck.allowed
@@ -425,13 +586,18 @@ export class PermissionController extends BaseController {
           permission_suggestions: permissionSuggestions,
           blocked_path: null,
         } as CLIControlPermissionRequest,
-        undefined, // use default timeout
-        this.context.abortSignal,
+        this.context.sdkCanUseToolTimeoutMs ?? DEFAULT_CAN_USE_TOOL_TIMEOUT_MS,
+        signal,
       );
 
       if (response.subtype !== 'success') {
         await toolCall.confirmationDetails.onConfirm(
           ToolConfirmationOutcome.Cancel,
+          requiresUserInteraction
+            ? {
+                cancelMessage: interactionUnavailableMessage,
+              }
+            : undefined,
         );
         return;
       }
@@ -440,14 +606,22 @@ export class PermissionController extends BaseController {
       const behavior = String(payload['behavior'] || '').toLowerCase();
 
       if (behavior === 'allow') {
-        // Handle updated input if provided
-        const updatedInput = payload['updatedInput'];
-        if (updatedInput && typeof updatedInput === 'object') {
-          toolCall.request.args = updatedInput as Record<string, unknown>;
-        }
-        await toolCall.confirmationDetails.onConfirm(
-          ToolConfirmationOutcome.ProceedOnce,
+        const confirmationPayload = this.buildAllowConfirmationPayload(
+          toolCall.request.name,
+          toolCall.request.args,
+          payload['updatedInput'],
         );
+
+        if (confirmationPayload) {
+          await toolCall.confirmationDetails.onConfirm(
+            ToolConfirmationOutcome.ProceedOnce,
+            confirmationPayload,
+          );
+        } else {
+          await toolCall.confirmationDetails.onConfirm(
+            ToolConfirmationOutcome.ProceedOnce,
+          );
+        }
       } else {
         // Extract cancel message from response if available
         const cancelMessage =
@@ -473,7 +647,14 @@ export class PermissionController extends BaseController {
       // On error, pass error message as cancel message
       // Only pass payload for exec and mcp types that support it
       const confirmationType = toolCall.confirmationDetails.type;
-      if (['edit', 'exec', 'mcp'].includes(confirmationType)) {
+      if (requiresUserInteraction) {
+        await toolCall.confirmationDetails.onConfirm(
+          ToolConfirmationOutcome.Cancel,
+          {
+            cancelMessage: interactionUnavailableMessage,
+          },
+        );
+      } else if (['edit', 'exec', 'mcp'].includes(confirmationType)) {
         const execOrMcpDetails = toolCall.confirmationDetails as
           | ToolExecuteConfirmationDetails
           | ToolMcpConfirmationDetails;
@@ -491,5 +672,11 @@ export class PermissionController extends BaseController {
     } finally {
       this.pendingOutgoingRequests.delete(toolCall.request.callId);
     }
+  }
+
+  private getInteractionUnavailableMessage(toolName: string): string {
+    return toolName === ToolNames.EXIT_PLAN_MODE
+      ? 'The host could not present plan-exit approval. Use the host mode selector or /plan exit to leave plan mode.'
+      : `The host could not present the required approval for "${toolName}".`;
   }
 }

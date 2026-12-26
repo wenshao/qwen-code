@@ -4,20 +4,19 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import type { Config, File } from '@qwen-code/qwen-code-core';
+import { QWEN_CODE_COMPANION_EXTENSION_NAME } from '@qwen-code/qwen-code-core/ide/constants.js';
 import {
-  type Config,
   IdeClient,
-  type File,
-  logIdeConnection,
+  IDEConnectionStatus,
+} from '@qwen-code/qwen-code-core/ide/ide-client.js';
+import { getIdeInstaller } from '@qwen-code/qwen-code-core/ide/ide-installer.js';
+import { ideContextStore } from '@qwen-code/qwen-code-core/ide/ideContext.js';
+import { logIdeConnection } from '@qwen-code/qwen-code-core/telemetry/loggers.js';
+import {
   IdeConnectionEvent,
   IdeConnectionType,
-} from '@qwen-code/qwen-code-core';
-import {
-  QWEN_CODE_COMPANION_EXTENSION_NAME,
-  getIdeInstaller,
-  IDEConnectionStatus,
-  ideContextStore,
-} from '@qwen-code/qwen-code-core';
+} from '@qwen-code/qwen-code-core/telemetry/types.js';
 import path from 'node:path';
 import type {
   CommandContext,
@@ -37,15 +36,15 @@ function getIdeStatusMessage(ideClient: IdeClient): {
     case IDEConnectionStatus.Connected:
       return {
         messageType: 'info',
-        content: `🟢 Connected to ${ideClient.getDetectedIdeDisplayName()}`,
+        content: `✓ Connected to ${ideClient.getDetectedIdeDisplayName()}`,
       };
     case IDEConnectionStatus.Connecting:
       return {
         messageType: 'info',
-        content: `🟡 Connecting...`,
+        content: `◐ Connecting...`,
       };
     default: {
-      let content = `🔴 Disconnected`;
+      let content = `✗ Disconnected`;
       if (connection?.details) {
         content += `: ${connection.details}`;
       }
@@ -90,7 +89,7 @@ async function getIdeStatusMessageWithFiles(ideClient: IdeClient): Promise<{
   const connection = ideClient.getConnectionStatus();
   switch (connection.status) {
     case IDEConnectionStatus.Connected: {
-      let content = `🟢 Connected to ${ideClient.getDetectedIdeDisplayName()}`;
+      let content = `✓ Connected to ${ideClient.getDetectedIdeDisplayName()}`;
       const context = ideContextStore.get();
       const openFiles = context?.workspaceState?.openFiles;
       if (openFiles && openFiles.length > 0) {
@@ -104,10 +103,10 @@ async function getIdeStatusMessageWithFiles(ideClient: IdeClient): Promise<{
     case IDEConnectionStatus.Connecting:
       return {
         messageType: 'info',
-        content: `🟡 Connecting...`,
+        content: `◐ Connecting...`,
       };
     default: {
-      let content = `🔴 Disconnected`;
+      let content = `✗ Disconnected`;
       if (connection?.details) {
         content += `: ${connection.details}`;
       }
@@ -124,7 +123,9 @@ async function setIdeModeAndSyncConnection(
   value: boolean,
 ): Promise<void> {
   config.setIdeMode(value);
-  const ideClient = await IdeClient.getInstance();
+  const ideClient = await IdeClient.getInstance({
+    sandboxed: Boolean(config.getShellExecutionSandbox?.()),
+  });
   if (value) {
     await ideClient.connect();
     logIdeConnection(config, new IdeConnectionEvent(IdeConnectionType.SESSION));
@@ -133,8 +134,17 @@ async function setIdeModeAndSyncConnection(
   }
 }
 
-export const ideCommand = async (): Promise<SlashCommand> => {
-  const ideClient = await IdeClient.getInstance();
+/**
+ * `/ide` and every subcommand below declare
+ * `supportedModes: ['interactive']`. `BuiltinCommandLoader` relies on that: it
+ * only constructs this command when `config.isInteractive() !== false`, so
+ * widening these modes requires widening that gate too, otherwise the command
+ * would be admitted by `filterCommandsForMode` but never built.
+ */
+export const ideCommand = async (config?: Config): Promise<SlashCommand> => {
+  const ideClient = await IdeClient.getInstance({
+    sandboxed: Boolean(config?.getShellExecutionSandbox?.()),
+  });
   const currentIDE = ideClient.getCurrentIde();
   if (!currentIDE) {
     return {
@@ -143,6 +153,7 @@ export const ideCommand = async (): Promise<SlashCommand> => {
         return t('manage IDE integration');
       },
       kind: CommandKind.BUILT_IN,
+      supportedModes: ['interactive'] as const,
       action: (): SlashCommandActionReturn =>
         ({
           type: 'message',
@@ -160,6 +171,7 @@ export const ideCommand = async (): Promise<SlashCommand> => {
       return t('manage IDE integration');
     },
     kind: CommandKind.BUILT_IN,
+    supportedModes: ['interactive'] as const,
     subCommands: [],
   };
 
@@ -169,6 +181,7 @@ export const ideCommand = async (): Promise<SlashCommand> => {
       return t('check status of IDE integration');
     },
     kind: CommandKind.BUILT_IN,
+    supportedModes: ['interactive'] as const,
     action: async (): Promise<SlashCommandActionReturn> => {
       const { messageType, content } =
         await getIdeStatusMessageWithFiles(ideClient);
@@ -189,9 +202,11 @@ export const ideCommand = async (): Promise<SlashCommand> => {
       });
     },
     kind: CommandKind.BUILT_IN,
+    supportedModes: ['interactive'] as const,
     action: async (context) => {
-      const installer = getIdeInstaller(currentIDE);
-      const isSandBox = !!process.env['SANDBOX'];
+      const isSandBox =
+        !!process.env['SANDBOX'] ||
+        Boolean(context.services.config?.getShellExecutionSandbox?.());
       if (isSandBox) {
         context.ui.addItem(
           {
@@ -202,6 +217,7 @@ export const ideCommand = async (): Promise<SlashCommand> => {
         );
         return;
       }
+      const installer = getIdeInstaller(currentIDE);
       if (!installer) {
         const ideName = ideClient.getDetectedIdeDisplayName();
         context.ui.addItem(
@@ -276,6 +292,7 @@ export const ideCommand = async (): Promise<SlashCommand> => {
       return t('enable IDE integration');
     },
     kind: CommandKind.BUILT_IN,
+    supportedModes: ['interactive'] as const,
     action: async (context: CommandContext) => {
       context.services.settings.setValue(
         SettingScope.User,
@@ -300,6 +317,7 @@ export const ideCommand = async (): Promise<SlashCommand> => {
       return t('disable IDE integration');
     },
     kind: CommandKind.BUILT_IN,
+    supportedModes: ['interactive'] as const,
     action: async (context: CommandContext) => {
       context.services.settings.setValue(
         SettingScope.User,

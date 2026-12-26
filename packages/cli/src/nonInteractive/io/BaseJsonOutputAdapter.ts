@@ -4,21 +4,29 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { shellResultText } from '@qwen-code/qwen-code-core/shellResult';
 import { randomUUID } from 'node:crypto';
 import type {
   Config,
   ToolCallRequestInfo,
   ToolCallResponseInfo,
   SessionMetrics,
-  ServerGeminiStreamEvent,
+  ServerLlmStreamEvent,
   AgentResultDisplay,
   McpToolProgressData,
+  ShellProgressData,
 } from '@qwen-code/qwen-code-core';
 import {
-  GeminiEventType,
-  ToolErrorType,
-  parseAndFormatApiError,
-} from '@qwen-code/qwen-code-core';
+  createNotStartedToolErrorResponse,
+  LlmEventType,
+} from '@qwen-code/qwen-code-core/core/turn.js';
+import {
+  formatVisionBridgeNoticeDisplay,
+  isVisionBridgeNoticeDisplay,
+} from '@qwen-code/qwen-code-core/services/visionBridge/vision-bridge-service.js';
+import { toolResultBoundaryArtifact } from '@qwen-code/qwen-code-core/tools/tool-result-boundary-diagnostics.js';
+import { parseAndFormatApiError } from '@qwen-code/qwen-code-core/utils/errorParsing.js';
+import { ToolErrorType } from '@qwen-code/qwen-code-core/utils/tool-error-type.js';
 import type { Part, GenerateContentResponseUsageMetadata } from '@google/genai';
 import type {
   CLIAssistantMessage,
@@ -29,14 +37,18 @@ import type {
   CLIResultMessageSuccess,
   CLIUserMessage,
   ContentBlock,
+  ControlMessage,
   ExtendedUsage,
+  PermissionSuggestion,
   TextBlock,
   ThinkingBlock,
   ToolResultBlock,
   ToolUseBlock,
   Usage,
 } from '../types.js';
-import { functionResponsePartsToString } from '../../utils/nonInteractiveHelpers.js';
+import { functionResponsePartsToString } from '../nonInteractiveHelpers.js';
+import { projectHeadlessToolResultContent } from './headless-tool-result-text-projection.js';
+import { observeHeadlessToolResultProjection } from '../tool-result-boundary-diagnostics.js';
 
 /**
  * Internal state for managing a single message context (main agent or subagent).
@@ -57,7 +69,10 @@ export interface MessageState {
  */
 export interface ResultOptions {
   readonly isError: boolean;
+  readonly terminalReason?: string;
   readonly errorMessage?: string;
+  /** Foreground answer text to preserve on stdout for a text-mode truncation. */
+  readonly partialText?: string;
   readonly durationMs: number;
   readonly apiDurationMs: number;
   readonly numTurns: number;
@@ -65,6 +80,12 @@ export interface ResultOptions {
   readonly stats?: SessionMetrics;
   readonly summary?: string;
   readonly subtype?: string;
+  /**
+   * Payload that the model submitted via the synthetic `structured_output`
+   * tool. When set, `result` is forced to the JSON-stringified form and a
+   * top-level `structured_result` field is added to the result message.
+   */
+  readonly structuredResult?: unknown;
 }
 
 /**
@@ -89,11 +110,11 @@ export interface MessageEmitter {
    * In non-streaming mode, this is a no-op.
    *
    * @param request - Tool call request info
-   * @param progress - Structured MCP progress data
+   * @param progress - Structured MCP progress data or shell liveness heartbeat
    */
   emitToolProgress(
     request: ToolCallRequestInfo,
-    progress: McpToolProgressData,
+    progress: McpToolProgressData | ShellProgressData,
   ): void;
 }
 
@@ -104,7 +125,11 @@ export interface MessageEmitter {
  */
 export interface JsonOutputAdapterInterface extends MessageEmitter {
   startAssistantMessage(): void;
-  processEvent(event: ServerGeminiStreamEvent): void;
+  restartAttempt(
+    preserveText: boolean,
+    discardedToolCalls: ToolCallRequestInfo[],
+  ): void;
+  processEvent(event: ServerLlmStreamEvent): void;
   finalizeAssistantMessage(): CLIAssistantMessage;
   emitResult(options: ResultOptions): void;
 
@@ -187,7 +212,7 @@ export abstract class BaseJsonOutputAdapter {
   /**
    * Creates a Usage object from metadata.
    *
-   * @param metadata - Optional usage metadata from Gemini API
+   * @param metadata - Optional LLM usage metadata
    * @returns Usage object
    */
   protected createUsage(
@@ -409,6 +434,15 @@ export abstract class BaseJsonOutputAdapter {
   protected abstract emitMessageImpl(message: CLIMessage): void;
 
   /**
+   * Emits a control-plane message (control_request / control_response).
+   * Only meaningful in streaming adapters; batch adapters inherit this
+   * no-op since control messages are not collected into the final array.
+   */
+  protected emitControlMessageImpl(_message: ControlMessage): void {
+    // Default: no-op for non-streaming / batch adapters.
+  }
+
+  /**
    * Abstract method to determine if stream events should be emitted.
    *
    * @returns true if stream events should be emitted
@@ -582,27 +616,78 @@ export abstract class BaseJsonOutputAdapter {
   }
 
   /**
-   * Processes a stream event from the Gemini API.
+   * Starts a replacement provider attempt. Continuation retries keep the
+   * already-delivered text; fresh retries and fallbacks discard the pending
+   * assistant state. Streaming adapters override this to pair any tool_use
+   * frames that are already on the wire before resetting.
+   */
+  restartAttempt(
+    preserveText: boolean,
+    discardedToolCalls: ToolCallRequestInfo[],
+  ): void {
+    if (preserveText) {
+      const discardedIds = new Set(
+        discardedToolCalls.map((request) => request.callId),
+      );
+      if (discardedIds.size > 0) {
+        const state = this.mainAgentMessageState;
+        const retainedBlocks: ContentBlock[] = [];
+        const retainedOpenBlocks = new Set<number>();
+        for (const [index, block] of state.blocks.entries()) {
+          if (block.type === 'tool_use' && discardedIds.has(block.id)) {
+            continue;
+          }
+          const retainedIndex = retainedBlocks.length;
+          retainedBlocks.push(block);
+          if (state.openBlocks.has(index)) {
+            retainedOpenBlocks.add(retainedIndex);
+          }
+        }
+        state.blocks = retainedBlocks;
+        state.openBlocks = retainedOpenBlocks;
+        state.currentBlockType = retainedBlocks.at(-1)?.type ?? null;
+        state.messageStarted = retainedBlocks.length > 0;
+      }
+      return;
+    }
+    this.startAssistantMessageInternal(this.mainAgentMessageState);
+  }
+
+  protected emitDiscardedAttemptToolResults(
+    discardedToolCalls: ToolCallRequestInfo[],
+  ): void {
+    const message =
+      'Skipped because the provider attempt was retried before execution.';
+    for (const request of discardedToolCalls) {
+      this.emitToolResult(
+        request,
+        createNotStartedToolErrorResponse(request, message),
+      );
+    }
+  }
+
+  /**
+   * Processes an LLM stream event.
    * This is a shared implementation used by both streaming and non-streaming adapters.
    *
-   * @param event - Stream event from Gemini API
+   * @param event - LLM stream event
    */
-  processEvent(event: ServerGeminiStreamEvent): void {
+  processEvent(event: ServerLlmStreamEvent): void {
     const state = this.mainAgentMessageState;
     if (state.finalized) {
       return;
     }
 
     switch (event.type) {
-      case GeminiEventType.Content:
+      case LlmEventType.Content:
         this.appendText(state, event.value, null);
         break;
-      case GeminiEventType.Citation:
+      case LlmEventType.Citation:
         if (typeof event.value === 'string') {
           this.appendText(state, `\n${event.value}`, null);
         }
         break;
-      case GeminiEventType.Thought:
+      case LlmEventType.Thought:
         this.appendThinking(
           state,
           event.value.subject,
@@ -610,16 +695,16 @@ export abstract class BaseJsonOutputAdapter {
           null,
         );
         break;
-      case GeminiEventType.ToolCallRequest:
+      case LlmEventType.ToolCallRequest:
         this.appendToolUse(state, event.value, null);
         break;
-      case GeminiEventType.Finished:
+      case LlmEventType.Finished:
         if (event.value?.usageMetadata) {
           state.usage = this.createUsage(event.value.usageMetadata);
         }
         this.finalizePendingBlocks(state, null);
         break;
-      case GeminiEventType.Error: {
+      case LlmEventType.Error: {
         // Format the error message using parseAndFormatApiError for consistency
         // with interactive mode error display
         const errorText = parseAndFormatApiError(
@@ -629,6 +714,32 @@ export abstract class BaseJsonOutputAdapter {
         this.appendText(state, errorText, null);
         break;
       }
+      case LlmEventType.ChatCompressed:
+        if (
+          event.value?.triggerReason === 'repetitive_tool_calls' ||
+          event.value?.triggerReason === 'stalled_tool_calls'
+        ) {
+          this.emitSystemMessage('chat_compressed', {
+            triggerReason: event.value.triggerReason,
+            originalTokenCount: event.value.originalTokenCount,
+            newTokenCount: event.value.newTokenCount,
+            originalTokenCountIsEstimated:
+              event.value.originalTokenCountIsEstimated,
+            newTokenCountIsEstimated: event.value.newTokenCountIsEstimated,
+          });
+        }
+        break;
+      case LlmEventType.ModelFallback:
+        // Surface model fallback transitions so non-interactive consumers
+        // (CI pipelines, SDK clients) can observe capacity-driven model
+        // switches without parsing assistant content.
+        this.emitSystemMessage('model_fallback', {
+          fromModel: event.fromModel,
+          toModel: event.toModel,
+          statusCode: event.statusCode,
+          fallbackIndex: event.fallbackIndex,
+        });
+        break;
       default:
         break;
     }
@@ -1027,8 +1138,10 @@ export abstract class BaseJsonOutputAdapter {
       is_error: hasError,
     };
     const content = toolResultContent(response);
+    let projectedContent: string | undefined;
     if (content !== undefined) {
-      block.content = content;
+      projectedContent = projectHeadlessToolResultContent(content);
+      block.content = projectedContent;
     }
 
     const message: CLIUserMessage = {
@@ -1041,6 +1154,19 @@ export abstract class BaseJsonOutputAdapter {
         content: [block],
       },
     };
+    if (content !== undefined && projectedContent !== undefined) {
+      observeHeadlessToolResultProjection(
+        message,
+        content,
+        projectedContent,
+        request.callId,
+        response.boundaryArtifact ??
+          toolResultBoundaryArtifact(
+            response.persistedOutputFiles,
+            response.artifacts,
+          ),
+      );
+    }
     this.emitMessageImpl(message);
   }
 
@@ -1062,16 +1188,78 @@ export abstract class BaseJsonOutputAdapter {
   }
 
   /**
+   * Emits a `can_use_tool` permission control_request so an external consumer
+   * can approve or deny the tool call. Pairs with {@link emitControlResponse}.
+   */
+  emitPermissionRequest(
+    requestId: string,
+    toolName: string,
+    toolUseId: string,
+    input: unknown,
+    blockedPath: string | null = null,
+    permissionSuggestions: PermissionSuggestion[] | null = null,
+  ): void {
+    const message: ControlMessage = {
+      type: 'control_request',
+      request_id: requestId,
+      request: {
+        subtype: 'can_use_tool',
+        tool_name: toolName,
+        tool_use_id: toolUseId,
+        input,
+        permission_suggestions: permissionSuggestions,
+        blocked_path: blockedPath,
+      },
+    };
+    this.emitControlMessageImpl(message);
+  }
+
+  /**
+   * Emits a control_response carrying a permission approval result.
+   * Used both to mirror TUI-native resolutions back to external consumers
+   * and to acknowledge externally-supplied confirmation_responses.
+   */
+  emitControlResponse(requestId: string, allowed: boolean): void {
+    const message: ControlMessage = {
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: requestId,
+        response: { allowed },
+      },
+    };
+    this.emitControlMessageImpl(message);
+  }
+
+  /**
+   * Emits a control_response with subtype `error`. Used to reject an
+   * external confirmation_response that cannot be honored (unknown
+   * request_id, tool call already resolved, etc.) so the consumer can
+   * surface or retry, instead of waiting forever for an implicit ack.
+   */
+  emitControlError(requestId: string, errorMessage: string): void {
+    const message: ControlMessage = {
+      type: 'control_response',
+      response: {
+        subtype: 'error',
+        request_id: requestId,
+        error: errorMessage,
+      },
+    };
+    this.emitControlMessageImpl(message);
+  }
+
+  /**
    * Emits a tool progress stream event.
    * Default implementation is a no-op. StreamJsonOutputAdapter overrides this
    * to emit stream events when includePartialMessages is enabled.
    *
    * @param _request - Tool call request info
-   * @param _progress - Structured MCP progress data
+   * @param _progress - Structured MCP progress data or shell liveness heartbeat
    */
   emitToolProgress(
     _request: ToolCallRequestInfo,
-    _progress: McpToolProgressData,
+    _progress: McpToolProgressData | ShellProgressData,
   ): void {
     // No-op in base class. Only StreamJsonOutputAdapter emits tool progress
     // as stream events when includePartialMessages is enabled.
@@ -1098,6 +1286,9 @@ export abstract class BaseJsonOutputAdapter {
 
     const baseUuid = randomUUID();
     const baseSessionId = this.getSessionId();
+    const terminal = options.terminalReason
+      ? { terminal_reason: options.terminalReason }
+      : {};
 
     if (options.isError) {
       const errorMessage = options.errorMessage ?? 'Unknown error';
@@ -1109,6 +1300,7 @@ export abstract class BaseJsonOutputAdapter {
         uuid: baseUuid,
         session_id: baseSessionId,
         is_error: true,
+        ...terminal,
         duration_ms: options.durationMs,
         duration_api_ms: options.apiDurationMs,
         num_turns: options.numTurns,
@@ -1117,23 +1309,48 @@ export abstract class BaseJsonOutputAdapter {
         error: { message: errorMessage },
       };
     } else {
-      const success: CLIResultMessageSuccess & { stats?: SessionMetrics } = {
+      // Track presence by property existence — `runNonInteractive` may
+      // legitimately pass `structuredResult: undefined` (e.g. the model
+      // called structured_output with no args under an empty schema).
+      // A `!== undefined` sentinel would silently fall back to the
+      // free-text `resultText` path and drop the `structured_result`
+      // field, breaking the structured-output contract.
+      //
+      // Normalize an `undefined` submission to `null` so both
+      // `JSON.stringify` (for `result`) and the top-level
+      // `structured_result` field render as a JSON-safe `null` instead
+      // of being silently omitted.
+      const hasStructured = 'structuredResult' in options;
+      const normalizedStructured = hasStructured
+        ? (options.structuredResult ?? null)
+        : undefined;
+      const finalResult = hasStructured
+        ? JSON.stringify(normalizedStructured)
+        : resultText;
+      const success: CLIResultMessageSuccess & {
+        stats?: SessionMetrics;
+        structured_result?: unknown;
+      } = {
         type: 'result',
         subtype:
           (options.subtype as CLIResultMessageSuccess['subtype']) ?? 'success',
         uuid: baseUuid,
         session_id: baseSessionId,
         is_error: false,
+        ...terminal,
         duration_ms: options.durationMs,
         duration_api_ms: options.apiDurationMs,
         num_turns: options.numTurns,
-        result: resultText,
+        result: finalResult,
         usage,
         permission_denials: [...this.permissionDenials],
       };
 
       if (options.stats) {
         success.stats = options.stats;
+      }
+      if (hasStructured) {
+        success.structured_result = normalizedStructured;
       }
 
       return success;
@@ -1285,23 +1502,63 @@ function checkResponsePartsForError(
  * @param response - Tool call response
  * @returns String content or undefined
  */
+function mcpAppFallbackText(display: unknown): string | undefined {
+  if (
+    !display ||
+    typeof display !== 'object' ||
+    !('type' in display) ||
+    display.type !== 'mcp_app' ||
+    !('fallbackText' in display) ||
+    typeof display.fallbackText !== 'string'
+  ) {
+    return undefined;
+  }
+  const text = display.fallbackText.trim();
+  return text.length > 0 ? display.fallbackText : undefined;
+}
+
 export function toolResultContent(
   response: ToolCallResponseInfo,
 ): string | undefined {
-  if (response.error) {
-    return response.error.message;
+  if (response.visionBridgeNotice) {
+    const content = toolResultContent({
+      ...response,
+      visionBridgeNotice: undefined,
+    });
+    return content
+      ? `${response.visionBridgeNotice}\n${content}`
+      : response.visionBridgeNotice;
   }
-  // Check for errors in responseParts (e.g., cancelled responses)
+  if (isVisionBridgeNoticeDisplay(response.resultDisplay)) {
+    const notice = formatVisionBridgeNoticeDisplay(response.resultDisplay);
+    if (response.error) {
+      return `${notice}\n${response.error.message}`;
+    }
+    const responsePartsError = checkResponsePartsForError(
+      response.responseParts,
+    );
+    if (responsePartsError) {
+      return `${notice}\n${responsePartsError}`;
+    }
+    if (response.responseParts && response.responseParts.length > 0) {
+      return `${notice}\n${functionResponsePartsToString(response.responseParts)}`;
+    }
+    return notice;
+  }
+  // Prefer model-facing detail over the short operational error summary.
   const responsePartsError = checkResponsePartsForError(response.responseParts);
   if (responsePartsError) {
     return responsePartsError;
   }
-  if (
-    typeof response.resultDisplay === 'string' &&
-    response.resultDisplay.trim().length > 0
-  ) {
-    return response.resultDisplay;
+  if (response.error) {
+    return response.error.message;
   }
+  const mcpAppFallback = mcpAppFallbackText(response.resultDisplay);
+  if (mcpAppFallback) {
+    return mcpAppFallback;
+  }
+  const displayText = shellResultText(response.resultDisplay);
+  if (displayText?.trim()) return displayText;
   if (response.responseParts && response.responseParts.length > 0) {
     // Always use functionResponsePartsToString to properly handle
     // functionResponse parts that contain output content

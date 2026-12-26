@@ -7,7 +7,11 @@
 import type { GitIgnoreFilter } from '../utils/gitIgnoreParser.js';
 import type { QwenIgnoreFilter } from '../utils/qwenIgnoreParser.js';
 import { GitIgnoreParser } from '../utils/gitIgnoreParser.js';
-import { QwenIgnoreParser } from '../utils/qwenIgnoreParser.js';
+import {
+  formatQwenIgnoreFileNames,
+  getQwenIgnoreFileNames,
+  QwenIgnoreParser,
+} from '../utils/qwenIgnoreParser.js';
 import { isGitRepository } from '../utils/gitUtils.js';
 import * as path from 'node:path';
 
@@ -27,16 +31,22 @@ export class FileDiscoveryService {
   private qwenIgnoreFilter: QwenIgnoreFilter | null = null;
   private projectRoot: string;
 
-  constructor(projectRoot: string) {
+  constructor(
+    projectRoot: string,
+    private readonly customIgnoreFiles?: string[],
+  ) {
     this.projectRoot = path.resolve(projectRoot);
     if (isGitRepository(this.projectRoot)) {
       this.gitIgnoreFilter = new GitIgnoreParser(this.projectRoot);
     }
-    this.qwenIgnoreFilter = new QwenIgnoreParser(this.projectRoot);
+    this.qwenIgnoreFilter = new QwenIgnoreParser(
+      this.projectRoot,
+      customIgnoreFiles,
+    );
   }
 
   /**
-   * Filters a list of file paths based on git ignore rules
+   * Filters a list of file paths based on git and AI ignore rules.
    */
   filterFiles(
     filePaths: string[],
@@ -103,7 +113,7 @@ export class FileDiscoveryService {
   }
 
   /**
-   * Checks if a single file should be qwen-ignored
+   * Checks if a single file should be ignored by Qwen/agent ignore files.
    */
   shouldQwenIgnoreFile(filePath: string): boolean {
     if (this.qwenIgnoreFilter) {
@@ -113,7 +123,13 @@ export class FileDiscoveryService {
   }
 
   /**
-   * Unified method to check if a file should be ignored based on filtering options
+   * Unified method to check if a file should be ignored based on filtering options.
+   *
+   * Convention: append a trailing `/` to `filePath` to signal that the path
+   * refers to a directory. This allows directory-only ignore patterns (e.g.
+   * `node_modules/`) to match correctly during traversal pruning. Both the
+   * GitIgnoreParser and QwenIgnoreParser preserve the trailing slash through
+   * their internal path normalization.
    */
   shouldIgnoreFile(
     filePath: string,
@@ -134,9 +150,37 @@ export class FileDiscoveryService {
   }
 
   /**
-   * Returns loaded patterns from .qwenignore
+   * Returns the resolved project root this discovery service is bound to.
+   */
+  getProjectRoot(): string {
+    return this.projectRoot;
+  }
+
+  /**
+   * Returns the root-level Qwen/agent ignore file paths configured on this
+   * service (whether or not each file currently exists on disk).
+   */
+  getQwenIgnoreFilePaths(): string[] {
+    return getQwenIgnoreFileNames(this.customIgnoreFiles).map((name) =>
+      path.join(this.projectRoot, name),
+    );
+  }
+
+  /**
+   * Returns loaded patterns from Qwen/agent ignore files.
    */
   getQwenIgnorePatterns(): string[] {
     return this.qwenIgnoreFilter?.getPatterns() ?? [];
+  }
+
+  getQwenIgnoreFileDisplayForPath(filePath: string): string {
+    return (
+      this.qwenIgnoreFilter?.getIgnoreFileNameForPath(filePath) ??
+      this.getQwenIgnoreFileNamesDisplay()
+    );
+  }
+
+  getQwenIgnoreFileNamesDisplay(): string {
+    return formatQwenIgnoreFileNames(this.customIgnoreFiles);
   }
 }

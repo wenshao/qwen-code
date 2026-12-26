@@ -7,7 +7,7 @@
 
 Agent Arena lets you pit multiple AI models against each other on the same task. Each model runs as a fully independent agent in its own isolated Git worktree, so file operations never interfere. When all agents finish, you compare results and select a winner to merge back into your main workspace.
 
-Unlike [subagents](/users/features/sub-agents), which delegate focused subtasks within a single session, Arena agents are complete, top-level agent instances — each with its own model, context window, and full tool access.
+Unlike [subagents](./sub-agents.md), which delegate focused subtasks within a single session, Arena agents are complete, top-level agent instances — each with its own model, context window, and full tool access.
 
 This page covers:
 
@@ -37,6 +37,8 @@ Use the `/arena` slash command to launch a session. Specify the models you want 
 ```
 
 If you omit `--models`, an interactive model selection dialog appears, letting you pick from your configured providers.
+
+Unavailable models remain unchecked and cannot be selected. Choose at least two available models before confirming the dialog.
 
 ### What happens when you start
 
@@ -90,8 +92,9 @@ When all agents complete, the Arena enters the result comparison phase. You'll s
 
 - **Status summary**: Which agents succeeded, failed, or were cancelled
 - **Execution metrics**: Duration, rounds of reasoning, token usage, and tool call counts for each agent
+- **Arena comparison summary**: Files changed in common vs. by one agent only, line-change counts, token efficiency, and a high-level approach summary generated from each agent's diff, metrics, and conversation history
 
-A selection dialog presents the successful agents. Choose one to apply its changes to your main workspace, or discard all results.
+A selection dialog presents the successful agents. Choose one to apply its changes to your main workspace, or discard all results. Press `p` to toggle a quick preview for the highlighted agent, or `d` to toggle that agent's detailed diff before selecting a winner.
 
 ### What happens when you select a winner
 
@@ -99,27 +102,21 @@ A selection dialog presents the successful agents. Choose one to apply its chang
 2. The diff is applied to your main working directory
 3. All worktrees and temporary branches are cleaned up automatically
 
-If you want to inspect results before deciding, each agent's full conversation history is available via the tab bar while the selection dialog is active.
+If you want to inspect the complete reasoning path before deciding, each agent's full conversation history is still available via the tab bar while the selection dialog is active.
 
 ## Configuration
 
-Arena behavior can be customized in [settings.json](/users/configuration/settings):
+Arena settings are nested under `agents.arena` in
+[settings.json](../configuration/settings.md). The schema accepts
+`maxRoundsPerAgent` and `timeoutSeconds`, but the CLI currently drops both
+values when building the configuration used by `/arena`. Setting either field
+therefore does not limit `/arena` runs.
 
-```json
-{
-  "arena": {
-    "worktreeBaseDir": "~/.qwen/arena",
-    "maxRoundsPerAgent": 50,
-    "timeoutSeconds": 600
-  }
-}
-```
-
-| Setting                   | Description                        | Default         |
-| :------------------------ | :--------------------------------- | :-------------- |
-| `arena.worktreeBaseDir`   | Base directory for arena worktrees | `~/.qwen/arena` |
-| `arena.maxRoundsPerAgent` | Maximum reasoning rounds per agent | `50`            |
-| `arena.timeoutSeconds`    | Timeout for each agent in seconds  | `600`           |
+| Setting                          | Description                                                                                          | Default                         |
+| :------------------------------- | :--------------------------------------------------------------------------------------------------- | :------------------------------ |
+| `agents.arena.worktreeBaseDir`   | Custom base directory for Arena worktrees. Use an absolute path; `~` is not expanded.                | The Qwen home `arena` directory |
+| `agents.arena.maxRoundsPerAgent` | Accepted by the schema, but currently not forwarded to `/arena`; setting it has no effect on the run | Unset                           |
+| `agents.arena.timeoutSeconds`    | Accepted by the schema, but currently not forwarded to `/arena`; setting it has no effect on the run | Unset                           |
 
 ## Best practices
 
@@ -167,7 +164,8 @@ For routine changes like renaming a variable or updating a config file, a single
 
 - Verify that each model in `--models` is properly configured with valid API credentials
 - Check that your working directory is a Git repository (worktrees require Git)
-- Ensure you have write access to the worktree base directory (`~/.qwen/arena/` by default)
+- Ensure you have write access to the `arena` directory under the Qwen home
+  directory (the default worktree base directory)
 
 ### Worktree creation fails
 
@@ -177,9 +175,9 @@ For routine changes like renaming a variable or updating a config file, a single
 
 ### Agent takes too long
 
-- Increase the timeout: set `arena.timeoutSeconds` in settings
 - Reduce task complexity — Arena tasks should be focused and well-defined
-- Lower `arena.maxRoundsPerAgent` if agents are spending too many rounds
+- Use fewer agents or models with lower latency
+- Stop the Arena run manually if an agent is taking too long
 
 ### Applying winner fails
 
@@ -199,14 +197,14 @@ Agent Arena is experimental. Current limitations:
 
 ## Comparison with other multi-agent modes
 
-Agent Arena is one of several planned multi-agent modes in Qwen Code. **Agent Team** and **Agent Swarm** are not yet implemented — the table below describes their intended design for reference.
+Agent Arena and the experimental Agent Team runtime serve different multi-agent workflows. Agent Swarm remains a planned mode.
 
-|                   | **Agent Arena**                                        | **Agent Team** (planned)                           | **Agent Swarm** (planned)                                |
+|                   | **Agent Arena**                                        | **Agent Team**                                     | **Agent Swarm** (planned)                                |
 | :---------------- | :----------------------------------------------------- | :------------------------------------------------- | :------------------------------------------------------- |
 | **Goal**          | Competitive: Find the best solution to the _same_ task | Collaborative: Tackle _different_ aspects together | Batch parallel: Dynamically spawn workers for bulk tasks |
 | **Agents**        | Pre-configured models compete independently            | Teammates collaborate with assigned roles          | Workers spawned on-the-fly, destroyed on completion      |
 | **Communication** | No inter-agent communication                           | Direct peer-to-peer messaging                      | One-way: results aggregated by parent                    |
-| **Isolation**     | Full: separate Git worktrees                           | Independent sessions with shared task list         | Lightweight ephemeral context per worker                 |
+| **Isolation**     | Full: separate Git worktrees                           | In-process teammates with a shared task list       | Lightweight ephemeral context per worker                 |
 | **Output**        | One selected solution applied to workspace             | Synthesized results from multiple perspectives     | Aggregated results from parallel processing              |
 | **Best for**      | Benchmarking, choosing between model approaches        | Research, complex collaboration, cross-layer work  | Batch operations, data processing, map-reduce tasks      |
 
@@ -214,5 +212,6 @@ Agent Arena is one of several planned multi-agent modes in Qwen Code. **Agent Te
 
 Explore related approaches for parallel and delegated work:
 
-- **Lightweight delegation**: [Subagents](/users/features/sub-agents) handle focused subtasks within your session — better when you don't need model comparison
+- **Lightweight delegation**: [Subagents](./sub-agents.md) handle focused subtasks within your session — better when you don't need model comparison
+- **Collaborative execution**: [Multi-Agent Coordination](./multi-agent-coordination.md) uses Agent Team for shared tasks and teammate messaging
 - **Manual parallel sessions**: Run multiple Qwen Code sessions yourself in separate terminals with [Git worktrees](https://git-scm.com/docs/git-worktree) for full manual control

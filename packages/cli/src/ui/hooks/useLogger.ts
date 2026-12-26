@@ -5,19 +5,25 @@
  */
 
 import { useState, useEffect } from 'react';
-import type { Storage } from '@qwen-code/qwen-code-core';
-import { Logger } from '@qwen-code/qwen-code-core';
+import type { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
+import { Logger } from '@qwen-code/qwen-code-core/core/logger.js';
 
 /**
  * Hook to manage the logger instance.
  */
 export const useLogger = (storage: Storage, sessionId: string) => {
-  const [logger, setLogger] = useState<Logger | null>(null);
+  const [ready, setReady] = useState<{
+    logger: Logger;
+    sessionId: string;
+    storage: Storage;
+  } | null>(null);
 
   useEffect(() => {
     if (!sessionId) {
       return;
     }
+
+    let cancelled = false;
 
     const newLogger = new Logger(sessionId, storage);
     /**
@@ -28,10 +34,18 @@ export const useLogger = (storage: Storage, sessionId: string) => {
     newLogger
       .initialize()
       .then(() => {
-        setLogger(newLogger);
+        if (!cancelled) {
+          setReady({ logger: newLogger, sessionId, storage });
+        }
       })
       .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
   }, [storage, sessionId]);
 
-  return logger;
+  return ready?.sessionId === sessionId && ready.storage === storage
+    ? ready.logger
+    : null;
 };

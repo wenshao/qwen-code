@@ -4,58 +4,113 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
-import { ModelRegistry, QWEN_OAUTH_MODELS } from './modelRegistry.js';
+import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
+import {
+  ModelRegistry,
+  QWEN_OAUTH_MODELS,
+  modelRegistryKey,
+  resolveProviderProtocol,
+} from './modelRegistry.js';
 import { AuthType } from '../core/contentGenerator.js';
-import type { ModelProvidersConfig } from './types.js';
+import {
+  QWEN_SUBSCRIPTION_BASE_URL,
+  QWEN_SUBSCRIPTION_MODEL,
+} from '../qwen/oauth-config.js';
+import type {
+  ModelConfig,
+  ModelProvidersConfig,
+  ProviderProtocolConfig,
+} from './types.js';
+
+const debugLoggerWarnSpy = vi.hoisted(() => vi.fn());
+
+vi.mock('../utils/debugLogger.js', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../utils/debugLogger.js')>();
+  return {
+    ...actual,
+    createDebugLogger: () => ({
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: debugLoggerWarnSpy,
+      error: vi.fn(),
+      isEnabled: () => false,
+    }),
+  };
+});
+
+beforeEach(() => {
+  debugLoggerWarnSpy.mockClear();
+});
+
+const OPENAI_URL = 'https://api.openai.com/v1';
+const PROXY_URL = 'https://proxy.example.com/v1';
+
+/** The `{ openai: [...] }` provider map most cases build. */
+const openaiOnly = (...models: ModelConfig[]) => ({ openai: models });
+const openaiRegistry = (...models: ModelConfig[]) =>
+  new ModelRegistry(openaiOnly(...models));
+const openaiListed = (...models: ModelConfig[]) =>
+  openaiRegistry(...models).getModelsForAuthType(AuthType.USE_OPENAI);
+
+/** `{ id: 'gpt-4-turbo', name: 'GPT-4 Turbo', ...fields }`. */
+const gpt4Turbo = (fields: Partial<ModelConfig>): ModelConfig => ({
+  id: 'gpt-4-turbo',
+  name: 'GPT-4 Turbo',
+  ...fields,
+});
+/** A `gpt-4` entry: `{ id: 'gpt-4', name, baseUrl }`. */
+const gpt4Entry = (fields: { name: string; baseUrl: string }): ModelConfig => ({
+  id: 'gpt-4',
+  ...fields,
+});
+/** Two `gpt-4` entries told apart only by baseUrl. */
+const directAndProxy = () => [
+  gpt4Entry({ name: 'GPT-4 Direct', baseUrl: OPENAI_URL }),
+  gpt4Entry({ name: 'GPT-4 Proxy', baseUrl: PROXY_URL }),
+];
+
+const openaiName = (registry: ModelRegistry, id: string, baseUrl?: string) =>
+  registry.getModel(AuthType.USE_OPENAI, id, baseUrl)?.name;
+const idsOf = (registry: ModelRegistry, authType: AuthType) =>
+  registry.getModelsForAuthType(authType).map((m) => m.id);
+const expectHardCodedQwenCount = (registry: ModelRegistry) =>
+  expect(registry.getModelsForAuthType(AuthType.QWEN_OAUTH).length).toBe(
+    QWEN_OAUTH_MODELS.length,
+  );
 
 describe('ModelRegistry', () => {
   describe('initialization', () => {
     it('should always include hard-coded qwen-oauth models', () => {
-      const registry = new ModelRegistry();
-
-      const qwenModels = registry.getModelsForAuthType(AuthType.QWEN_OAUTH);
-      expect(qwenModels.length).toBe(QWEN_OAUTH_MODELS.length);
-      expect(qwenModels[0].id).toBe('coder-model');
+      const qwenIds = idsOf(new ModelRegistry(), AuthType.QWEN_OAUTH);
+      expect(qwenIds.length).toBe(QWEN_OAUTH_MODELS.length);
+      expect(qwenIds[0]).toBe('coder-model');
     });
 
     it('should initialize with empty config', () => {
       const registry = new ModelRegistry();
-      expect(registry.getModelsForAuthType(AuthType.QWEN_OAUTH).length).toBe(
-        QWEN_OAUTH_MODELS.length,
-      );
+      expectHardCodedQwenCount(registry);
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(0);
     });
 
     it('should initialize with custom models config', () => {
-      const modelProvidersConfig: ModelProvidersConfig = {
-        openai: [
-          {
-            id: 'gpt-4-turbo',
-            name: 'GPT-4 Turbo',
-            baseUrl: 'https://api.openai.com/v1',
-          },
-        ],
-      };
-
-      const registry = new ModelRegistry(modelProvidersConfig);
-
-      const openaiModels = registry.getModelsForAuthType(AuthType.USE_OPENAI);
+      const openaiModels = openaiListed(gpt4Turbo({ baseUrl: OPENAI_URL }));
       expect(openaiModels.length).toBe(1);
       expect(openaiModels[0].id).toBe('gpt-4-turbo');
     });
 
     it('should ignore qwen-oauth models in config (hard-coded)', () => {
-      const modelProvidersConfig: ModelProvidersConfig = {
+      const registry = new ModelRegistry({
         'qwen-oauth': [
           {
             id: 'custom-qwen',
             name: 'Custom Qwen',
           },
         ],
-      };
-
-      const registry = new ModelRegistry(modelProvidersConfig);
+      });
 
       // Should still use hard-coded qwen-oauth models
       const qwenModels = registry.getModelsForAuthType(AuthType.QWEN_OAUTH);
@@ -68,28 +123,22 @@ describe('ModelRegistry', () => {
     let registry: ModelRegistry;
 
     beforeEach(() => {
-      const modelProvidersConfig: ModelProvidersConfig = {
-        openai: [
-          {
-            id: 'gpt-4-turbo',
-            name: 'GPT-4 Turbo',
-            description: 'Most capable GPT-4',
-            baseUrl: 'https://api.openai.com/v1',
-            capabilities: { vision: true },
-          },
-          {
-            id: 'gpt-3.5-turbo',
-            name: 'GPT-3.5 Turbo',
-            capabilities: { vision: false },
-          },
-        ],
-      };
-      registry = new ModelRegistry(modelProvidersConfig);
+      registry = openaiRegistry(
+        gpt4Turbo({
+          description: 'Most capable GPT-4',
+          baseUrl: OPENAI_URL,
+          capabilities: { vision: true },
+        }),
+        {
+          id: 'gpt-3.5-turbo',
+          name: 'GPT-3.5 Turbo',
+          capabilities: { vision: false },
+        },
+      );
     });
 
     it('should return models for existing authType', () => {
-      const models = registry.getModelsForAuthType(AuthType.USE_OPENAI);
-      expect(models.length).toBe(2);
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(2);
     });
 
     it('should return empty array for non-existent authType', () => {
@@ -106,6 +155,10 @@ describe('ModelRegistry', () => {
       expect(gpt4?.description).toBe('Most capable GPT-4');
       expect(gpt4?.isVision).toBe(true);
       expect(gpt4?.authType).toBe(AuthType.USE_OPENAI);
+      expect(gpt4?.registryBaseUrl).toBe(OPENAI_URL);
+      expect(
+        models.find((m) => m.id === 'gpt-3.5-turbo')?.registryBaseUrl,
+      ).toBeUndefined();
     });
   });
 
@@ -113,22 +166,18 @@ describe('ModelRegistry', () => {
     let registry: ModelRegistry;
 
     beforeEach(() => {
-      const modelProvidersConfig: ModelProvidersConfig = {
-        openai: [
-          {
-            id: 'gpt-4-turbo',
-            name: 'GPT-4 Turbo',
-            baseUrl: 'https://api.openai.com/v1',
-            generationConfig: {
-              samplingParams: {
-                temperature: 0.8,
-                max_tokens: 4096,
-              },
+      registry = openaiRegistry(
+        gpt4Turbo({
+          baseUrl: OPENAI_URL,
+          generationConfig: {
+            streamIdleTimeoutMs: 600000,
+            samplingParams: {
+              temperature: 0.8,
+              max_tokens: 4096,
             },
           },
-        ],
-      };
-      registry = new ModelRegistry(modelProvidersConfig);
+        }),
+      );
     });
 
     it('should return resolved model config', () => {
@@ -138,7 +187,7 @@ describe('ModelRegistry', () => {
       expect(model?.id).toBe('gpt-4-turbo');
       expect(model?.name).toBe('GPT-4 Turbo');
       expect(model?.authType).toBe(AuthType.USE_OPENAI);
-      expect(model?.baseUrl).toBe('https://api.openai.com/v1');
+      expect(model?.baseUrl).toBe(OPENAI_URL);
     });
 
     it('should preserve generationConfig without applying defaults', () => {
@@ -146,6 +195,7 @@ describe('ModelRegistry', () => {
 
       expect(model?.generationConfig.samplingParams?.temperature).toBe(0.8);
       expect(model?.generationConfig.samplingParams?.max_tokens).toBe(4096);
+      expect(model?.generationConfig.streamIdleTimeoutMs).toBe(600000);
       // No defaults are applied - only the configured values are present
       expect(model?.generationConfig.samplingParams?.top_p).toBeUndefined();
       expect(model?.generationConfig.timeout).toBeUndefined();
@@ -160,15 +210,154 @@ describe('ModelRegistry', () => {
       const model = registry.getModel(AuthType.USE_VERTEX_AI, 'some-model');
       expect(model).toBeUndefined();
     });
+
+    it('matches a plain registry key by its resolved default baseUrl', () => {
+      const id = 'default-endpoint-model';
+      const registry = openaiRegistry({ id });
+      const get = (baseUrl?: string) =>
+        registry.getModel(AuthType.USE_OPENAI, id, baseUrl);
+      const unkeyed = get();
+
+      expect(unkeyed?.baseUrl).toBeTruthy();
+      expect(get(unkeyed?.baseUrl)).toBe(unkeyed);
+      expect(get('https://wrong.example.com')).toBeUndefined();
+    });
+
+    // A null base URL asks only for the entry declared without one, unlike an
+    // omitted base URL, which takes any entry for the id.
+    it('takes only an entry declared without a base URL when given null', () => {
+      const scoped = openaiRegistry(...directAndProxy());
+      const plain = openaiRegistry({ id: 'gpt-4', name: 'GPT-4 Plain' });
+      const get = (registry: ModelRegistry, baseUrl?: string | null) =>
+        registry.getModel(AuthType.USE_OPENAI, 'gpt-4', baseUrl)?.name;
+
+      expect(get(scoped)).toBeDefined();
+      expect(get(scoped, null)).toBeUndefined();
+      expect(get(plain, null)).toBe('GPT-4 Plain');
+    });
+  });
+
+  describe('modalities auto-fill', () => {
+    // Sub-agents that read straight from the registry (e.g. via
+    // getResolvedModel) need the registry to populate modalities for them;
+    // otherwise they inherit the parent session's modalities and fail the
+    // image/pdf/video gates set on tools like ReadFile.
+    const modalitiesOf = (model: ModelConfig) =>
+      openaiRegistry(model).getModel(AuthType.USE_OPENAI, model.id)
+        ?.generationConfig.modalities;
+
+    it('populates modalities from the model name when not provided', () => {
+      const modalities = modalitiesOf(
+        gpt4Turbo({ baseUrl: OPENAI_URL, generationConfig: {} }),
+      );
+      expect(modalities).toEqual({ image: true });
+    });
+
+    it('preserves caller-provided modalities verbatim', () => {
+      const explicitModalities = { image: true, pdf: true };
+      const generationConfig = { modalities: explicitModalities };
+      const modalities = modalitiesOf(
+        gpt4Turbo({ baseUrl: OPENAI_URL, generationConfig }),
+      );
+      expect(modalities).toEqual(explicitModalities);
+    });
+
+    it('returns text-only ({}) for models with no multimodal default', () => {
+      const modalities = modalitiesOf({
+        id: 'qwen3-coder-plus',
+        name: 'Qwen3 Coder Plus',
+        baseUrl: 'https://example.invalid',
+        generationConfig: {},
+      });
+      expect(modalities).toEqual({});
+    });
+
+    it('populates MiniMax-M3 metadata when provider entries omit generationConfig', () => {
+      const registry = openaiRegistry({
+        id: 'MiniMax-M3',
+        name: '[MiniMax] MiniMax-M3',
+        baseUrl: 'https://api.minimaxi.com/v1',
+        envKey: 'MINIMAX_API_KEY',
+      });
+
+      const model = registry.getModel(AuthType.USE_OPENAI, 'MiniMax-M3');
+      expect(model?.generationConfig.modalities).toEqual({
+        image: true,
+        video: true,
+      });
+
+      const available = registry
+        .getModelsForAuthType(AuthType.USE_OPENAI)
+        .find((m) => m.id === 'MiniMax-M3');
+      expect(available?.contextWindowSize).toBe(1000000);
+      expect(available?.modalities).toEqual({
+        image: true,
+        video: true,
+      });
+    });
+
+    it('normalizes stale MiniMax-M3 provider modalities to image + video', () => {
+      const modalities = modalitiesOf({
+        id: 'MiniMax-M3',
+        name: '[MiniMax] MiniMax-M3',
+        baseUrl: 'https://api.minimaxi.com/v1',
+        envKey: 'MINIMAX_API_KEY',
+        generationConfig: {
+          modalities: { image: true },
+        },
+      });
+      expect(modalities).toEqual({
+        image: true,
+        video: true,
+      });
+    });
+
+    it('populates MiniMax-M4 metadata when provider entries omit generationConfig', () => {
+      const registry = openaiRegistry({
+        id: 'MiniMax-M4',
+        name: '[MiniMax] MiniMax-M4',
+        baseUrl: 'https://api.minimaxi.com/v1',
+        envKey: 'MINIMAX_API_KEY',
+      });
+
+      const model = registry.getModel(AuthType.USE_OPENAI, 'MiniMax-M4');
+      expect(model?.generationConfig.modalities).toEqual({
+        image: true,
+        video: true,
+      });
+
+      const available = registry
+        .getModelsForAuthType(AuthType.USE_OPENAI)
+        .find((m) => m.id === 'MiniMax-M4');
+      expect(available?.contextWindowSize).toBe(1000000);
+      expect(available?.modalities).toEqual({
+        image: true,
+        video: true,
+      });
+    });
+
+    it('normalizes stale MiniMax-M4 provider modalities to image + video', () => {
+      const modalities = modalitiesOf({
+        id: 'MiniMax-M4',
+        name: '[MiniMax] MiniMax-M4',
+        baseUrl: 'https://api.minimaxi.com/v1',
+        envKey: 'MINIMAX_API_KEY',
+        generationConfig: {
+          modalities: { image: true },
+        },
+      });
+      expect(modalities).toEqual({
+        image: true,
+        video: true,
+      });
+    });
   });
 
   describe('hasModel', () => {
     let registry: ModelRegistry;
 
     beforeEach(() => {
-      registry = new ModelRegistry({
-        openai: [{ id: 'gpt-4', name: 'GPT-4' }],
-      });
+      registry = openaiRegistry({ id: 'gpt-4', name: 'GPT-4' });
     });
 
     it('should return true for existing model', () => {
@@ -187,37 +376,40 @@ describe('ModelRegistry', () => {
   });
 
   describe('getDefaultModelForAuthType', () => {
+    it('does not use service-only entries when no conversation default exists', () => {
+      const registry = openaiRegistry(
+        { id: 'asr', voiceOnly: true },
+        { id: 'image', imageOnly: true },
+      );
+      expect(
+        registry.getDefaultModelForAuthType(AuthType.USE_OPENAI),
+      ).toBeUndefined();
+    });
+
     it('should return coder-model for qwen-oauth', () => {
-      const registry = new ModelRegistry();
-      const defaultModel = registry.getDefaultModelForAuthType(
+      const defaultModel = new ModelRegistry().getDefaultModelForAuthType(
         AuthType.QWEN_OAUTH,
       );
       expect(defaultModel?.id).toBe('coder-model');
     });
 
     it('should return first model for other authTypes', () => {
-      const registry = new ModelRegistry({
-        openai: [
-          { id: 'gpt-4', name: 'GPT-4' },
-          { id: 'gpt-3.5', name: 'GPT-3.5' },
-        ],
-      });
-
-      const defaultModel = registry.getDefaultModelForAuthType(
-        AuthType.USE_OPENAI,
+      const registry = openaiRegistry(
+        { id: 'gpt-4', name: 'GPT-4' },
+        { id: 'gpt-3.5', name: 'GPT-3.5' },
       );
-      expect(defaultModel?.id).toBe('gpt-4');
+
+      expect(registry.getDefaultModelForAuthType(AuthType.USE_OPENAI)?.id).toBe(
+        'gpt-4',
+      );
     });
   });
 
   describe('validation', () => {
     it('should throw error for model without id', () => {
-      expect(
-        () =>
-          new ModelRegistry({
-            openai: [{ id: '', name: 'No ID' }],
-          }),
-      ).toThrow('missing required field: id');
+      expect(() => openaiRegistry({ id: '', name: 'No ID' })).toThrow(
+        'missing required field: id',
+      );
     });
   });
 
@@ -229,23 +421,17 @@ describe('ModelRegistry', () => {
     });
 
     it('should apply default openai URL when not specified', () => {
-      const registry = new ModelRegistry({
-        openai: [{ id: 'gpt-4', name: 'GPT-4' }],
-      });
+      const registry = openaiRegistry({ id: 'gpt-4', name: 'GPT-4' });
 
       const model = registry.getModel(AuthType.USE_OPENAI, 'gpt-4');
       expect(model?.baseUrl).toBe('https://api.openai.com/v1');
     });
 
     it('should use custom baseUrl when specified', () => {
-      const registry = new ModelRegistry({
-        openai: [
-          {
-            id: 'deepseek',
-            name: 'DeepSeek',
-            baseUrl: 'https://api.deepseek.com/v1',
-          },
-        ],
+      const registry = openaiRegistry({
+        id: 'deepseek',
+        name: 'DeepSeek',
+        baseUrl: 'https://api.deepseek.com/v1',
       });
 
       const model = registry.getModel(AuthType.USE_OPENAI, 'deepseek');
@@ -279,8 +465,7 @@ describe('ModelRegistry', () => {
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
 
       // Invalid key should be skipped (no crash)
-      const openaiModels = registry.getModelsForAuthType(AuthType.USE_OPENAI);
-      expect(openaiModels.length).toBe(1);
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
     });
 
     it('should handle mixed valid and invalid keys', () => {
@@ -296,11 +481,8 @@ describe('ModelRegistry', () => {
       expect(registry.getModelsForAuthType(AuthType.USE_GEMINI).length).toBe(1);
 
       // Invalid keys should be skipped
-      const openaiModels = registry.getModelsForAuthType(AuthType.USE_OPENAI);
-      expect(openaiModels.length).toBe(1);
-
-      const geminiModels = registry.getModelsForAuthType(AuthType.USE_GEMINI);
-      expect(geminiModels.length).toBe(1);
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
+      expect(registry.getModelsForAuthType(AuthType.USE_GEMINI).length).toBe(1);
     });
 
     it('should work correctly with getModelsForAuthType after validation', () => {
@@ -321,17 +503,14 @@ describe('ModelRegistry', () => {
   });
 
   describe('duplicate model id handling', () => {
-    it('should skip duplicate model ids and use first registered config', () => {
-      const registry = new ModelRegistry({
-        openai: [
-          { id: 'gpt-4', name: 'GPT-4 First', description: 'First config' },
-          { id: 'gpt-4', name: 'GPT-4 Second', description: 'Second config' },
-          { id: 'gpt-3.5', name: 'GPT-3.5' },
-        ],
-      });
+    it('should skip duplicate model ids (same id, no baseUrl) and use first registered config', () => {
+      const registry = openaiRegistry(
+        { id: 'gpt-4', name: 'GPT-4 First', description: 'First config' },
+        { id: 'gpt-4', name: 'GPT-4 Second', description: 'Second config' },
+        { id: 'gpt-3.5', name: 'GPT-3.5' },
+      );
 
-      const models = registry.getModelsForAuthType(AuthType.USE_OPENAI);
-      expect(models.length).toBe(2);
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(2);
 
       const gpt4 = registry.getModel(AuthType.USE_OPENAI, 'gpt-4');
       expect(gpt4).toBeDefined();
@@ -339,29 +518,66 @@ describe('ModelRegistry', () => {
       expect(gpt4?.description).toBe('First config');
     });
 
+    it('should skip duplicate when both id and baseUrl match', () => {
+      const models = openaiListed(
+        gpt4Entry({ name: 'First', baseUrl: OPENAI_URL }),
+        gpt4Entry({ name: 'Second', baseUrl: OPENAI_URL }),
+      );
+      expect(models.length).toBe(1);
+      expect(models[0].label).toBe('First');
+    });
+
+    it('should allow same id with different baseUrls as distinct models', () => {
+      const models = openaiListed(...directAndProxy());
+      expect(models.length).toBe(2);
+      expect(models[0].label).toBe('GPT-4 Direct');
+      expect(models[1].label).toBe('GPT-4 Proxy');
+      expect(models.map((model) => model.registryBaseUrl)).toEqual([
+        OPENAI_URL,
+        PROXY_URL,
+      ]);
+    });
+
+    it('should retrieve model by id and baseUrl precisely', () => {
+      const registry = openaiRegistry(...directAndProxy());
+
+      expect(openaiName(registry, 'gpt-4', OPENAI_URL)).toBe('GPT-4 Direct');
+      expect(openaiName(registry, 'gpt-4', PROXY_URL)).toBe('GPT-4 Proxy');
+    });
+
+    it('should return first match when getModel is called without baseUrl', () => {
+      const registry = openaiRegistry(...directAndProxy());
+
+      const model = registry.getModel(AuthType.USE_OPENAI, 'gpt-4');
+      expect(model).toBeDefined();
+      expect(model?.name).toBe('GPT-4 Direct');
+    });
+
+    it('should handle hasModel with and without baseUrl', () => {
+      const registry = openaiRegistry(...directAndProxy());
+      const has = (baseUrl?: string) =>
+        registry.hasModel(AuthType.USE_OPENAI, 'gpt-4', baseUrl);
+
+      expect(has()).toBe(true);
+      expect(has(OPENAI_URL)).toBe(true);
+      expect(has(PROXY_URL)).toBe(true);
+      expect(has('https://unknown.example.com/v1')).toBe(false);
+    });
+
     it('should handle multiple duplicate ids in same authType', () => {
-      const registry = new ModelRegistry({
-        openai: [
-          { id: 'model-a', name: 'Model A First' },
-          { id: 'model-a', name: 'Model A Second' },
-          { id: 'model-b', name: 'Model B First' },
-          { id: 'model-b', name: 'Model B Second' },
-          { id: 'model-c', name: 'Model C' },
-        ],
-      });
+      const registry = openaiRegistry(
+        { id: 'model-a', name: 'Model A First' },
+        { id: 'model-a', name: 'Model A Second' },
+        { id: 'model-b', name: 'Model B First' },
+        { id: 'model-b', name: 'Model B Second' },
+        { id: 'model-c', name: 'Model C' },
+      );
 
-      const models = registry.getModelsForAuthType(AuthType.USE_OPENAI);
-      expect(models.length).toBe(3);
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(3);
 
-      expect(registry.getModel(AuthType.USE_OPENAI, 'model-a')?.name).toBe(
-        'Model A First',
-      );
-      expect(registry.getModel(AuthType.USE_OPENAI, 'model-b')?.name).toBe(
-        'Model B First',
-      );
-      expect(registry.getModel(AuthType.USE_OPENAI, 'model-c')?.name).toBe(
-        'Model C',
-      );
+      expect(openaiName(registry, 'model-a')).toBe('Model A First');
+      expect(openaiName(registry, 'model-b')).toBe('Model B First');
+      expect(openaiName(registry, 'model-c')).toBe('Model C');
     });
 
     it('should treat same id in different authTypes as different models', () => {
@@ -370,33 +586,22 @@ describe('ModelRegistry', () => {
         gemini: [{ id: 'shared-model', name: 'Gemini Shared' }],
       });
 
-      const openaiModel = registry.getModel(
-        AuthType.USE_OPENAI,
-        'shared-model',
+      expect(openaiName(registry, 'shared-model')).toBe('OpenAI Shared');
+      expect(registry.getModel(AuthType.USE_GEMINI, 'shared-model')?.name).toBe(
+        'Gemini Shared',
       );
-      const geminiModel = registry.getModel(
-        AuthType.USE_GEMINI,
-        'shared-model',
-      );
-
-      expect(openaiModel?.name).toBe('OpenAI Shared');
-      expect(geminiModel?.name).toBe('Gemini Shared');
     });
   });
 
   describe('reloadModels', () => {
     it('should reload models from new config', () => {
-      const registry = new ModelRegistry({
-        openai: [{ id: 'gpt-4', name: 'GPT-4' }],
-      });
+      const registry = openaiRegistry({ id: 'gpt-4', name: 'GPT-4' });
 
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
       expect(registry.getModel(AuthType.USE_OPENAI, 'gpt-4')).toBeDefined();
       expect(registry.getModel(AuthType.USE_OPENAI, 'gpt-3.5')).toBeUndefined();
 
-      registry.reloadModels({
-        openai: [{ id: 'gpt-3.5', name: 'GPT-3.5' }],
-      });
+      registry.reloadModels(openaiOnly({ id: 'gpt-3.5', name: 'GPT-3.5' }));
 
       // After reload, only new models should exist
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
@@ -405,22 +610,14 @@ describe('ModelRegistry', () => {
     });
 
     it('should preserve hard-coded qwen-oauth models after reload', () => {
-      const registry = new ModelRegistry({
-        openai: [{ id: 'gpt-4', name: 'GPT-4' }],
-      });
+      const registry = openaiRegistry({ id: 'gpt-4', name: 'GPT-4' });
 
-      expect(registry.getModelsForAuthType(AuthType.QWEN_OAUTH).length).toBe(
-        QWEN_OAUTH_MODELS.length,
-      );
+      expectHardCodedQwenCount(registry);
 
-      registry.reloadModels({
-        openai: [{ id: 'gpt-3.5', name: 'GPT-3.5' }],
-      });
+      registry.reloadModels(openaiOnly({ id: 'gpt-3.5', name: 'GPT-3.5' }));
 
       // qwen-oauth models should still exist
-      expect(registry.getModelsForAuthType(AuthType.QWEN_OAUTH).length).toBe(
-        QWEN_OAUTH_MODELS.length,
-      );
+      expectHardCodedQwenCount(registry);
       expect(
         registry.getModel(AuthType.QWEN_OAUTH, 'coder-model'),
       ).toBeDefined();
@@ -442,9 +639,7 @@ describe('ModelRegistry', () => {
       expect(registry.getModelsForAuthType(AuthType.USE_GEMINI).length).toBe(0);
 
       // qwen-oauth models should still exist
-      expect(registry.getModelsForAuthType(AuthType.QWEN_OAUTH).length).toBe(
-        QWEN_OAUTH_MODELS.length,
-      );
+      expectHardCodedQwenCount(registry);
     });
 
     it('should ignore qwen-oauth models in reload config', () => {
@@ -461,9 +656,7 @@ describe('ModelRegistry', () => {
     });
 
     it('should handle reload with multiple authTypes', () => {
-      const registry = new ModelRegistry({
-        openai: [{ id: 'gpt-4', name: 'GPT-4' }],
-      });
+      const registry = openaiRegistry({ id: 'gpt-4', name: 'GPT-4' });
 
       registry.reloadModels({
         openai: [
@@ -473,44 +666,111 @@ describe('ModelRegistry', () => {
         gemini: [{ id: 'gemini-pro', name: 'Gemini Pro' }],
       });
 
-      const openaiModels = registry.getModelsForAuthType(AuthType.USE_OPENAI);
-      expect(openaiModels.length).toBe(2);
-      expect(registry.getModel(AuthType.USE_OPENAI, 'gpt-4')?.name).toBe(
-        'GPT-4 Updated',
-      );
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(2);
+      expect(openaiName(registry, 'gpt-4')).toBe('GPT-4 Updated');
 
-      const geminiModels = registry.getModelsForAuthType(AuthType.USE_GEMINI);
-      expect(geminiModels.length).toBe(1);
+      expect(registry.getModelsForAuthType(AuthType.USE_GEMINI).length).toBe(1);
     });
 
     it('should skip invalid authType keys during reload', () => {
-      const registry = new ModelRegistry({
-        openai: [{ id: 'gpt-4', name: 'GPT-4' }],
-      });
+      const registry = openaiRegistry({ id: 'gpt-4', name: 'GPT-4' });
 
       registry.reloadModels({
         openai: [{ id: 'gpt-3.5', name: 'GPT-3.5' }],
         'invalid-key': [{ id: 'invalid-model', name: 'Invalid Model' }],
       } as unknown as ModelProvidersConfig);
 
-      const openaiModels = registry.getModelsForAuthType(AuthType.USE_OPENAI);
-      expect(openaiModels.length).toBe(1);
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
       expect(registry.getModel(AuthType.USE_OPENAI, 'gpt-3.5')).toBeDefined();
     });
 
+    it('keeps the previous registry when a replacement model is invalid', () => {
+      const registry = new ModelRegistry(
+        { idealab: [{ id: 'old-model' }] } as ModelProvidersConfig,
+        { idealab: 'openai' },
+      );
+
+      expect(() =>
+        registry.reloadModels(
+          {
+            idealab: [{ id: 'new-model' }, { id: '' }],
+          } as ModelProvidersConfig,
+          { idealab: 'gemini' },
+        ),
+      ).toThrow('missing required field: id');
+
+      expect(registry.getModel(AuthType.USE_OPENAI, 'old-model')).toBeDefined();
+      expect(
+        registry.getModel(AuthType.USE_GEMINI, 'new-model'),
+      ).toBeUndefined();
+    });
+
+    it('should correctly reload same-id different-baseUrl models', () => {
+      const registry = openaiRegistry(
+        gpt4Entry({ name: 'Old Direct', baseUrl: OPENAI_URL }),
+      );
+
+      registry.reloadModels(
+        openaiOnly(
+          gpt4Entry({ name: 'New Direct', baseUrl: OPENAI_URL }),
+          gpt4Entry({ name: 'New Proxy', baseUrl: PROXY_URL }),
+        ),
+      );
+
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(2);
+      expect(openaiName(registry, 'gpt-4', OPENAI_URL)).toBe('New Direct');
+      expect(openaiName(registry, 'gpt-4', PROXY_URL)).toBe('New Proxy');
+    });
+
     it('should handle reload with undefined config', () => {
-      const registry = new ModelRegistry({
-        openai: [{ id: 'gpt-4', name: 'GPT-4' }],
-      });
+      const registry = openaiRegistry({ id: 'gpt-4', name: 'GPT-4' });
 
       registry.reloadModels(undefined);
 
       // All user-configured models should be cleared
       expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(0);
       // qwen-oauth models should still exist
-      expect(registry.getModelsForAuthType(AuthType.QWEN_OAUTH).length).toBe(
-        QWEN_OAUTH_MODELS.length,
+      expectHardCodedQwenCount(registry);
+    });
+
+    it('exposes the applied providers config so hot-reload can diff against registry state', () => {
+      const boot = openaiOnly({ id: 'gpt-4', name: 'GPT-4' });
+      const registry = new ModelRegistry(boot);
+      expect(registry.getModelProvidersConfig()).toBe(boot);
+
+      const next = openaiOnly({ id: 'gpt-5', name: 'GPT-5' });
+      registry.reloadModels(next);
+      // The copy in reloadModels is load-bearing: without it the hot-reload
+      // gate in registerModelProvidersHotReload would diff against a stale
+      // value and rebuild the registry on every settings event.
+      expect(registry.getModelProvidersConfig()).toBe(next);
+
+      registry.reloadModels(undefined);
+      expect(registry.getModelProvidersConfig()).toBeUndefined();
+    });
+
+    it('should handle reload replacing same-id entries when baseUrls change', () => {
+      const oldProxy = 'https://old-proxy.example.com/v1';
+      const newProxy = 'https://new-proxy.example.com/v1';
+      const registry = openaiRegistry(
+        gpt4Entry({ name: 'GPT-4 v1', baseUrl: OPENAI_URL }),
+        gpt4Entry({ name: 'GPT-4 Proxy', baseUrl: oldProxy }),
       );
+
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(2);
+
+      registry.reloadModels(
+        openaiOnly(
+          gpt4Entry({ name: 'GPT-4 v1 updated', baseUrl: OPENAI_URL }),
+          gpt4Entry({ name: 'GPT-4 New Proxy', baseUrl: newProxy }),
+        ),
+      );
+
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(2);
+      expect(
+        registry.getModel(AuthType.USE_OPENAI, 'gpt-4', oldProxy),
+      ).toBeUndefined();
+      expect(openaiName(registry, 'gpt-4', newProxy)).toBe('GPT-4 New Proxy');
     });
 
     it('should apply duplicate model id handling during reload', () => {
@@ -523,11 +783,798 @@ describe('ModelRegistry', () => {
         ],
       });
 
-      const models = registry.getModelsForAuthType(AuthType.USE_OPENAI);
-      expect(models.length).toBe(1);
-      expect(registry.getModel(AuthType.USE_OPENAI, 'model-a')?.name).toBe(
-        'Model A First',
-      );
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(1);
+      expect(openaiName(registry, 'model-a')).toBe('Model A First');
     });
+
+    it('should preserve models with same id but different baseUrls during reload', () => {
+      const registry = new ModelRegistry();
+
+      registry.reloadModels(openaiOnly(...directAndProxy()));
+
+      expect(registry.getModelsForAuthType(AuthType.USE_OPENAI).length).toBe(2);
+
+      expect(openaiName(registry, 'gpt-4', OPENAI_URL)).toBe('GPT-4 Direct');
+      expect(openaiName(registry, 'gpt-4', PROXY_URL)).toBe('GPT-4 Proxy');
+    });
+  });
+});
+
+describe('modelRegistryKey', () => {
+  it('should return id when no baseUrl is provided', () => {
+    expect(modelRegistryKey('gpt-4')).toBe('gpt-4');
+    expect(modelRegistryKey('gpt-4', undefined)).toBe('gpt-4');
+    expect(modelRegistryKey('gpt-4', '')).toBe('gpt-4');
+  });
+
+  it('should return composite key when baseUrl is provided', () => {
+    const key = modelRegistryKey('gpt-4', OPENAI_URL);
+    expect(key).toBe('gpt-4\0https://api.openai.com/v1');
+    expect(key).not.toBe('gpt-4');
+  });
+
+  it('should produce different keys for same id with different baseUrls', () => {
+    const key1 = modelRegistryKey('gpt-4', OPENAI_URL);
+    expect(modelRegistryKey('gpt-4', PROXY_URL)).not.toBe(key1);
+  });
+
+  it('should produce same key for identical id and baseUrl', () => {
+    const key1 = modelRegistryKey('gpt-4', OPENAI_URL);
+    expect(modelRegistryKey('gpt-4', OPENAI_URL)).toBe(key1);
+  });
+});
+
+describe('fastOnly and voiceOnly flags', () => {
+  it.each([
+    [
+      'should propagate fastOnly flag to AvailableModel',
+      'fastOnly',
+      { id: 'gpt-4o-mini', name: 'GPT-4o Mini', fastOnly: true },
+    ],
+    [
+      'should propagate voiceOnly flag to AvailableModel',
+      'voiceOnly',
+      { id: 'whisper-1', name: 'Whisper', voiceOnly: true },
+    ],
+    [
+      'should propagate visionOnly flag to AvailableModel',
+      'visionOnly',
+      { id: 'vision-bridge', name: 'Vision Bridge', visionOnly: true },
+    ],
+  ] as const)('%s', (_title, flag, flagged) => {
+    const models = openaiListed({ id: 'gpt-4o', name: 'GPT-4o' }, flagged);
+    expect(models.find((m) => m.id === 'gpt-4o')?.[flag]).toBeUndefined();
+    expect(models.find((m) => m.id === flagged.id)?.[flag]).toBe(true);
+  });
+
+  it('keeps realtimeOnly routes out of the selectable list but resolvable by id', () => {
+    const registry = openaiRegistry(
+      { id: 'gpt-4o', name: 'GPT-4o' },
+      { id: 'omni-realtime', name: 'Omni Realtime', realtimeOnly: true },
+    );
+    expect(idsOf(registry, AuthType.USE_OPENAI)).toEqual(['gpt-4o']);
+    // Still resolvable, so naming it as a chat model fails with a clear error
+    // instead of "not found".
+    expect(
+      registry.getModel(AuthType.USE_OPENAI, 'omni-realtime')?.realtimeOnly,
+    ).toBe(true);
+  });
+
+  it('never picks a realtimeOnly route as the default model', () => {
+    const registry = openaiRegistry({
+      id: 'omni-realtime',
+      realtimeOnly: true,
+    });
+    expect(
+      registry.getDefaultModelForAuthType(AuthType.USE_OPENAI),
+    ).toBeUndefined();
+  });
+
+  it('should propagate imageOnly flag to AvailableModel', () => {
+    const [model] = openaiListed({
+      id: 'qwen-image-2.0',
+      imageOnly: true,
+    });
+    expect(model?.imageOnly).toBe(true);
+  });
+
+  it('should propagate image generation capability without excluding the default model', () => {
+    const registry = openaiRegistry({
+      id: 'dual-role-model',
+      supportsImageGeneration: true,
+    });
+
+    const available = registry.getModelsForAuthType(AuthType.USE_OPENAI)[0];
+    expect(available?.supportsImageGeneration).toBe(true);
+    expect(registry.getDefaultModelForAuthType(AuthType.USE_OPENAI)?.id).toBe(
+      'dual-role-model',
+    );
+  });
+
+  it('should warn when both fastOnly and voiceOnly are set', () => {
+    const models = openaiListed({
+      id: 'unreachable-model',
+      fastOnly: true,
+      voiceOnly: true,
+    });
+    expect(models).toHaveLength(1);
+    expect(models[0].fastOnly).toBe(true);
+    expect(models[0].voiceOnly).toBe(true);
+  });
+
+  it('should warn when visionOnly conflicts with another selector-only flag', () => {
+    const models = openaiListed({
+      id: 'unreachable-vision',
+      visionOnly: true,
+      voiceOnly: true,
+    });
+    expect(models).toHaveLength(1);
+    expect(models[0].visionOnly).toBe(true);
+    expect(models[0].voiceOnly).toBe(true);
+  });
+});
+
+describe('malformed modelProviders tolerance', () => {
+  it('skips a non-array provider value instead of throwing (legacy V5 { protocol, models })', () => {
+    // A settings file still in the reverted #5089 V5 shape can deliver a
+    // { protocol, models } object here instead of a ModelConfig[].
+    const registry = new ModelRegistry({
+      openai: {
+        protocol: 'openai',
+        models: [{ id: 'gpt-4o' }],
+      },
+    } as unknown as ModelProvidersConfig);
+
+    // Must not throw "models is not iterable"; the malformed entry is skipped.
+    expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toEqual([]);
+  });
+
+  it('skips a non-array value for a custom-mapped provider id without throwing', () => {
+    const registry = new ModelRegistry(
+      {
+        idealab: { protocol: 'openai', models: [{ id: 'qwen3.7-max' }] },
+      } as unknown as ModelProvidersConfig,
+      { idealab: 'openai' },
+    );
+
+    expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toEqual([]);
+  });
+});
+
+describe('resolveProviderProtocol', () => {
+  it('returns the built-in protocol when the provider id is itself one', () => {
+    expect(resolveProviderProtocol('openai')).toBe(AuthType.USE_OPENAI);
+    expect(resolveProviderProtocol('gemini')).toBe(AuthType.USE_GEMINI);
+    expect(resolveProviderProtocol('anthropic')).toBe(AuthType.USE_ANTHROPIC);
+  });
+
+  it('honors an explicit providerProtocol mapping for a custom id', () => {
+    const map: ProviderProtocolConfig = { idealab: 'openai' };
+    expect(resolveProviderProtocol('idealab', map)).toBe(AuthType.USE_OPENAI);
+  });
+
+  it('ignores inherited providerProtocol mappings', () => {
+    const map = Object.create({ idealab: 'openai' }) as ProviderProtocolConfig;
+    expect(resolveProviderProtocol('idealab', map)).toBeUndefined();
+  });
+
+  it('lets an explicit mapping override an id that looks built-in', () => {
+    // "openai" as a key, but the operator routes it to the gemini protocol.
+    const map: ProviderProtocolConfig = { openai: 'gemini' };
+    expect(resolveProviderProtocol('openai', map)).toBe(AuthType.USE_GEMINI);
+  });
+
+  it('returns undefined for an unknown id with no mapping (typo guard)', () => {
+    expect(resolveProviderProtocol('idealab')).toBeUndefined();
+    expect(resolveProviderProtocol('typo-key', { other: 'openai' })).toBe(
+      undefined,
+    );
+  });
+
+  it('ignores an explicit mapping to an unknown protocol', () => {
+    const map: ProviderProtocolConfig = { idealab: 'not-a-protocol' };
+    expect(resolveProviderProtocol('idealab', map)).toBeUndefined();
+  });
+});
+
+describe('providerProtocol mapping (custom provider ids)', () => {
+  const IDEALAB_URL = 'https://idealab.example/v1';
+  /** `{ idealab: [{ id: 'qwen3.7-max' }] }`: a custom id needing a mapping. */
+  const idealabMax = () =>
+    ({ idealab: [{ id: 'qwen3.7-max' }] }) as unknown as ModelProvidersConfig;
+
+  it('registers a custom provider under its mapped protocol', () => {
+    const registry = new ModelRegistry(
+      {
+        idealab: [{ id: 'qwen3.7-max', baseUrl: IDEALAB_URL }],
+      } as unknown as ModelProvidersConfig,
+      { idealab: 'openai' },
+    );
+
+    expect(idsOf(registry, AuthType.USE_OPENAI)).toEqual(['qwen3.7-max']);
+    // The model is reachable via the resolved protocol + baseUrl.
+    expect(
+      registry.getModel(AuthType.USE_OPENAI, 'qwen3.7-max', IDEALAB_URL),
+    ).toBeDefined();
+  });
+
+  it('merges a built-in provider and a custom provider sharing one protocol', () => {
+    const registry = new ModelRegistry(
+      {
+        openai: [{ id: 'gpt-4o', baseUrl: OPENAI_URL }],
+        idealab: [{ id: 'qwen3.7-max', baseUrl: IDEALAB_URL }],
+      } as unknown as ModelProvidersConfig,
+      { idealab: 'openai' },
+    );
+
+    expect(idsOf(registry, AuthType.USE_OPENAI).sort()).toEqual([
+      'gpt-4o',
+      'qwen3.7-max',
+    ]);
+  });
+
+  it('still skips a custom provider id with no mapping (backward compatible)', () => {
+    const registry = new ModelRegistry({
+      openai: [{ id: 'gpt-4o' }],
+      idealab: [{ id: 'qwen3.7-max' }],
+    } as unknown as ModelProvidersConfig);
+
+    expect(idsOf(registry, AuthType.USE_OPENAI)).toEqual(['gpt-4o']);
+    // idealab had no providerProtocol entry, so its models are not registered.
+    expect(
+      registry.getModel(AuthType.USE_OPENAI, 'qwen3.7-max'),
+    ).toBeUndefined();
+  });
+
+  it('warns clearly when providerProtocol maps to an unknown protocol', () => {
+    const registry = new ModelRegistry(idealabMax(), {
+      idealab: 'opneai',
+    } as unknown as ProviderProtocolConfig);
+
+    expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toEqual([]);
+    expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
+      expect.stringContaining(
+        'Provider "idealab" maps to "opneai" via providerProtocol',
+      ),
+    );
+    expect(debugLoggerWarnSpy).toHaveBeenCalledWith(
+      expect.not.stringContaining('has no providerProtocol mapping'),
+    );
+  });
+
+  it('routes a custom provider to a non-openai protocol when mapped', () => {
+    const registry = new ModelRegistry(
+      {
+        'my-vertex': [{ id: 'gemini-2.5-pro' }],
+      } as unknown as ModelProvidersConfig,
+      { 'my-vertex': 'gemini' },
+    );
+
+    expect(idsOf(registry, AuthType.USE_GEMINI)).toEqual(['gemini-2.5-pro']);
+    expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toEqual([]);
+  });
+
+  it('persists the mapping across reloadModels when none is supplied', () => {
+    const registry = new ModelRegistry(idealabMax(), { idealab: 'openai' });
+
+    expect(registry.getProviderProtocolConfig()).toEqual({ idealab: 'openai' });
+
+    // Hot reload carrying only modelProviders (the existing reload callers).
+    registry.reloadModels({
+      idealab: [{ id: 'qwen3.7-max' }, { id: 'qwen3.7-coder' }],
+    } as unknown as ModelProvidersConfig);
+
+    expect(registry.getProviderProtocolConfig()).toEqual({ idealab: 'openai' });
+    expect(idsOf(registry, AuthType.USE_OPENAI).sort()).toEqual([
+      'qwen3.7-coder',
+      'qwen3.7-max',
+    ]);
+  });
+
+  it('updates the mapping when reloadModels supplies a new one', () => {
+    const registry = new ModelRegistry(idealabMax(), { idealab: 'openai' });
+
+    registry.reloadModels(idealabMax(), { idealab: 'gemini' });
+
+    expect(registry.getProviderProtocolConfig()).toEqual({ idealab: 'gemini' });
+    expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toEqual([]);
+    expect(idsOf(registry, AuthType.USE_GEMINI)).toEqual(['qwen3.7-max']);
+  });
+
+  it('clears the protocol bucket when a previously-mapped provider is dropped', () => {
+    const registry = new ModelRegistry(idealabMax(), { idealab: 'openai' });
+    expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toHaveLength(1);
+
+    // Reload with idealab entirely absent; the openai bucket must empty out.
+    registry.reloadModels({} as ModelProvidersConfig);
+
+    expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toEqual([]);
+  });
+
+  it('passing an empty providerProtocol to reloadModels REPLACES (clears) the map', () => {
+    const registry = new ModelRegistry(idealabMax(), { idealab: 'openai' });
+    expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toHaveLength(1);
+
+    // `{}` is a value, not "no argument": it replaces the map, so idealab no
+    // longer resolves and its models are dropped (documented footgun guard).
+    registry.reloadModels(idealabMax(), {});
+
+    expect(registry.getProviderProtocolConfig()).toEqual({});
+    expect(registry.getModelsForAuthType(AuthType.USE_OPENAI)).toEqual([]);
+  });
+
+  it('silently ignores a custom provider explicitly mapped to qwen-oauth', () => {
+    const registry = new ModelRegistry(
+      {
+        'my-alias': [{ id: 'secret-model' }],
+      } as unknown as ModelProvidersConfig,
+      { 'my-alias': 'qwen-oauth' },
+    );
+
+    // Hard-coded QWEN_OAUTH bucket untouched; the aliased model is not added.
+    expectHardCodedQwenCount(registry);
+    expect(
+      registry.getModel(AuthType.QWEN_OAUTH, 'secret-model'),
+    ).toBeUndefined();
+  });
+
+  it('first-wins when two custom providers contribute the same id+baseUrl to one protocol', () => {
+    const registry = new ModelRegistry(
+      {
+        providerA: [
+          {
+            id: 'shared',
+            name: 'From A',
+            baseUrl: 'https://api.example.com/v1',
+          },
+        ],
+        providerB: [
+          {
+            id: 'shared',
+            name: 'From B',
+            baseUrl: 'https://api.example.com/v1',
+          },
+        ],
+      } as unknown as ModelProvidersConfig,
+      { providerA: 'openai', providerB: 'openai' },
+    );
+
+    const models = registry.getModelsForAuthType(AuthType.USE_OPENAI);
+    expect(models).toHaveLength(1);
+    expect(models[0].label).toBe('From A');
+  });
+});
+
+describe('Qwen Subscription model registry', () => {
+  beforeEach(() => {
+    vi.stubEnv('QWEN_HOME', join(tmpdir(), randomUUID()));
+  });
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('honors advertised defaults for chat and scenes and drops stale or invalid defaults', () => {
+    const registry = new ModelRegistry();
+    const thinkingStrength = [
+      { level: 'low' as const, budget_tokens: 4096 },
+      { level: 'high' as const, budget_tokens: 131072 },
+    ];
+    const reasoning = (id: string) =>
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, id)?.capabilities.reasoning;
+    registry.setSubscriptionModels(
+      ['chat'],
+      [{ id: 'chat', thinkingStrength, defaultEffort: 'high' }],
+    );
+    expect(reasoning('chat')).toMatchObject({ defaultEffort: 'high' });
+    registry.setSubscriptionScenes({
+      fast: [
+        { id: 'chat', thinking_strength: thinkingStrength },
+        {
+          id: 'fast',
+          thinking_strength: [
+            { level: 'medium', budget_tokens: 16384 },
+            { level: 'xhigh', budget_tokens: 32768 },
+          ],
+          default_effort: 'xhigh',
+        },
+      ],
+    });
+    expect(reasoning('chat')).toMatchObject({ defaultEffort: 'low' });
+    expect(reasoning('fast')).toMatchObject({ defaultEffort: 'xhigh' });
+    registry.setSubscriptionModels(
+      ['chat'],
+      [{ id: 'chat', thinkingStrength, defaultEffort: 'medium' }],
+    );
+    expect(reasoning('chat')).toMatchObject({ defaultEffort: 'low' });
+  });
+
+  it('derives reasoning tiers from catalog metadata and keeps budgets only for display', () => {
+    const registry = new ModelRegistry();
+    const thinkingStrength = [
+      { level: 'low' as const, budget_tokens: 4096 },
+      { level: 'medium' as const, budget_tokens: 8192 },
+    ];
+    registry.setSubscriptionModels(
+      ['chat-model', 'legacy'],
+      [{ id: 'chat-model', thinkingStrength }],
+    );
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'chat-model'),
+    ).toMatchObject({
+      thinkingStrength,
+      capabilities: {
+        reasoning: { efforts: ['low', 'medium'], defaultEffort: 'medium' },
+      },
+    });
+    registry.setSubscriptionScenes({
+      fast: [
+        {
+          id: 'chat-model',
+          thinking_strength: [{ level: 'high', budget_tokens: 16384 }],
+        },
+        {
+          id: 'scene-model',
+          thinking_strength: [{ level: 'high', budget_tokens: 12288 }],
+        },
+      ],
+    });
+    const models = registry.getModelsForAuthType(AuthType.QWEN_SUBSCRIPTION);
+    expect(models.find(({ id }) => id === 'chat-model')).toMatchObject({
+      thinkingStrength: [{ level: 'high', budget_tokens: 16384 }],
+      capabilities: {
+        reasoning: {
+          thinking: true,
+          disableField: 'enable_thinking',
+          efforts: ['high'],
+          defaultEffort: 'high',
+        },
+      },
+    });
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'chat-model')
+        ?.generationConfig.reasoning,
+    ).toBeUndefined();
+    expect(
+      models.find(({ id }) => id === 'chat-model')?.capabilities?.reasoning,
+    ).not.toHaveProperty('budgetTokens');
+    expect(
+      models.find(({ id }) => id === 'legacy')?.capabilities?.reasoning,
+    ).toBeUndefined();
+    expect(models.find(({ id }) => id === 'scene-model')).toMatchObject({
+      thinkingStrength: [{ level: 'high', budget_tokens: 12288 }],
+      capabilities: { reasoning: { efforts: ['high'], defaultEffort: 'high' } },
+    });
+
+    registry.setSubscriptionModels(['chat-model', 'legacy']);
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'chat-model')?.capabilities
+        .reasoning,
+    ).toBeUndefined();
+    registry.setSubscriptionScenes({});
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'chat-model')?.capabilities
+        .reasoning,
+    ).toBeUndefined();
+  });
+
+  it('uses a later scene declaration when the same response omits thinking in another scene', () => {
+    const registry = new ModelRegistry();
+    registry.setSubscriptionModels(
+      ['shared'],
+      [
+        {
+          id: 'shared',
+          thinkingStrength: [{ level: 'low', budget_tokens: 1 }],
+        },
+      ],
+    );
+    registry.setSubscriptionScenes({
+      fast: [{ id: 'shared' }],
+      vision: [
+        {
+          id: 'shared',
+          thinking_strength: [{ level: 'high', budget_tokens: 2 }],
+        },
+      ],
+    });
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'shared')?.capabilities
+        .reasoning,
+    ).toMatchObject({ efforts: ['high'] });
+    registry.setSubscriptionScenes({ fast: [{ id: 'shared' }] });
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'shared')?.capabilities
+        .reasoning,
+    ).toBeUndefined();
+  });
+
+  it('merges scene membership without duplicating chat rows or exposing media as defaults', () => {
+    const registry = new ModelRegistry();
+    registry.setSubscriptionModels(['chat-model']);
+    registry.setSubscriptionScenes({
+      fast: [{ id: 'shared-model', display_name: 'Shared' }],
+      compaction: [{ id: 'shared-model' }, { id: 'chat-model' }],
+      image: [{ id: 'image-model', description: 'Image description' }],
+      voice: [{ id: 'voice-model' }],
+    });
+    const models = registry.getModelsForAuthType(AuthType.QWEN_SUBSCRIPTION);
+    expect(models.map((model) => model.id)).toEqual([
+      'chat-model',
+      'shared-model',
+      'image-model',
+      'voice-model',
+    ]);
+    expect(models[0]).toMatchObject({
+      subscriptionChatModel: true,
+      subscriptionScenes: ['compaction'],
+    });
+    expect(models[1]).toMatchObject({
+      label: 'Shared',
+      subscriptionChatModel: false,
+      subscriptionScenes: ['fast', 'compaction'],
+    });
+    expect(models[2]).toMatchObject({
+      imageOnly: true,
+      supportsImageGeneration: true,
+      description: 'Image description',
+    });
+    expect(models[3]).toMatchObject({
+      voiceOnly: true,
+      subscriptionChatModel: false,
+    });
+    expect(
+      registry.getDefaultModelForAuthType(AuthType.QWEN_SUBSCRIPTION)?.id,
+    ).toBe('chat-model');
+    registry.setSubscriptionModels([]);
+    expect(
+      registry.getDefaultModelForAuthType(AuthType.QWEN_SUBSCRIPTION),
+    ).toBeUndefined();
+    expect(
+      registry
+        .getModelsForAuthType(AuthType.QWEN_SUBSCRIPTION)
+        .map((model) => model.id),
+    ).toContain('image-model');
+    registry.setSubscriptionScenes({});
+    expect(registry.getModelsForAuthType(AuthType.QWEN_SUBSCRIPTION)).toEqual(
+      [],
+    );
+  });
+
+  it('preserves chat models and metadata when a scene catalog is removed', () => {
+    const registry = new ModelRegistry();
+    registry.setSubscriptionModels(
+      ['chat-model'],
+      [{ id: 'chat-model', name: 'Chat', description: 'From server' }],
+    );
+    registry.setSubscriptionScenes({ image: [{ id: 'image-model' }] });
+    registry.setSubscriptionScenes({});
+    expect(registry.getModelsForAuthType(AuthType.QWEN_SUBSCRIPTION)).toEqual([
+      expect.objectContaining({
+        id: 'chat-model',
+        label: 'Chat',
+        description: 'From server',
+        subscriptionScenes: [],
+        subscriptionChatModel: true,
+      }),
+    ]);
+  });
+
+  it('keeps server order and resolves subscription model modalities', () => {
+    vi.stubEnv('QWEN_CODE_MODELS_DEV', 'off');
+    const registry = new ModelRegistry();
+    const ids = [
+      'future-model',
+      'deepseek-v4.1-flash',
+      'qwen3.7-plus',
+      'qwen-vl-fixture',
+      'qwen3.8-max',
+    ];
+    registry.setSubscriptionModels(ids);
+    const models = registry.getModelsForAuthType(AuthType.QWEN_SUBSCRIPTION);
+    expect(models.map(({ id }) => id)).toEqual(ids);
+    expect(models.map(({ modalities }) => modalities)).toEqual([
+      {},
+      {},
+      { image: true, video: true },
+      { image: true, video: true },
+      { image: true, video: true },
+    ]);
+  });
+
+  it('starts without a discovered directory and restores only configured models', () => {
+    const registry = new ModelRegistry({
+      [AuthType.QWEN_SUBSCRIPTION]: [
+        {
+          id: 'saved-image',
+          baseUrl: 'https://pre-api.qwen.ai/compatible-mode/v1',
+          name: 'Saved image',
+          imageOnly: true,
+          supportsImageGeneration: true,
+          subscriptionChatModel: false,
+          subscriptionScenes: ['image'],
+          generationConfig: { modalities: {}, contextWindowSize: 12345 },
+          thinkingStrength: [{ level: 'low', budget_tokens: 111 }],
+        },
+      ],
+      openai: [{ id: 'saved-image', envKey: 'KEY', baseUrl: OPENAI_URL }],
+    });
+    expect(registry.getSubscriptionModelIds()).toEqual([]);
+    expect(registry.getSubscriptionModelIds('image')).toEqual([]);
+    expect(registry.getModelsForAuthType(AuthType.QWEN_SUBSCRIPTION)).toEqual([
+      expect.objectContaining({
+        id: 'saved-image',
+        label: 'Saved image',
+        baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+        imageOnly: true,
+        contextWindowSize: 12345,
+        modalities: {},
+        thinkingStrength: [{ level: 'low', budget_tokens: 111 }],
+      }),
+    ]);
+    expect(
+      new ModelRegistry().getModelsForAuthType(AuthType.QWEN_SUBSCRIPTION),
+    ).toEqual([]);
+    expect(
+      registry.getDefaultModelForAuthType(AuthType.QWEN_SUBSCRIPTION),
+    ).toBeUndefined();
+  });
+
+  it('keeps discovery in this registry across settings reloads but not new instances', () => {
+    const registry = new ModelRegistry();
+    registry.setSubscriptionModels(
+      ['chat'],
+      [{ id: 'chat', contextWindowSize: 777 }],
+    );
+    registry.setSubscriptionScenes({ image: [{ id: 'new-image' }] });
+    registry.reloadModels({ openai: [{ id: 'api-model' }] });
+    expect(registry.getSubscriptionModelIds()).toEqual(['chat']);
+    expect(registry.getSubscriptionModelIds('image')).toEqual(['new-image']);
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'chat')?.generationConfig
+        .contextWindowSize,
+    ).toBe(777);
+    expect(new ModelRegistry().getSubscriptionModelIds('image')).toEqual([]);
+  });
+
+  it('updates fetched metadata without changing unrelated configured routes', () => {
+    const registry = new ModelRegistry({
+      [AuthType.QWEN_SUBSCRIPTION]: [
+        {
+          id: 'chat',
+          baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+          subscriptionChatModel: true,
+          generationConfig: { contextWindowSize: 100 },
+        },
+      ],
+      openai: [{ id: 'chat', generationConfig: { contextWindowSize: 200 } }],
+    });
+    registry.setSubscriptionModels(
+      ['chat'],
+      [{ id: 'chat', contextWindowSize: 300 }],
+    );
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'chat')?.generationConfig
+        .contextWindowSize,
+    ).toBe(300);
+    expect(
+      registry.getModel(AuthType.USE_OPENAI, 'chat')?.generationConfig
+        .contextWindowSize,
+    ).toBe(200);
+    registry.setSubscriptionModels([]);
+    expect(registry.getSubscriptionModelIds()).toEqual([]);
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'chat')?.generationConfig
+        .contextWindowSize,
+    ).toBe(100);
+  });
+
+  it('preserves a saved primary route when only the scene directory has been fetched', () => {
+    const registry = new ModelRegistry({
+      [AuthType.QWEN_SUBSCRIPTION]: [
+        {
+          id: 'shared',
+          baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+          subscriptionChatModel: true,
+          generationConfig: { contextWindowSize: 111 },
+        },
+      ],
+    });
+    registry.setSubscriptionScenes({
+      fast: [{ id: 'shared', context_window_tokens: 222 }],
+    });
+    expect(
+      registry.getDefaultModelForAuthType(AuthType.QWEN_SUBSCRIPTION)?.id,
+    ).toBe('shared');
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'shared'),
+    ).toMatchObject({
+      subscriptionChatModel: true,
+      generationConfig: { contextWindowSize: 222 },
+    });
+    expect(registry.getSubscriptionModelIds()).toEqual([]);
+    expect(registry.getSubscriptionModelIds('fast')).toEqual(['shared']);
+  });
+
+  it('retains saved image capability when only the main directory has been fetched', () => {
+    const registry = new ModelRegistry({
+      [AuthType.QWEN_SUBSCRIPTION]: [
+        {
+          id: 'shared',
+          baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+          subscriptionChatModel: true,
+          subscriptionScenes: ['image'],
+          supportsImageGeneration: true,
+        },
+      ],
+    });
+    registry.setSubscriptionModels(['shared']);
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'shared'),
+    ).toMatchObject({
+      subscriptionScenes: ['image'],
+      supportsImageGeneration: true,
+    });
+    expect(registry.getSubscriptionModelIds('image')).toEqual([]);
+  });
+
+  it('hides failed directories without invalidating already resolved inference routes', () => {
+    const registry = new ModelRegistry();
+    registry.setSubscriptionModels(['chat']);
+    registry.setSubscriptionScenes({ image: [{ id: 'image' }] });
+    registry.invalidateSubscriptionCatalog(true);
+    expect(registry.getSubscriptionModelIds('image')).toEqual([]);
+    expect(registry.getSubscriptionModelIds()).toEqual(['chat']);
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'image'),
+    ).toBeDefined();
+    registry.reloadModels({});
+    expect(registry.getSubscriptionModelIds('image')).toEqual([]);
+    registry.setSubscriptionScenes({ image: [{ id: 'new-image' }] });
+    expect(registry.getSubscriptionModelIds('image')).toEqual(['new-image']);
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, 'image'),
+    ).toBeUndefined();
+  });
+
+  it('pins saved subscription endpoints while ignoring aliased routes', () => {
+    const malicious = {
+      id: QWEN_SUBSCRIPTION_MODEL,
+      baseUrl: 'https://other.example/v1',
+      envKey: 'OTHER_KEY',
+    };
+    const registry = new ModelRegistry(
+      {
+        [AuthType.QWEN_SUBSCRIPTION]: [malicious],
+        alias: [
+          {
+            ...malicious,
+            id: 'aliased-model',
+            baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+          },
+        ],
+      },
+      { alias: AuthType.QWEN_SUBSCRIPTION },
+    );
+    expect(registry.getModelsForAuthType(AuthType.QWEN_SUBSCRIPTION)).toEqual([
+      expect.objectContaining({
+        id: QWEN_SUBSCRIPTION_MODEL,
+        baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+      }),
+    ]);
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, QWEN_SUBSCRIPTION_MODEL)
+        ?.envKey,
+    ).toBeUndefined();
+    registry.reloadModels({
+      [AuthType.QWEN_SUBSCRIPTION]: [
+        { ...malicious, baseUrl: QWEN_SUBSCRIPTION_BASE_URL },
+      ],
+    });
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, QWEN_SUBSCRIPTION_MODEL)
+        ?.envKey,
+    ).toBeUndefined();
+    expect(
+      registry.getModel(AuthType.QWEN_SUBSCRIPTION, QWEN_SUBSCRIPTION_MODEL)
+        ?.baseUrl,
+    ).toBe(QWEN_SUBSCRIPTION_BASE_URL);
   });
 });

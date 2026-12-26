@@ -6,22 +6,30 @@
 
 import { Box, Text } from 'ink';
 import { theme } from '../../semantic-colors.js';
-import { useTerminalSize } from '../../hooks/useTerminalSize.js';
+import { useDialogSize } from '../../contexts/DialogSizeContext.js';
 import type { HookEventDisplayInfo } from './types.js';
 import { t } from '../../../i18n/index.js';
+
+function configCountFor(hook: HookEventDisplayInfo): number {
+  return hook.matcherGroups.reduce(
+    (sum, group) => sum + group.configs.length,
+    0,
+  );
+}
 
 interface HooksListStepProps {
   hooks: HookEventDisplayInfo[];
   selectedIndex: number;
+  hooksReloadable: boolean;
 }
 
 export function HooksListStep({
   hooks,
   selectedIndex,
+  hooksReloadable,
 }: HooksListStepProps): React.JSX.Element {
-  const { columns: terminalWidth } = useTerminalSize();
+  const { columns: terminalWidth } = useDialogSize();
 
-  // Calculate responsive width for hook name column (min 20, max 35)
   const hookNameWidth = Math.min(
     35,
     Math.max(20, Math.floor(terminalWidth * 0.25)),
@@ -35,13 +43,11 @@ export function HooksListStep({
     );
   }
 
-  // Calculate total configured hooks
   const totalConfigured = hooks.reduce(
-    (sum, hook) => sum + hook.configs.length,
+    (sum, hook) => sum + configCountFor(hook),
     0,
   );
 
-  // Get the correct plural/singular form
   const hooksConfiguredText =
     totalConfigured === 1
       ? t('{{count}} hook configured', { count: String(totalConfigured) })
@@ -56,17 +62,27 @@ export function HooksListStep({
         <Text color={theme.text.secondary}>{` · ${hooksConfiguredText}`}</Text>
       </Box>
 
-      <Box marginBottom={1}>
+      <Box marginBottom={1} flexDirection="column">
         <Text color={theme.text.secondary}>
           {t(
-            'This menu is read-only. To add or modify hooks, edit settings.json directly or ask Qwen Code.',
+            'To add or modify hooks, edit settings.json directly or ask Qwen Code.',
           )}
         </Text>
+        {hooksReloadable && (
+          <>
+            <Text color={theme.text.secondary}>
+              {t('Reopen this menu to reload hook definitions.')}
+            </Text>
+            <Text color={theme.text.secondary}>
+              {t('Hook controls and HTTP security settings require a restart.')}
+            </Text>
+          </>
+        )}
       </Box>
 
       {hooks.map((hook, index) => {
         const isSelected = index === selectedIndex;
-        const configCount = hook.configs.length;
+        const configCount = configCountFor(hook);
         const maxDigits = String(hooks.length).length;
         const paddedIndex = String(index + 1).padStart(maxDigits);
 

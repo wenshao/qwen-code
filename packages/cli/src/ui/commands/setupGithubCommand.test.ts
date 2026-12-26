@@ -9,7 +9,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 
 import { vi, describe, expect, it, afterEach, beforeEach } from 'vitest';
-import * as gitUtils from '../../utils/gitUtils.js';
+import * as gitUtils from '@qwen-code/serve/support/utils/gitUtils.js';
 import {
   setupGithubCommand,
   updateGitignore,
@@ -23,11 +23,11 @@ vi.mock('child_process');
 // Mock fetch globally
 global.fetch = vi.fn();
 
-vi.mock('../../utils/gitUtils.js', () => ({
-  isGitHubRepository: vi.fn(),
-  getGitRepoRoot: vi.fn(),
+vi.mock('@qwen-code/serve/support/utils/gitUtils.js', () => ({
+  isGitHubRepositoryAsync: vi.fn(),
+  getGitRepoRootAsync: vi.fn(),
   getLatestGitHubRelease: vi.fn(),
-  getGitHubRepoInfo: vi.fn(),
+  getGitHubRepoInfoAsync: vi.fn(),
 }));
 
 vi.mock('../utils/commandUtils.js', () => ({
@@ -49,6 +49,10 @@ describe('setupGithubCommand', async () => {
     if (scratchDir) await fs.rm(scratchDir, { recursive: true });
   });
 
+  it('remains interactive-only', () => {
+    expect(setupGithubCommand.supportedModes).toEqual(['interactive']);
+  });
+
   it('returns a tool action to download github workflows and handles paths', async () => {
     const fakeRepoOwner = 'fake';
     const fakeRepoName = 'repo';
@@ -62,12 +66,12 @@ describe('setupGithubCommand', async () => {
       );
     }
 
-    vi.mocked(gitUtils.isGitHubRepository).mockReturnValueOnce(true);
-    vi.mocked(gitUtils.getGitRepoRoot).mockReturnValueOnce(fakeRepoRoot);
+    vi.mocked(gitUtils.isGitHubRepositoryAsync).mockResolvedValueOnce(true);
+    vi.mocked(gitUtils.getGitRepoRootAsync).mockResolvedValueOnce(fakeRepoRoot);
     vi.mocked(gitUtils.getLatestGitHubRelease).mockResolvedValueOnce(
       fakeReleaseVersion,
     );
-    vi.mocked(gitUtils.getGitHubRepoInfo).mockReturnValue({
+    vi.mocked(gitUtils.getGitHubRepoInfoAsync).mockResolvedValue({
       owner: fakeRepoOwner,
       repo: fakeRepoName,
     });

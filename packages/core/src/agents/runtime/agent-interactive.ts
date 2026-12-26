@@ -11,19 +11,22 @@
  * state (messages, pending approvals, live outputs) that the UI reads.
  */
 
+import {
+  createAbortController,
+  createChildAbortController,
+} from '../../utils/abortController.js';
+import { childLaunchDepth, runWithAgentContext } from './agent-context.js';
 import { createDebugLogger } from '../../utils/debugLogger.js';
 import { type AgentEventEmitter, AgentEventType } from './agent-events.js';
 import type {
-  AgentRoundTextEvent,
-  AgentToolCallEvent,
-  AgentToolResultEvent,
-  AgentToolOutputUpdateEvent,
   AgentApprovalRequestEvent,
+  AgentToolOutputUpdateEvent,
+  AgentToolResultEvent,
 } from './agent-events.js';
 import type { AgentStatsSummary } from './agent-statistics.js';
 import type { AgentCore } from './agent-core.js';
 import type { ContextState } from './agent-headless.js';
-import type { GeminiChat } from '../../core/geminiChat.js';
+import type { LlmChat } from '../../core/llm-chat.js';
 import type { FunctionDeclaration } from '@google/genai';
 import {
   ToolConfirmationOutcome,
@@ -31,13 +34,18 @@ import {
   type ToolResultDisplay,
 } from '../../tools/tools.js';
 import { AsyncMessageQueue } from '../../utils/asyncMessageQueue.js';
+import { createUserPromptSubmitContextPart } from '../../hooks/user-prompt-submit-context.js';
+import { stripAnsiAndControl } from '../../utils/textUtils.js';
 import {
   AgentTerminateMode,
   AgentStatus,
   isTerminalStatus,
+  type AgentExternalInput,
   type AgentInteractiveConfig,
   type AgentMessage,
 } from './agent-types.js';
+import type { LoopType } from '../../telemetry/types.js';
+import { describeAgentTerminateReason } from './terminate-reason.js';
 
 const debugLogger = createDebugLogger('AGENT_INTERACTIVE');
 
@@ -53,41 +61,54 @@ const debugLogger = createDebugLogger('AGENT_INTERACTIVE');
 export class AgentInteractive {
   readonly config: AgentInteractiveConfig;
   private readonly core: AgentCore;
-  private readonly queue = new AsyncMessageQueue<string>();
-  private readonly messages: AgentMessage[] = [];
+  private readonly queue = new AsyncMessageQueue<{
+    message: string;
+    source?: 'user';
+  }>();
+  private readonly midRoundQueue: AgentExternalInput[] = [];
+
+  /**
+   * This agent's nesting depth, captured from the spawner's ambient frame at
+   * construction (0 when spawned from the top-level session). start() and
+   * runLoop() re-enter the agent identity frame pinned at this depth, so
+   * prepareTools()' depth gating and the AgentTool's runtime guards see an
+   * in-process interactive agent (Arena, in-process teammate) as an agent —
+   * not as the top-level session. Pinning (rather than auto-increment)
+   * matters because runLoop() restarts itself from its own finally block and
+   * enqueueMessage() may be called from arbitrary chains.
+   */
+  private readonly agentDepth: number;
 
   private status: AgentStatus = AgentStatus.INITIALIZING;
   private error: string | undefined;
   private lastRoundError: string | undefined;
   private executionPromise: Promise<void> | undefined;
-  private masterAbortController = new AbortController();
+  private masterAbortController = createAbortController();
   private roundAbortController: AbortController | undefined;
-  private chat: GeminiChat | undefined;
+  private chat: LlmChat | undefined;
   private toolsList: FunctionDeclaration[] = [];
   private processing = false;
   private roundCancelledByUser = false;
 
-  // Pending tool approval requests. Keyed by callId.
-  // Populated by TOOL_WAITING_APPROVAL, removed by TOOL_RESULT or when
-  // the user responds. The UI reads this to show confirmation dialogs.
-  private readonly pendingApprovals = new Map<
-    string,
-    ToolCallConfirmationDetails
-  >();
-
-  // Live streaming output for currently-executing tools. Keyed by callId.
-  // Populated by TOOL_OUTPUT_UPDATE (replaces previous), cleared on TOOL_RESULT.
-  // The UI reads this via getLiveOutputs() to show real-time stdout.
-  private readonly liveOutputs = new Map<string, ToolResultDisplay>();
-
-  // PTY PIDs for currently-executing shell tools. Keyed by callId.
-  // Populated by TOOL_OUTPUT_UPDATE when pid is present, cleared on TOOL_RESULT.
-  // The UI reads this via getShellPids() to enable interactive shell input.
-  private readonly shellPids = new Map<string, number>();
+  // Wall-clock timestamp when each currently-executing tool transitioned into
+  // the scheduler's `executing` state. Keyed by callId. First TOOL_OUTPUT_UPDATE
+  // carrying executionStartTime wins; later events that re-carry it are ignored
+  // so the timer is stable. Lives on InteractiveAgent (not AgentCore) because
+  // it's only consumed by the interactive UI's elapsed-time indicator.
+  private readonly executionStartTimes = new Map<string, number>();
 
   constructor(config: AgentInteractiveConfig, core: AgentCore) {
     this.config = config;
     this.core = core;
+    // Ambient capture: reads the SPAWNER's AsyncLocalStorage frame, so this
+    // is correct only while construction stays on the spawner's await chain
+    // (today: InProcessBackend.spawnAgent, whose entry paths are top-level
+    // gated). A future factory/queue/deferred construction would silently
+    // record depth 0 — the same deferral-loses-frame failure the resume
+    // path solves explicitly by persisting AgentMeta.depth. If construction
+    // ever moves off the spawn chain, thread the depth through
+    // AgentInteractiveConfig instead.
+    this.agentDepth = childLaunchDepth();
     this.setupEventListeners();
   }
 
@@ -95,9 +116,19 @@ export class AgentInteractive {
 
   /**
    * Start the agent. Initializes the chat session, then kicks off
-   * processing if an initialTask is configured.
+   * processing if an initialTask is configured. Runs inside this agent's
+   * identity frame so prepareTools() depth-gates the AgentTool correctly
+   * (see agentDepth).
    */
-  async start(context: ContextState): Promise<void> {
+  start(context: ContextState): Promise<void> {
+    return runWithAgentContext(
+      this.config.agentId,
+      () => this.core.runInHookFrame(() => this.startInner(context)),
+      this.agentDepth,
+    );
+  }
+
+  private async startInner(context: ContextState): Promise<void> {
     this.setStatus(AgentStatus.INITIALIZING);
 
     this.chat = await this.core.createChat(context, {
@@ -110,7 +141,7 @@ export class AgentInteractive {
       return;
     }
 
-    this.toolsList = this.core.prepareTools();
+    this.toolsList = await this.core.prepareTools();
     this.core.stats.start(Date.now());
 
     if (this.config.chatHistory?.length) {
@@ -121,23 +152,33 @@ export class AgentInteractive {
     }
 
     if (this.config.initialTask) {
-      this.queue.enqueue(this.config.initialTask);
-      this.executionPromise = this.runLoop();
+      this.queue.enqueue({ message: this.config.initialTask });
+      this.executionPromise = this.startRunLoop();
     }
   }
 
   /**
    * Run loop: process all pending messages, then settle status.
-   * Exits when the queue is empty or the agent is aborted.
+   * Exits when the queue is empty or the agent is aborted. Runs inside this
+   * agent's identity frame (pinned at agentDepth) so tool bodies — including
+   * a nested `agent` spawn and its depth guard — attribute to this agent
+   * rather than the top-level session.
    */
-  private async runLoop(): Promise<void> {
+  private runLoop(): Promise<void> {
+    return runWithAgentContext(
+      this.config.agentId,
+      () => this.core.runInHookFrame(() => this.runLoopInner()),
+      this.agentDepth,
+    );
+  }
+
+  private async runLoopInner(): Promise<void> {
     this.processing = true;
     try {
-      let message = this.queue.dequeue();
-      while (message !== null && !this.masterAbortController.signal.aborted) {
-        this.addMessage('user', message);
-        await this.runOneRound(message);
-        message = this.queue.dequeue();
+      let entry = this.queue.dequeue();
+      while (entry !== null && !this.masterAbortController.signal.aborted) {
+        await this.runOneRound(entry.message, entry.source);
+        entry = this.queue.dequeue();
       }
 
       if (this.masterAbortController.signal.aborted) {
@@ -151,6 +192,22 @@ export class AgentInteractive {
       debugLogger.error('AgentInteractive processing failed:', err);
     } finally {
       this.processing = false;
+      // A message enqueued during the synchronous IDLE STATUS_CHANGE
+      // emit (e.g. TeamManager flushing a held message the moment the
+      // agent settles) arrives after the dequeue loop's final empty
+      // check but while `processing` is still true — enqueueMessage
+      // sees the loop as live and won't restart it, stranding the
+      // message in the queue. Re-check here, after the flag flips.
+      // The sync prefix of the restarted loop re-arms `processing`
+      // before any interleaved enqueueMessage can observe it false,
+      // so the two restart paths can't double-run.
+      if (
+        this.queue.size > 0 &&
+        !this.masterAbortController.signal.aborted &&
+        !isTerminalStatus(this.status)
+      ) {
+        this.executionPromise = this.startRunLoop();
+      }
     }
   }
 
@@ -158,25 +215,41 @@ export class AgentInteractive {
    * Run a single reasoning round for one message.
    * Creates a per-round AbortController so cancellation is scoped.
    */
-  private async runOneRound(message: string): Promise<void> {
+  private async runOneRound(message: string, source?: 'user'): Promise<void> {
     if (!this.chat) return;
 
     this.setStatus(AgentStatus.RUNNING);
     this.lastRoundError = undefined;
     this.roundCancelledByUser = false;
-    this.roundAbortController = new AbortController();
-
-    // Propagate master abort to round
-    const onMasterAbort = () => this.roundAbortController?.abort();
-    this.masterAbortController.signal.addEventListener('abort', onMasterAbort);
-    if (this.masterAbortController.signal.aborted) {
-      this.roundAbortController.abort();
-    }
+    this.roundAbortController = createChildAbortController(
+      this.masterAbortController,
+    );
 
     try {
-      const initialMessages = [
-        { role: 'user' as const, parts: [{ text: message }] },
-      ];
+      const parts = [{ text: message }];
+      if (source === 'user') {
+        const hooks = this.core.runtimeContext.getHookSystem();
+        if (hooks?.hasHooksForEvent('UserPromptSubmit')) {
+          const output = await hooks
+            .getEventHandler()
+            .firePortableSubagentPrompt(
+              message,
+              this.roundAbortController.signal,
+            );
+          if (this.roundAbortController.signal.aborted) return;
+          if (output?.isBlockingDecision()) {
+            this.addMessage(
+              'info',
+              stripAnsiAndControl(output.getEffectiveReason()),
+            );
+            return;
+          }
+          const context = output?.getAdditionalContext();
+          if (context) parts.push(createUserPromptSubmitContextPart(context));
+        }
+      }
+      this.addMessage('user', message);
+      const initialMessages = [{ role: 'user' as const, parts }];
 
       const result = await this.core.runReasoningLoop(
         this.chat,
@@ -186,6 +259,7 @@ export class AgentInteractive {
         {
           maxTurns: this.config.maxTurnsPerMessage,
           maxTimeMinutes: this.config.maxTimeMinutesPerMessage,
+          getExternalMessages: () => this.midRoundQueue.splice(0),
         },
       );
 
@@ -195,11 +269,20 @@ export class AgentInteractive {
         result.terminateMode &&
         result.terminateMode !== AgentTerminateMode.GOAL
       ) {
-        const msg = terminateModeMessage(result.terminateMode);
+        const msg = terminateModeMessage(result.terminateMode, result.loopType);
+        const hookNotice =
+          result.terminateMode === AgentTerminateMode.HOOK_STOPPED
+            ? stripAnsiAndControl(result.text.replace(/\s+/g, ' ')).trim()
+            : undefined;
         if (msg) {
-          this.addMessage('info', msg.text, { metadata: { level: msg.level } });
+          this.addMessage('info', hookNotice || msg.text, {
+            metadata: { level: msg.level },
+          });
         }
-        this.lastRoundError = `Terminated: ${result.terminateMode}`;
+        const detail = hookNotice || result.loopType;
+        this.lastRoundError = detail
+          ? `Terminated: ${result.terminateMode} (${detail})`
+          : `Terminated: ${result.terminateMode}`;
       }
     } catch (err) {
       // User-initiated cancellation already logged by cancelCurrentRound().
@@ -210,11 +293,27 @@ export class AgentInteractive {
       debugLogger.error('AgentInteractive round error:', err);
       this.addMessage('info', errorMessage, { metadata: { level: 'error' } });
     } finally {
-      this.masterAbortController.signal.removeEventListener(
-        'abort',
-        onMasterAbort,
-      );
+      // Helper's reverse-cleanup detaches the parent listener automatically
+      // when the round controller aborts; abort here so cleanup fires whether
+      // or not the round was already cancelled.
+      this.roundAbortController?.abort();
       this.roundAbortController = undefined;
+      // Preserve any mid-round inputs that arrived after the loop's final
+      // drain check so they run as follow-up messages instead of stranding,
+      // unless the agent is aborting or settling into a failed round.
+      if (this.midRoundQueue.length > 0) {
+        const leftover = this.midRoundQueue.splice(0);
+        if (
+          !this.masterAbortController.signal.aborted &&
+          !this.lastRoundError
+        ) {
+          for (const input of leftover) {
+            this.queue.enqueue({
+              message: typeof input === 'string' ? input : input.text,
+            });
+          }
+        }
+      }
     }
   }
 
@@ -227,7 +326,7 @@ export class AgentInteractive {
   cancelCurrentRound(): void {
     this.roundCancelledByUser = true;
     this.roundAbortController?.abort();
-    this.pendingApprovals.clear();
+    this.core.clearPendingApprovals();
     this.addMessage('info', 'Agent round cancelled.', {
       metadata: { level: 'warning' },
     });
@@ -238,6 +337,7 @@ export class AgentInteractive {
    * processing to finish.
    */
   async shutdown(): Promise<void> {
+    this.midRoundQueue.length = 0;
     this.queue.drain();
     if (this.executionPromise) {
       await this.executionPromise;
@@ -254,8 +354,17 @@ export class AgentInteractive {
    */
   abort(): void {
     this.masterAbortController.abort();
+    this.midRoundQueue.length = 0;
     this.queue.drain();
-    this.pendingApprovals.clear();
+    this.core.clearPendingApprovals();
+    // When no run loop is in flight (idle/initializing agent), nothing
+    // will ever observe the aborted signal and settle status — the
+    // agent would sit non-terminal forever and lifecycle gates like
+    // TeamManager's allTeammatesTerminated() would never fire. Settle
+    // it here; a live loop exits via its own aborted check instead.
+    if (!this.processing && !isTerminalStatus(this.status)) {
+      this.setStatus(AgentStatus.CANCELLED);
+    }
   }
 
   // ─── Message Queue ─────────────────────────────────────────
@@ -263,17 +372,30 @@ export class AgentInteractive {
   /**
    * Enqueue a message for the agent to process.
    */
-  enqueueMessage(message: string): void {
-    this.queue.enqueue(message);
+  enqueueMessage(message: string, source?: 'user'): void {
+    this.queue.enqueue({ message, source });
     if (!this.processing) {
-      this.executionPromise = this.runLoop();
+      this.executionPromise = this.startRunLoop();
     }
   }
 
-  // ─── State Accessors ───────────────────────────────────────
+  /**
+   * Inject a high-priority external input into the currently executing
+   * reasoning loop so it is delivered at the next tool-round boundary.
+   * Returns false if no round is actively running.
+   */
+  injectExternalMessage(input: AgentExternalInput): boolean {
+    if (this.status !== AgentStatus.RUNNING || !this.roundAbortController) {
+      return false;
+    }
+    this.midRoundQueue.push(input);
+    return true;
+  }
+
+  // ─── State Accessors (delegates to AgentCore) ──────────────
 
   getMessages(): readonly AgentMessage[] {
-    return this.messages;
+    return this.core.getMessages();
   }
 
   getStatus(): AgentStatus {
@@ -301,7 +423,7 @@ export class AgentInteractive {
     return this.core;
   }
 
-  getEventEmitter(): AgentEventEmitter | undefined {
+  getEventEmitter(): AgentEventEmitter {
     return this.core.getEventEmitter();
   }
 
@@ -311,7 +433,7 @@ export class AgentInteractive {
    * The UI reads this to render confirmation dialogs inside ToolGroupMessage.
    */
   getPendingApprovals(): ReadonlyMap<string, ToolCallConfirmationDetails> {
-    return this.pendingApprovals;
+    return this.core.getPendingApprovals();
   }
 
   /**
@@ -320,7 +442,7 @@ export class AgentInteractive {
    * Entries are cleared when TOOL_RESULT arrives for the call.
    */
   getLiveOutputs(): ReadonlyMap<string, ToolResultDisplay> {
-    return this.liveOutputs;
+    return this.core.getLiveOutputs();
   }
 
   /**
@@ -330,7 +452,18 @@ export class AgentInteractive {
    * interactive shell input via HistoryItemDisplay's activeShellPtyId prop.
    */
   getShellPids(): ReadonlyMap<string, number> {
-    return this.shellPids;
+    return this.core.getShellPids();
+  }
+
+  /**
+   * Returns wall-clock start timestamps (ms since epoch) for currently-
+   * executing tools, from the scheduler's `→ executing` transition.
+   * Keyed by callId; entries are cleared when TOOL_RESULT arrives. The UI
+   * uses this to render an elapsed-time indicator that excludes approval
+   * and scheduling wait.
+   */
+  getExecutionStartTimes(): ReadonlyMap<string, number> {
+    return this.executionStartTimes;
   }
 
   /**
@@ -344,6 +477,13 @@ export class AgentInteractive {
 
   // ─── Private Helpers ───────────────────────────────────────
 
+  private startRunLoop(): Promise<void> {
+    if (this.config.runInContext) {
+      return this.config.runInContext(() => this.runLoop());
+    }
+    return this.runLoop();
+  }
+
   /**
    * Settle status after the run loop empties.
    * On success → IDLE (agent stays alive for follow-up messages).
@@ -352,6 +492,8 @@ export class AgentInteractive {
   private settleRoundStatus(): void {
     if (this.lastRoundError && !this.roundCancelledByUser) {
       this.setStatus(AgentStatus.FAILED);
+    } else if (this.config.completeOnIdle) {
+      this.setStatus(AgentStatus.COMPLETED);
     } else {
       this.setStatus(AgentStatus.IDLE);
     }
@@ -377,75 +519,31 @@ export class AgentInteractive {
     content: string,
     options?: { thought?: boolean; metadata?: Record<string, unknown> },
   ): void {
-    const message: AgentMessage = {
-      role,
-      content,
-      timestamp: Date.now(),
-    };
-    if (options?.thought) {
-      message.thought = true;
-    }
-    if (options?.metadata) {
-      message.metadata = options.metadata;
-    }
-    this.messages.push(message);
+    this.core.pushMessage(role, content, options);
   }
 
+  /**
+   * Wraps TOOL_WAITING_APPROVAL's onConfirm so a Cancel outcome aborts
+   * the current round (headless agents bypass this path entirely).
+   * Core already owns the message / live-output / shell-PID listeners.
+   */
   private setupEventListeners(): void {
     const emitter = this.core.eventEmitter;
-    if (!emitter) return;
-
-    emitter.on(AgentEventType.ROUND_TEXT, (event: AgentRoundTextEvent) => {
-      if (event.thoughtText) {
-        this.addMessage('assistant', event.thoughtText, { thought: true });
-      }
-      if (event.text) {
-        this.addMessage('assistant', event.text);
-      }
-    });
-
-    emitter.on(AgentEventType.TOOL_CALL, (event: AgentToolCallEvent) => {
-      this.addMessage('tool_call', `Tool call: ${event.name}`, {
-        metadata: {
-          callId: event.callId,
-          toolName: event.name,
-          args: event.args,
-          description: event.description,
-          renderOutputAsMarkdown: event.isOutputMarkdown,
-          round: event.round,
-        },
-      });
-    });
 
     emitter.on(
       AgentEventType.TOOL_OUTPUT_UPDATE,
       (event: AgentToolOutputUpdateEvent) => {
-        this.liveOutputs.set(event.callId, event.outputChunk);
-        if (event.pid !== undefined) {
-          this.shellPids.set(event.callId, event.pid);
+        if (
+          event.executionStartTime !== undefined &&
+          !this.executionStartTimes.has(event.callId)
+        ) {
+          this.executionStartTimes.set(event.callId, event.executionStartTime);
         }
       },
     );
 
     emitter.on(AgentEventType.TOOL_RESULT, (event: AgentToolResultEvent) => {
-      this.liveOutputs.delete(event.callId);
-      this.shellPids.delete(event.callId);
-      this.pendingApprovals.delete(event.callId);
-
-      const statusText = event.success ? 'succeeded' : 'failed';
-      const summary = event.error
-        ? `Tool ${event.name} ${statusText}: ${event.error}`
-        : `Tool ${event.name} ${statusText}`;
-      this.addMessage('tool_result', summary, {
-        metadata: {
-          callId: event.callId,
-          toolName: event.name,
-          success: event.success,
-          resultDisplay: event.resultDisplay,
-          outputFile: event.outputFile,
-          round: event.round,
-        },
-      });
+      this.executionStartTimes.delete(event.callId);
     });
 
     emitter.on(
@@ -457,17 +555,17 @@ export class AgentInteractive {
             outcome: Parameters<ToolCallConfirmationDetails['onConfirm']>[0],
             payload?: Parameters<ToolCallConfirmationDetails['onConfirm']>[1],
           ) => {
-            this.pendingApprovals.delete(event.callId);
+            this.core.deletePendingApproval(event.callId);
             // Nudge the UI to re-render so the tool transitions visually
             // from Confirming → Executing without waiting for the first
             // real TOOL_OUTPUT_UPDATE from the tool's execution.
-            this.core.eventEmitter?.emit(AgentEventType.TOOL_OUTPUT_UPDATE, {
+            this.core.eventEmitter.emit(AgentEventType.TOOL_OUTPUT_UPDATE, {
               subagentId: this.core.subagentId,
               round: event.round,
               callId: event.callId,
               outputChunk: '',
               timestamp: Date.now(),
-            } as AgentToolOutputUpdateEvent);
+            });
             await event.respond(outcome, payload);
             // When the user denies a tool, cancel the round immediately
             // so the agent doesn't waste a turn "acknowledging" the denial.
@@ -477,36 +575,47 @@ export class AgentInteractive {
           },
         } as ToolCallConfirmationDetails;
 
-        this.pendingApprovals.set(event.callId, fullDetails);
+        this.core.setPendingApproval(event.callId, fullDetails);
       },
     );
   }
 }
 
+// Total on purpose: a new AgentTerminateMode has to pick a severity here,
+// or `tsc` fails. `null` means "worded nowhere, or reported elsewhere" —
+// GOAL never reaches this function, and a level on CANCELLED would
+// double-report what cancelCurrentRound() already warned about.
+const TERMINATE_MODE_LEVEL: Record<
+  AgentTerminateMode,
+  'warning' | 'error' | null
+> = {
+  [AgentTerminateMode.MAX_TURNS]: 'warning',
+  [AgentTerminateMode.TIMEOUT]: 'warning',
+  [AgentTerminateMode.ERROR]: 'error',
+  [AgentTerminateMode.LOOP_DETECTED]: 'error',
+  [AgentTerminateMode.GOAL]: null,
+  [AgentTerminateMode.CANCELLED]: null,
+  [AgentTerminateMode.SHUTDOWN]: null,
+  [AgentTerminateMode.HOOK_STOPPED]: 'warning',
+};
+
 /**
  * Map a non-GOAL terminate mode to a visible status message for the UI,
- * or return null to suppress the message entirely.
+ * or return null to suppress the message entirely. The wording is shared
+ * with the non-interactive callers; only the severity is decided here.
  *
- * CANCELLED is suppressed here because cancelCurrentRound() already emits
- * its own warning. SHUTDOWN is suppressed as a normal lifecycle end.
+ * CANCELLED and SHUTDOWN have no wording, so they stay suppressed:
+ * cancelCurrentRound() already emits its own warning, and SHUTDOWN is a
+ * normal lifecycle end.
  */
 function terminateModeMessage(
   mode: AgentTerminateMode,
+  loopType?: LoopType | null,
 ): { text: string; level: 'info' | 'warning' | 'error' } | null {
-  switch (mode) {
-    case AgentTerminateMode.MAX_TURNS:
-      return {
-        text: 'Agent stopped: maximum turns reached.',
-        level: 'warning',
-      };
-    case AgentTerminateMode.TIMEOUT:
-      return { text: 'Agent stopped: time limit reached.', level: 'warning' };
-    case AgentTerminateMode.ERROR:
-      return { text: 'Agent stopped due to an error.', level: 'error' };
-    case AgentTerminateMode.CANCELLED:
-    case AgentTerminateMode.SHUTDOWN:
-      return null;
-    default:
-      return null;
-  }
+  const text = describeAgentTerminateReason(mode, loopType);
+  const level = TERMINATE_MODE_LEVEL[mode];
+  // Wording and severity live in different files; a mode missing either
+  // stays silent rather than being guessed at.
+  if (!text || !level) return null;
+  return { text, level };
 }

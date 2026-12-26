@@ -4,10 +4,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { theme } from '../../semantic-colors.js';
 import { Box, Text } from 'ink';
 import { useUIState } from '../../contexts/UIStateContext.js';
 import { ExtensionUpdateState } from '../../state/extensions.js';
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
+import { getExtensionDisplayName } from '@qwen-code/qwen-code-core/extension/i18n.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import { getCurrentLanguage } from '../../../i18n/index.js';
 
 const debugLogger = createDebugLogger('EXTENSIONS_LIST');
 
@@ -27,27 +30,30 @@ export const ExtensionsList = () => {
           const state = extensionsUpdateState.get(ext.name);
           const isActive = ext.isActive;
           const activeString = isActive ? 'active' : 'disabled';
-          const activeColor = isActive ? 'green' : 'grey';
+          const activeColor = isActive
+            ? theme.status.success
+            : theme.text.secondary;
 
-          let stateColor = 'gray';
+          let stateColor = theme.text.secondary;
           const stateText = state || 'unknown state';
 
           switch (state) {
             case ExtensionUpdateState.CHECKING_FOR_UPDATES:
             case ExtensionUpdateState.UPDATING:
-              stateColor = 'cyan';
+              stateColor = theme.text.link;
               break;
             case ExtensionUpdateState.UPDATE_AVAILABLE:
             case ExtensionUpdateState.UPDATED_NEEDS_RESTART:
-              stateColor = 'yellow';
+            case ExtensionUpdateState.UPDATED_WITH_WARNINGS:
+              stateColor = theme.status.warning;
               break;
             case ExtensionUpdateState.ERROR:
-              stateColor = 'red';
+              stateColor = theme.status.error;
               break;
             case ExtensionUpdateState.UP_TO_DATE:
             case ExtensionUpdateState.NOT_UPDATABLE:
             case ExtensionUpdateState.UPDATED:
-              stateColor = 'green';
+              stateColor = theme.status.success;
               break;
             default:
               debugLogger.error(`Unhandled ExtensionUpdateState ${state}`);
@@ -57,7 +63,9 @@ export const ExtensionsList = () => {
           return (
             <Box key={ext.name} flexDirection="column" marginBottom={1}>
               <Text>
-                <Text color="cyan">{`${ext.name} (v${ext.version})`}</Text>
+                <Text
+                  color={theme.text.link}
+                >{`${getExtensionDisplayName(ext, getCurrentLanguage())} (v${ext.version})`}</Text>
                 <Text color={activeColor}>{` - ${activeString}`}</Text>
                 {<Text color={stateColor}>{` (${stateText})`}</Text>}
               </Text>

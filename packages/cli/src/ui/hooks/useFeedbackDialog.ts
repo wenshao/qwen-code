@@ -1,20 +1,14 @@
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback, useEffect, useRef } from 'react';
 import * as fs from 'node:fs';
-import {
-  type Config,
-  createDebugLogger,
-  logUserFeedback,
-  UserFeedbackEvent,
-  type UserFeedbackRating,
-  isNodeError,
-  AuthType,
-} from '@qwen-code/qwen-code-core';
+import type { Config } from '@qwen-code/qwen-code-core/config/config.js';
+import { Storage } from '@qwen-code/qwen-code-core/config/storage.js';
+import { logUserFeedback } from '@qwen-code/qwen-code-core/telemetry/loggers.js';
+import { UserFeedbackEvent } from '@qwen-code/qwen-code-core/telemetry/types.js';
+import type { UserFeedbackRating } from '@qwen-code/qwen-code-core/telemetry/types.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import { isNodeError } from '@qwen-code/qwen-code-core/utils/errors.js';
 import { StreamingState, MessageType, type HistoryItem } from '../types.js';
-import {
-  SettingScope,
-  type LoadedSettings,
-  USER_SETTINGS_PATH,
-} from '../../config/settings.js';
+import { SettingScope, type LoadedSettings } from '../../config/settings.js';
 import type { SessionStatsState } from '../contexts/SessionContext.js';
 import { FEEDBACK_OPTIONS } from '../FeedbackDialog.js';
 import stripJsonComments from 'strip-json-comments';
@@ -38,8 +32,9 @@ const lastMessageIsAIResponse = (history: HistoryItem[]): boolean =>
  */
 const getFeedbackLastShownTimestampFromFile = (): number => {
   try {
-    if (fs.existsSync(USER_SETTINGS_PATH)) {
-      const content = fs.readFileSync(USER_SETTINGS_PATH, 'utf-8');
+    const userSettingsPath = Storage.getGlobalSettingsPath();
+    if (fs.existsSync(userSettingsPath)) {
+      const content = fs.readFileSync(userSettingsPath, 'utf-8');
       const settings = JSON.parse(stripJsonComments(content));
       return settings?.ui?.feedbackLastShownTimestamp ?? 0;
     }
@@ -71,11 +66,11 @@ const shouldShowFeedbackBasedOnFatigue = (): boolean => {
  * Check if the session meets the minimum requirements for showing feedback
  * Either tool calls > 10 OR user messages > 5
  */
-const meetsMinimumSessionRequirements = (
+export const meetsMinimumSessionRequirements = (
   sessionStats: SessionStatsState,
 ): boolean => {
   const toolCallsCount = sessionStats.metrics.tools.totalCalls;
-  const userMessagesCount = sessionStats.promptCount;
+  const userMessagesCount = sessionStats.userPromptCount;
 
   return (
     toolCallsCount > MIN_TOOL_CALLS || userMessagesCount > MIN_USER_MESSAGES
@@ -99,25 +94,31 @@ export const useFeedbackDialog = ({
 }: UseFeedbackDialogProps) => {
   // Feedback dialog state
   const [isFeedbackDialogOpen, setIsFeedbackDialogOpen] = useState(false);
+  const acceptingFeedback = useRef(false);
   const [isFeedbackDismissedTemporarily, setIsFeedbackDismissedTemporarily] =
     useState(false);
 
   const openFeedbackDialog = useCallback(() => {
+    acceptingFeedback.current = true;
     setIsFeedbackDialogOpen(true);
   }, []);
 
-  const closeFeedbackDialog = useCallback(
-    () => setIsFeedbackDialogOpen(false),
-    [],
-  );
+  const closeFeedbackDialog = useCallback(() => {
+    acceptingFeedback.current = false;
+    setIsFeedbackDialogOpen(false);
+  }, []);
 
   const temporaryCloseFeedbackDialog = useCallback(() => {
-    setIsFeedbackDialogOpen(false);
+    closeFeedbackDialog();
     setIsFeedbackDismissedTemporarily(true);
-  }, []);
+  }, [closeFeedbackDialog]);
 
   const submitFeedback = useCallback(
     (rating: number) => {
+      // A click and a number key can arrive before React renders the dismissal.
+      if (!acceptingFeedback.current) return;
+      closeFeedbackDialog();
+
       // Only create and log feedback event for ratings 1-3 (GOOD, BAD, FINE)
       // Rating 0 (DISMISS) should not trigger any telemetry
       if (rating >= FEEDBACK_OPTIONS.GOOD && rating <= FEEDBACK_OPTIONS.FINE) {
@@ -137,8 +138,6 @@ export const useFeedbackDialog = ({
         'ui.feedbackLastShownTimestamp',
         Date.now(),
       );
-
-      closeFeedbackDialog();
     },
     [closeFeedbackDialog, sessionStats.sessionId, config, settings],
   );
@@ -147,16 +146,14 @@ export const useFeedbackDialog = ({
     const checkAndShowFeedback = () => {
       if (streamingState === StreamingState.Idle && history.length > 0) {
         // Show feedback dialog if:
-        // 1. User is authenticated via QWEN_OAUTH
-        // 2. Qwen logger is enabled (required for feedback submission)
-        // 3. User feedback is enabled in settings
-        // 4. The last message is an AI response
-        // 5. Random chance (25% probability)
-        // 6. Meets minimum requirements (tool calls > 10 OR user messages > 5)
-        // 7. Fatigue mechanism allows showing (not shown recently across sessions)
-        // 8. Not temporarily dismissed
+        // 1. Qwen logger is enabled (required for feedback submission)
+        // 2. User feedback is enabled in settings
+        // 3. The last message is an AI response
+        // 4. Random chance (25% probability)
+        // 5. Meets minimum requirements (tool calls > 10 OR user messages > 5)
+        // 6. Fatigue mechanism allows showing (not shown recently across sessions)
+        // 7. Not temporarily dismissed
         if (
-          config.getAuthType() !== AuthType.QWEN_OAUTH ||
           !config.getUsageStatisticsEnabled() ||
           settings.merged.ui?.enableUserFeedback === false ||
           !lastMessageIsAIResponse(history) ||

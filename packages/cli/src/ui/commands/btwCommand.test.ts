@@ -5,13 +5,18 @@
  */
 
 import { vi, describe, it, expect, beforeEach } from 'vitest';
+import type { Config } from '@qwen-code/qwen-code-core/config/config.js';
+import type {
+  BtwRunParams,
+  BtwRunResult,
+} from '@qwen-code/qwen-code-core/agents/btw-session.js';
 import { btwCommand } from './btwCommand.js';
 import { type CommandContext } from './types.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
 import { CommandKind } from './types.js';
-import { MessageType } from '../types.js';
+import { MessageType, type HistoryItemBtw } from '../types.js';
 
-vi.mock('../../i18n/index.js', () => ({
+vi.mock('@qwen-code/serve/support/i18n/index.js', () => ({
   t: (key: string, params?: Record<string, string>) => {
     if (params) {
       return Object.entries(params).reduce(
@@ -23,491 +28,271 @@ vi.mock('../../i18n/index.js', () => ({
   },
 }));
 
+const { runner, recordBtwUse } = vi.hoisted(() => ({
+  runner: vi.fn<(params: BtwRunParams) => Promise<BtwRunResult | null>>(),
+  recordBtwUse: vi.fn(),
+}));
+
+vi.mock('../../services/tips/index.js', () => ({ recordBtwUse }));
+
+vi.mock(
+  '@qwen-code/qwen-code-core/agents/btw-session.js',
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import('@qwen-code/qwen-code-core/agents/btw-session.js')
+      >();
+    const sessions = new WeakMap<
+      Config,
+      InstanceType<typeof actual.BtwSession>
+    >();
+    return {
+      ...actual,
+      getBtwSession: (config: Config) => {
+        let session = sessions.get(config);
+        if (!session) {
+          session = new actual.BtwSession(config, runner);
+          sessions.set(config, session);
+        }
+        return session;
+      },
+    };
+  },
+);
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 describe('btwCommand', () => {
   let mockContext: CommandContext;
-  let mockGenerateContent: ReturnType<typeof vi.fn>;
-  let mockGetHistory: ReturnType<typeof vi.fn>;
+
   const createConfig = (overrides: Record<string, unknown> = {}) => ({
-    getGeminiClient: () => ({
-      getHistory: mockGetHistory,
-      generateContent: mockGenerateContent,
-    }),
     getModel: () => 'test-model',
     getSessionId: () => 'test-session-id',
     ...overrides,
   });
 
+  const lastBtw = () =>
+    (
+      vi.mocked(mockContext.ui.setBtwItem).mock.calls.at(-1)?.[0] as
+        | HistoryItemBtw
+        | null
+        | undefined
+    )?.btw;
+
   beforeEach(() => {
     vi.clearAllMocks();
-
-    mockGenerateContent = vi.fn();
-    mockGetHistory = vi.fn().mockReturnValue([]);
-
     mockContext = createMockCommandContext({
-      services: {
-        config: createConfig(),
-      },
+      services: { config: createConfig() },
     });
   });
 
   it('should have correct metadata', () => {
     expect(btwCommand.name).toBe('btw');
     expect(btwCommand.kind).toBe(CommandKind.BUILT_IN);
-    expect(btwCommand.description).toBeTruthy();
   });
 
-  it('should return error when no question is provided', async () => {
-    const result = await btwCommand.action!(mockContext, '');
-
-    expect(result).toEqual({
+  it('should return usage when no question is provided and nothing to reopen', async () => {
+    expect(await btwCommand.action!(mockContext, '  ')).toEqual({
       type: 'message',
       messageType: 'error',
       content: 'Please provide a question. Usage: /btw <your question>',
     });
   });
 
-  it('should return error when only whitespace is provided', async () => {
-    const result = await btwCommand.action!(mockContext, '   ');
-
-    expect(result).toEqual({
-      type: 'message',
+  it('should return error when question exceeds BTW_MAX_INPUT_LENGTH', async () => {
+    expect(
+      await btwCommand.action!(mockContext, 'x'.repeat(4097)),
+    ).toMatchObject({
       messageType: 'error',
-      content: 'Please provide a question. Usage: /btw <your question>',
+      content: 'Question too long (max 4096 chars)',
     });
   });
 
   it('should return error when config is not loaded', async () => {
-    const noConfigContext = createMockCommandContext({
-      services: { config: null },
-    });
-
-    const result = await btwCommand.action!(noConfigContext, 'test question');
-
-    expect(result).toEqual({
-      type: 'message',
+    mockContext = createMockCommandContext({ services: { config: null } });
+    expect(await btwCommand.action!(mockContext, 'hi')).toMatchObject({
       messageType: 'error',
       content: 'Config not loaded.',
     });
   });
 
-  it('should return error when model is not configured', async () => {
-    const noModelContext = createMockCommandContext({
-      services: {
-        config: createConfig({
-          getModel: () => '',
-        }),
-      },
-    });
-
-    const result = await btwCommand.action!(noModelContext, 'test question');
-
-    expect(result).toEqual({
-      type: 'message',
-      messageType: 'error',
-      content: 'No model configured.',
-    });
-  });
-
   describe('interactive mode', () => {
-    const flushPromises = () =>
-      new Promise<void>((resolve) => setTimeout(resolve, 0));
-
-    it('should set btwItem and update it on success', async () => {
-      mockGenerateContent.mockResolvedValue({
-        candidates: [
-          {
-            content: {
-              parts: [{ text: 'The answer is 42.' }],
-            },
-          },
-        ],
+    it('streams into the btw area and shows the answer without blocking', async () => {
+      const result = deferred<BtwRunResult>();
+      let params: BtwRunParams | undefined;
+      runner.mockImplementation((p) => {
+        params = p;
+        return result.promise;
       });
 
-      await btwCommand.action!(mockContext, 'what is the meaning of life?');
-
-      // Action returns immediately; btwItem is set synchronously
-      expect(mockContext.ui.setBtwItem).toHaveBeenCalledWith({
-        type: MessageType.BTW,
-        btw: {
-          question: 'what is the meaning of life?',
-          answer: '',
-          isPending: true,
-        },
+      expect(await btwCommand.action!(mockContext, 'why?')).toBeUndefined();
+      expect(lastBtw()).toMatchObject({
+        question: 'why?',
+        answer: '',
+        isPending: true,
       });
+      expect(mockContext.ui.btwAbortControllerRef.current).toBeInstanceOf(
+        AbortController,
+      );
+      expect(recordBtwUse).toHaveBeenCalledTimes(1);
 
-      // pendingItem should NOT be used
-      expect(mockContext.ui.setPendingItem).not.toHaveBeenCalled();
+      await params!.onText('because');
+      expect(lastBtw()).toMatchObject({ answer: 'because', isPending: true });
 
-      await flushPromises();
-
-      // On success, setBtwItem is called with the completed answer
-      expect(mockContext.ui.setBtwItem).toHaveBeenCalledWith({
+      result.resolve({ text: 'because' });
+      await flush();
+      expect(
+        vi.mocked(mockContext.ui.setBtwItem).mock.calls.at(-1)?.[0],
+      ).toEqual({
         type: MessageType.BTW,
         btw: {
-          question: 'what is the meaning of life?',
-          answer: 'The answer is 42.',
+          question: 'why?',
+          answer: 'because',
           isPending: false,
+          historyCount: 0,
         },
       });
-
-      // addItem should NOT be called (btw stays in fixed area, not in history)
-      expect(mockContext.ui.addItem).not.toHaveBeenCalled();
     });
 
-    it('should pass conversation history to generateContent', async () => {
-      const history = [
-        { role: 'user', parts: [{ text: 'Hello' }] },
-        { role: 'model', parts: [{ text: 'Hi!' }] },
-      ];
-      mockGetHistory.mockReturnValue(history);
-      mockGenerateContent.mockResolvedValue({
-        candidates: [{ content: { parts: [{ text: 'answer' }] } }],
+    it('keeps an earlier question running when a new one starts', async () => {
+      const results: Array<ReturnType<typeof deferred<BtwRunResult>>> = [];
+      runner.mockImplementation(() => {
+        const result = deferred<BtwRunResult>();
+        results.push(result);
+        return result.promise;
       });
 
-      await btwCommand.action!(mockContext, 'my question');
-      await flushPromises();
+      await btwCommand.action!(mockContext, 'first?');
+      await btwCommand.action!(mockContext, 'second?');
+      results[0].resolve({ text: 'first answer' });
+      results[1].resolve({ text: 'second answer' });
+      await flush();
 
-      expect(mockGenerateContent).toHaveBeenCalledWith(
-        [
-          ...history,
-          {
-            role: 'user',
-            parts: [
-              {
-                text: expect.stringContaining('my question'),
-              },
-            ],
-          },
-        ],
-        {},
-        expect.any(AbortSignal),
-        'test-model',
-        expect.stringMatching(/^test-session-id########btw-/),
-      );
-    });
-
-    it('should trim history to last 20 messages for long conversations', async () => {
-      // Build 24 history entries — exceeds the 20-message limit
-      const longHistory = Array.from({ length: 12 }, (_, i) => [
-        { role: 'user', parts: [{ text: `Q${i}` }] },
-        { role: 'model', parts: [{ text: `A${i}` }] },
-      ]).flat();
-      mockGetHistory.mockReturnValue(longHistory);
-      mockGenerateContent.mockResolvedValue({
-        candidates: [{ content: { parts: [{ text: 'answer' }] } }],
+      expect(lastBtw()).toMatchObject({
+        question: 'second?',
+        answer: 'second answer',
+        historyCount: 1,
       });
-
-      await btwCommand.action!(mockContext, 'test');
-      await flushPromises();
-
-      const calledContents = mockGenerateContent.mock.calls[0][0];
-      // 20 history entries + 1 btw question = 21
-      expect(calledContents).toHaveLength(21);
-      // First entry should be user (Q2, since slice(-20) on 24 starts at index 4)
-      expect(calledContents[0].role).toBe('user');
-      expect(calledContents[0].parts[0].text).toBe('Q2');
     });
 
-    it('should trim history and skip leading model entry to preserve alternation', async () => {
-      // Build 21 entries: 10 full turns + 1 trailing user message.
-      // slice(-20) yields [M0, U1, M1, ..., U9, M9, U10] — starts with model.
-      // trimHistory should drop that leading model entry.
-      const oddHistory = [
-        ...Array.from({ length: 11 }, (_, i) => [
-          { role: 'user', parts: [{ text: `Q${i}` }] },
-          { role: 'model', parts: [{ text: `A${i}` }] },
-        ]).flat(),
-      ].slice(0, 21); // [U0, M0, U1, M1, ..., U9, M9, U10]
-      expect(oddHistory).toHaveLength(21);
+    it('threads earlier answers and reopens the last one with a bare /btw', async () => {
+      runner.mockResolvedValueOnce({ text: 'one' });
+      runner.mockResolvedValueOnce({ text: 'two' });
 
-      mockGetHistory.mockReturnValue(oddHistory);
-      mockGenerateContent.mockResolvedValue({
-        candidates: [{ content: { parts: [{ text: 'answer' }] } }],
+      await btwCommand.action!(mockContext, 'first?');
+      await flush();
+      await btwCommand.action!(mockContext, 'second?');
+      await flush();
+      expect(runner.mock.calls[1][0].history).toEqual([
+        { question: 'first?', response: 'one' },
+      ]);
+
+      vi.mocked(mockContext.ui.setBtwItem).mockClear();
+      expect(await btwCommand.action!(mockContext, '')).toBeUndefined();
+      expect(lastBtw()).toMatchObject({
+        question: 'second?',
+        answer: 'two',
+        isPending: false,
       });
-
-      await btwCommand.action!(mockContext, 'test');
-      await flushPromises();
-
-      const calledContents = mockGenerateContent.mock.calls[0][0];
-      // slice(-20) = 20 entries starting with M0 (model) → slice(1) = 19, + 1 btw = 20
-      expect(calledContents).toHaveLength(20);
-      expect(calledContents[0].role).toBe('user');
-      expect(calledContents[0].parts[0].text).toBe('Q1');
     });
 
-    it('should add error item on failure and clear btwItem', async () => {
-      mockGenerateContent.mockRejectedValue(new Error('API error'));
-
-      await btwCommand.action!(mockContext, 'test question');
-      await flushPromises();
-
-      // btwItem should be cleared on error
-      expect(mockContext.ui.setBtwItem).toHaveBeenCalledWith(null);
-
-      // Error goes to history
-      expect(mockContext.ui.addItem).toHaveBeenCalledWith(
-        {
-          type: MessageType.ERROR,
-          text: 'Failed to answer btw question: API error',
-        },
-        expect.any(Number),
-      );
-    });
-
-    it('should handle non-Error exceptions', async () => {
-      mockGenerateContent.mockRejectedValue('string error');
-
-      await btwCommand.action!(mockContext, 'test question');
-      await flushPromises();
-
-      expect(mockContext.ui.addItem).toHaveBeenCalledWith(
-        {
-          type: MessageType.ERROR,
-          text: 'Failed to answer btw question: string error',
-        },
-        expect.any(Number),
-      );
-    });
-
-    it('should not block when another pendingItem exists', async () => {
-      const busyContext = createMockCommandContext({
-        services: {
-          config: createConfig(),
-        },
-        ui: {
-          pendingItem: { type: 'info' },
-        },
-      });
-
-      mockGenerateContent.mockResolvedValue({
-        candidates: [{ content: { parts: [{ text: 'answer' }] } }],
-      });
-
-      // btw should NOT be blocked by pendingItem anymore
-      const result = await btwCommand.action!(busyContext, 'test question');
-      expect(result).toBeUndefined();
-      expect(busyContext.ui.setBtwItem).toHaveBeenCalled();
-    });
-
-    it('should not update btwItem when cancelled via btwAbortControllerRef', async () => {
-      mockGenerateContent.mockImplementation(
-        () =>
-          new Promise((resolve) =>
-            setTimeout(
-              () =>
-                resolve({
-                  candidates: [
-                    { content: { parts: [{ text: 'late answer' }] } },
-                  ],
-                }),
-              50,
+    it('cancels the shown request through cancelBtw', async () => {
+      runner.mockImplementation(
+        (params) =>
+          new Promise((_, reject) =>
+            params.signal.addEventListener('abort', () =>
+              reject(new DOMException('aborted', 'AbortError')),
             ),
           ),
       );
 
-      await btwCommand.action!(mockContext, 'test question');
-
-      // The btw command should have registered its AbortController
-      expect(mockContext.ui.btwAbortControllerRef.current).toBeInstanceOf(
-        AbortController,
-      );
-
-      // Simulate user pressing ESC: cancel the in-flight btw
+      await btwCommand.action!(mockContext, 'why?');
       mockContext.ui.btwAbortControllerRef.current!.abort();
+      await flush();
 
-      await flushPromises();
-
-      // setBtwItem should only have the initial pending call (no completion)
-      expect(mockContext.ui.setBtwItem).toHaveBeenCalledTimes(1);
-      expect(mockContext.ui.addItem).not.toHaveBeenCalled();
-    });
-
-    it('should clear btwAbortControllerRef after successful completion', async () => {
-      mockGenerateContent.mockResolvedValue({
-        candidates: [{ content: { parts: [{ text: 'answer' }] } }],
-      });
-
-      await btwCommand.action!(mockContext, 'test question');
-
-      // Ref is set during the call
-      expect(mockContext.ui.btwAbortControllerRef.current).toBeInstanceOf(
-        AbortController,
-      );
-
-      await flushPromises();
-
-      // After completion, ref should be cleaned up
-      expect(mockContext.ui.btwAbortControllerRef.current).toBeNull();
-    });
-
-    it('should clear btwAbortControllerRef after error', async () => {
-      mockGenerateContent.mockRejectedValue(new Error('API error'));
-
-      await btwCommand.action!(mockContext, 'test question');
-
-      expect(mockContext.ui.btwAbortControllerRef.current).toBeInstanceOf(
-        AbortController,
-      );
-
-      await flushPromises();
-
-      expect(mockContext.ui.btwAbortControllerRef.current).toBeNull();
-    });
-
-    it('should cancel previous btw when starting a new one', async () => {
-      mockGenerateContent.mockResolvedValue({
-        candidates: [{ content: { parts: [{ text: 'answer' }] } }],
-      });
-
-      await btwCommand.action!(mockContext, 'first question');
-
-      // cancelBtw should have been called to clean up any previous btw
-      expect(mockContext.ui.cancelBtw).toHaveBeenCalledTimes(1);
-
-      // Second btw call
-      await btwCommand.action!(mockContext, 'second question');
-
-      // cancelBtw called again for the second invocation
-      expect(mockContext.ui.cancelBtw).toHaveBeenCalledTimes(2);
-    });
-
-    it('should return fallback text when response has no parts', async () => {
-      mockGenerateContent.mockResolvedValue({
-        candidates: [{ content: { parts: [] } }],
-      });
-
-      await btwCommand.action!(mockContext, 'test question');
-      await flushPromises();
-
-      expect(mockContext.ui.setBtwItem).toHaveBeenCalledWith({
-        type: MessageType.BTW,
-        btw: {
-          question: 'test question',
-          answer: 'No response received.',
-          isPending: false,
-        },
-      });
-    });
-
-    it('should return void immediately without blocking', async () => {
-      mockGenerateContent.mockResolvedValue({
-        candidates: [{ content: { parts: [{ text: 'answer' }] } }],
-      });
-
-      const result = await btwCommand.action!(mockContext, 'test question');
-
-      expect(result).toBeUndefined();
-
-      // Only the pending setBtwItem called so far
-      expect(mockContext.ui.setBtwItem).toHaveBeenCalledTimes(1);
-
-      await flushPromises();
-
-      // Now the completed setBtwItem has been called
-      expect(mockContext.ui.setBtwItem).toHaveBeenCalledTimes(2);
-    });
-  });
-
-  describe('non-interactive mode', () => {
-    let nonInteractiveContext: CommandContext;
-
-    beforeEach(() => {
-      nonInteractiveContext = createMockCommandContext({
-        executionMode: 'non_interactive',
-        services: {
-          config: createConfig(),
-        },
-      });
-    });
-
-    it('should return info message on success', async () => {
-      mockGenerateContent.mockResolvedValue({
-        candidates: [{ content: { parts: [{ text: 'the answer' }] } }],
-      });
-
-      const result = await btwCommand.action!(
-        nonInteractiveContext,
-        'my question',
-      );
-
-      expect(result).toEqual({
-        type: 'message',
-        messageType: 'info',
-        content: 'btw> my question\nthe answer',
-      });
-    });
-
-    it('should return error message on failure', async () => {
-      mockGenerateContent.mockRejectedValue(new Error('network error'));
-
-      const result = await btwCommand.action!(
-        nonInteractiveContext,
-        'my question',
-      );
-
-      expect(result).toEqual({
-        type: 'message',
+      expect(runner.mock.calls[0][0].signal.aborted).toBe(true);
+      // Nothing to reopen: the cancelled question never became history.
+      expect(await btwCommand.action!(mockContext, '')).toMatchObject({
         messageType: 'error',
-        content: 'Failed to answer btw question: network error',
+      });
+    });
+
+    it('shows a failure in the btw area without recording it', async () => {
+      runner.mockRejectedValue(new Error('rate limited'));
+
+      await btwCommand.action!(mockContext, 'why?');
+      await flush();
+
+      expect(lastBtw()).toMatchObject({
+        answer: '(API error: rate limited)',
+        isError: true,
+        isPending: false,
       });
     });
   });
 
   describe('acp mode', () => {
-    let acpContext: CommandContext;
-
     beforeEach(() => {
-      acpContext = createMockCommandContext({
+      mockContext = createMockCommandContext({
+        services: { config: createConfig() },
         executionMode: 'acp',
-        services: {
-          config: createConfig(),
-        },
       });
     });
 
-    it('should return stream_messages generator on success', async () => {
-      mockGenerateContent.mockResolvedValue({
-        candidates: [{ content: { parts: [{ text: 'streamed answer' }] } }],
+    it('returns the answer as a message', async () => {
+      runner.mockResolvedValue({ text: 'answer' });
+      expect(await btwCommand.action!(mockContext, 'why?')).toEqual({
+        type: 'message',
+        messageType: 'info',
+        content: 'answer',
       });
-
-      const result = (await btwCommand.action!(acpContext, 'my question')) as {
-        type: string;
-        messages: AsyncGenerator;
-      };
-
-      expect(result.type).toBe('stream_messages');
-
-      const messages = [];
-      for await (const msg of result.messages) {
-        messages.push(msg);
-      }
-
-      expect(messages).toEqual([
-        { messageType: 'info', content: 'Thinking...' },
-        { messageType: 'info', content: 'btw> my question\nstreamed answer' },
-      ]);
+      expect(mockContext.ui.setBtwItem).not.toHaveBeenCalled();
+      expect(recordBtwUse).not.toHaveBeenCalled();
     });
 
-    it('should yield error message on failure', async () => {
-      mockGenerateContent.mockRejectedValue(new Error('api failure'));
+    it('returns the no-response fallback when the model returns no text', async () => {
+      runner.mockResolvedValue({ text: null });
+      expect(await btwCommand.action!(mockContext, 'why?')).toEqual({
+        type: 'message',
+        messageType: 'info',
+        content: 'No response received.',
+      });
+    });
 
-      const result = (await btwCommand.action!(acpContext, 'my question')) as {
-        type: string;
-        messages: AsyncGenerator;
-      };
+    it('returns an error message on failure', async () => {
+      runner.mockRejectedValue(new Error('boom'));
+      expect(await btwCommand.action!(mockContext, 'why?')).toEqual({
+        type: 'message',
+        messageType: 'error',
+        content: 'Failed to answer btw question: boom',
+      });
+    });
 
-      const messages = [];
-      for await (const msg of result.messages) {
-        messages.push(msg);
-      }
+    it('returns an error when no conversation context exists', async () => {
+      runner.mockResolvedValue(null);
+      expect(await btwCommand.action!(mockContext, 'why?')).toMatchObject({
+        messageType: 'error',
+        content:
+          'Failed to answer btw question: No conversation context available for /btw',
+      });
+    });
 
-      expect(messages).toEqual([
-        { messageType: 'info', content: 'Thinking...' },
-        {
-          messageType: 'error',
-          content: 'Failed to answer btw question: api failure',
-        },
-      ]);
+    it('does not reopen with a bare /btw', async () => {
+      runner.mockResolvedValue({ text: 'answer' });
+      await btwCommand.action!(mockContext, 'why?');
+      expect(await btwCommand.action!(mockContext, '')).toMatchObject({
+        messageType: 'error',
+      });
     });
   });
 });

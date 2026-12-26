@@ -27,7 +27,12 @@ import { ANSI } from './ansi.js';
 import { ANSILight } from './ansi-light.js';
 import { NoColorTheme } from './no-color.js';
 import process from 'node:process';
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import {
+  type DetectedTheme,
+  detectTerminalTheme,
+  detectTerminalThemeAsync,
+} from './detect-terminal-theme.js';
 
 const debugLogger = createDebugLogger('THEME_MANAGER');
 
@@ -38,6 +43,25 @@ export interface ThemeDisplay {
 }
 
 export const DEFAULT_THEME: Theme = QwenDark;
+export const AUTO_THEME_NAME = 'auto';
+
+const themePairs = [
+  [QwenDark, QwenLight],
+  [DefaultDark, DefaultLight],
+  [GitHubDark, GitHubLight],
+  [AyuDark, AyuLight],
+  [ANSI, ANSILight],
+];
+
+function isPathWithinDirectory(parent: string, child: string): boolean {
+  const relativePath = path.relative(parent, child);
+  return (
+    relativePath === '' ||
+    (!relativePath.startsWith(`..${path.sep}`) &&
+      relativePath !== '..' &&
+      !path.isAbsolute(relativePath))
+  );
+}
 
 class ThemeManager {
   private readonly availableThemes: Theme[];
@@ -114,15 +138,82 @@ class ThemeManager {
   /**
    * Sets the active theme.
    * @param themeName The name of the theme to set as active.
+   *   If themeName is 'auto', detects the terminal theme and selects
+   *   Qwen Dark or Qwen Light accordingly.
    * @returns True if the theme was successfully set, false otherwise.
    */
   setActiveTheme(themeName: string | undefined): boolean {
+    if (themeName === AUTO_THEME_NAME) {
+      this.activeTheme = this.resolveAutoTheme();
+      debugLogger.info(`Auto-detected theme: ${this.activeTheme.name}`);
+      return true;
+    }
     const theme = this.findThemeByName(themeName);
     if (!theme) {
       return false;
     }
     this.activeTheme = theme;
     return true;
+  }
+
+  /**
+   * Cached auto-detection result. Populated by the async probe at startup
+   * (which includes OSC 11) and reused by subsequent sync resolutions so
+   * reselecting Auto in the /theme dialog never contradicts what was shown
+   * when the app first rendered.
+   */
+  private cachedAutoDetection: 'dark' | 'light' | undefined;
+
+  // Created only for interactive sessions. Markdown caches use Theme identity.
+  private terminalThemes?: Map<Theme, Theme>;
+
+  private fallbackTheme: DetectedTheme | undefined;
+
+  private resolveAutoTheme(): Theme {
+    const detected = this.cachedAutoDetection ?? detectTerminalTheme();
+    return detected === 'light' ? QwenLight : QwenDark;
+  }
+
+  async initializeTerminalTheme(configuredTheme?: string): Promise<void> {
+    this.cachedAutoDetection = await detectTerminalThemeAsync();
+    this.terminalThemes = new Map();
+    if (!configuredTheme || configuredTheme === AUTO_THEME_NAME) {
+      this.activeTheme = this.resolveAutoTheme();
+    }
+  }
+
+  // The desktop appearance is a useful palette fallback, but does not tell
+  // us whether the terminal's native text will contrast with a painted box.
+  getTerminalBackgroundType(): DetectedTheme {
+    return (
+      this.cachedAutoDetection ?? (this.fallbackTheme ??= detectTerminalTheme())
+    );
+  }
+
+  getDetectedTerminalBackground(): DetectedTheme | undefined {
+    return this.cachedAutoDetection;
+  }
+
+  private terminalTheme(selected: Theme): Theme {
+    const background = this.getDetectedTerminalBackground();
+    if (
+      !this.terminalThemes ||
+      selected.type === 'custom' ||
+      selected.type === background
+    ) {
+      return selected;
+    }
+    const cached = this.terminalThemes.get(selected);
+    if (cached) return cached;
+
+    const pair =
+      themePairs.find((variants) => variants.includes(selected)) ??
+      themePairs[0];
+    const palette =
+      pair.find((variant) => variant.type === background) ?? selected;
+    const resolved = palette.onNativeBackground(selected.name, !!background);
+    this.terminalThemes.set(selected, resolved);
+    return resolved;
   }
 
   /**
@@ -143,13 +234,13 @@ class ThemeManager {
       );
 
       if (isBuiltIn || isCustom) {
-        return this.activeTheme;
+        return this.terminalTheme(this.activeTheme);
       }
     }
 
     // Fallback to default if no active theme or if it's no longer valid.
     this.activeTheme = DEFAULT_THEME;
-    return this.activeTheme;
+    return this.terminalTheme(this.activeTheme);
   }
 
   /**
@@ -262,7 +353,7 @@ class ThemeManager {
 
       // 2. Perform security check.
       const homeDir = path.resolve(os.homedir());
-      if (!canonicalPath.startsWith(homeDir)) {
+      if (!isPathWithinDirectory(homeDir, canonicalPath)) {
         debugLogger.warn(
           `Theme file at "${themePath}" is outside your home directory. ` +
             `Only load themes from trusted sources.`,

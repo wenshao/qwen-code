@@ -6,6 +6,8 @@ There are three primary ways of releasing extensions to users:
 - [Github Releases](#releasing-through-github-releases)
 - [npm Registry](#releasing-through-npm-registry)
 
+You can publish an extension through any of these sources without submitting it to the Qwen Code repository. Share the install command for your chosen source with users. If you publish a marketplace, users can [add it as a source](./introduction.md#managing-marketplace-sources) to browse its plugins in the **Discover** tab.
+
 Git repository releases tend to be the simplest and most flexible approach, while GitHub releases can be more efficient on initial install as they are shipped as single archives instead of requiring a git clone which downloads each file individually. Github releases may also contain platform specific archives if you need to ship platform specific binary files. npm registry releases are ideal for teams that already use npm for package distribution, especially with private registries.
 
 ## Releasing through a git repository
@@ -73,9 +75,9 @@ To ensure Qwen Code can automatically find the correct release asset for each pl
 
 #### Archive structure
 
-Archives must be fully contained extensions and have all the standard requirements - specifically the `qwen-extension.json` file must be at the root of the archive.
+Archives must be fully contained extensions and have a supported root manifest: `qwen-extension.json` for a native Qwen extension, or `plugin.json` for an [Agent Plugins v1](./agent-plugins.md) package.
 
-The rest of the layout should look exactly the same as a typical extension, see [extensions.md](extension.md).
+The rest of the layout should look exactly the same as a typical extension, see [introduction.md](./introduction.md).
 
 #### Example GitHub Actions workflow
 
@@ -98,7 +100,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v3
         with:
-          node-version: '20'
+          node-version: '22'
 
       - name: Install dependencies
         run: npm ci
@@ -123,7 +125,7 @@ jobs:
 
 ## Releasing through npm registry
 
-You can publish Qwen Code extensions as scoped npm packages (e.g. `@your-org/my-extension`). This is a good fit when:
+You can publish Qwen Code extensions as scoped or unscoped npm packages (e.g. `@your-org/my-extension` or `my-extension`). This is a good fit when:
 
 - Your team already uses npm for package distribution
 - You need private registry support with existing auth infrastructure
@@ -131,7 +133,7 @@ You can publish Qwen Code extensions as scoped npm packages (e.g. `@your-org/my-
 
 ### Package requirements
 
-Your npm package must include a `qwen-extension.json` file at the package root. This is the same config file used by all Qwen Code extensions — the npm tarball is simply another delivery mechanism.
+Your npm package must include a supported manifest at the package root: `qwen-extension.json` for a native Qwen extension, or `plugin.json` for an [Agent Plugins v1](./agent-plugins.md) package. The npm tarball is simply another delivery mechanism.
 
 A minimal package structure looks like:
 
@@ -145,7 +147,7 @@ my-extension/
 └── agents/               # optional custom subagents
 ```
 
-Make sure `qwen-extension.json` is included in your published package (i.e. not excluded by `.npmignore` or the `files` field in `package.json`).
+Make sure the selected root manifest and all referenced package files are included in your published package (i.e. not excluded by `.npmignore` or the `files` field in `package.json`).
 
 ### Publishing
 
@@ -161,7 +163,7 @@ npm publish --registry https://your-registry.com
 
 ### Installation
 
-Users install your extension using the scoped package name:
+Users install your extension using the package name:
 
 ```bash
 # Install latest version

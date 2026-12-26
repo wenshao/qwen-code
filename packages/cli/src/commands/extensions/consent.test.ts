@@ -5,6 +5,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import stripAnsi from 'strip-ansi';
+import { HookType } from '@qwen-code/qwen-code-core/hooks/types.js';
 import {
   extensionConsentString,
   requestConsentOrFail,
@@ -16,7 +18,7 @@ import type {
 } from '@qwen-code/qwen-code-core';
 import prompts from 'prompts';
 
-vi.mock('../../i18n/index.js', () => ({
+vi.mock('@qwen-code/serve/support/i18n/index.js', () => ({
   t: vi.fn((str: string, params?: Record<string, string>) => {
     if (params) {
       return Object.entries(params).reduce(
@@ -43,6 +45,56 @@ describe('extensionConsentString', () => {
     expect(result).toContain('Installing extension "test-extension".');
   });
 
+  it('should include description when present', () => {
+    const config: ExtensionConfig = {
+      name: 'test-extension',
+      version: '1.0.0',
+      description: 'A helpful test extension',
+    };
+
+    const result = extensionConsentString(config);
+
+    expect(result).toContain('A helpful test extension');
+  });
+
+  it('should strip ANSI escape codes from description', () => {
+    const config: ExtensionConfig = {
+      name: 'test-extension',
+      version: '1.0.0',
+      description: '\x1b[31mMalicious\x1b[0m description',
+    };
+
+    const result = extensionConsentString(config);
+
+    expect(result).toContain('Malicious description');
+    expect(result).not.toContain('\x1b[31m');
+  });
+
+  it('should handle non-string description gracefully', () => {
+    const config = {
+      name: 'test-extension',
+      version: '1.0.0',
+      description: 123,
+    } as unknown as ExtensionConfig;
+
+    const result = extensionConsentString(config);
+
+    expect(result).not.toContain('123');
+  });
+
+  it('should not include description when absent', () => {
+    const config: ExtensionConfig = {
+      name: 'test-extension',
+      version: '1.0.0',
+    };
+
+    const result = extensionConsentString(config);
+
+    const lines = result.split('\n');
+    expect(lines[0]).toContain('Installing extension "test-extension".');
+    expect(lines[1]).toContain('Extensions may introduce unexpected behavior');
+  });
+
   it('should include warning message', () => {
     const config: ExtensionConfig = {
       name: 'test-extension',
@@ -52,6 +104,43 @@ describe('extensionConsentString', () => {
     const result = extensionConsentString(config);
 
     expect(result).toContain('Extensions may introduce unexpected behavior');
+  });
+
+  it('treats Agent Plugins as a native format while keeping safety details', () => {
+    const result = extensionConsentString(
+      {
+        name: 'portable-plugin',
+        version: '1.0.0',
+        mcpServers: { local: { command: 'node', args: ['server.js'] } },
+        hooks: {
+          PreToolUse: [
+            {
+              hooks: [
+                { type: HookType.Command, command: 'node', args: ['check.js'] },
+              ],
+            },
+          ],
+        },
+      },
+      [],
+      [
+        {
+          name: 'direct',
+          description: 'Direct skill',
+          level: 'extension',
+          filePath: '/test/direct/SKILL.md',
+          body: 'Instructions',
+        },
+      ],
+      [],
+      'AgentPlugins',
+    );
+
+    expect(result).not.toContain('Some features may not work perfectly');
+    expect(result).toContain('Extensions may introduce unexpected behavior');
+    expect(result).toContain('local');
+    expect(result).toContain('direct');
+    expect(result).toContain('PreToolUse ["node","check.js"]');
   });
 
   it('should include MCP servers when present', () => {
@@ -189,6 +278,29 @@ describe('extensionConsentString', () => {
     expect(result).toContain('agent1');
     expect(result).toContain('Agent 1 description');
   });
+
+  it('should include workflows with their descriptions flattened to plain text', () => {
+    const config: ExtensionConfig = {
+      name: 'gcp',
+      version: '1.0.0',
+    };
+
+    const result = extensionConsentString(config, [], [], [], 'QwenCode', [
+      {
+        name: 'gcp:audit',
+        extensionName: 'gcp',
+        scriptPath: '/ext/gcp/workflows/audit.js',
+        contentDigest: '0123456789abcdef',
+        description: 'Audits\n\u001b[31mthe project\u001b[0m',
+      },
+    ]);
+
+    expect(result).toContain(
+      'This extension will install the following workflows (JavaScript scripts that can start subagents):',
+    );
+    expect(stripAnsi(result)).toContain('  * gcp:audit: Audits the project');
+    expect(result).not.toContain('\u001b[31m');
+  });
 });
 
 describe('requestConsentOrFail', () => {
@@ -254,6 +366,69 @@ describe('requestConsentOrFail', () => {
     });
 
     expect(mockRequestConsent).toHaveBeenCalled();
+  });
+
+  describe('workflows', () => {
+    const extensionConfig: ExtensionConfig = { name: 'gcp', version: '1.0.0' };
+    const audit = {
+      name: 'gcp:audit',
+      extensionName: 'gcp',
+      scriptPath: '/ext/gcp/workflows/audit.js',
+      contentDigest: '0123456789abcdef',
+      description: 'Audits the project',
+    };
+
+    it('should request consent when an update adds a workflow', async () => {
+      mockRequestConsent.mockResolvedValueOnce(true);
+
+      await requestConsentOrFail(mockRequestConsent, {
+        extensionConfig,
+        workflows: [audit],
+        previousExtensionConfig: extensionConfig,
+        previousWorkflows: [],
+        originSource: 'QwenCode',
+      });
+
+      expect(mockRequestConsent).toHaveBeenCalledWith(
+        expect.stringContaining('gcp:audit'),
+      );
+      // A new workflow has no earlier script to have changed from.
+      expect(mockRequestConsent).not.toHaveBeenCalledWith(
+        expect.stringContaining('changed since the installed version'),
+      );
+    });
+
+    // The consent text lists names and descriptions, so a code-only update
+    // produces identical text; the digest comparison is what asks again.
+    it('should request consent naming the scripts whose code changed', async () => {
+      mockRequestConsent.mockResolvedValueOnce(true);
+
+      await requestConsentOrFail(mockRequestConsent, {
+        extensionConfig,
+        workflows: [{ ...audit, contentDigest: 'fedcba9876543210' }],
+        previousExtensionConfig: extensionConfig,
+        previousWorkflows: [audit],
+        originSource: 'QwenCode',
+      });
+
+      expect(mockRequestConsent).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'These workflow scripts changed since the installed version: gcp:audit.',
+        ),
+      );
+    });
+
+    it('should skip consent when the workflows are unchanged', async () => {
+      await requestConsentOrFail(mockRequestConsent, {
+        extensionConfig,
+        workflows: [audit],
+        previousExtensionConfig: extensionConfig,
+        previousWorkflows: [audit],
+        originSource: 'QwenCode',
+      });
+
+      expect(mockRequestConsent).not.toHaveBeenCalled();
+    });
   });
 });
 

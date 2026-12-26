@@ -4,11 +4,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { logger } from '../utils/logger.js';
 import * as fs from 'fs';
 import * as path from 'path';
-import * as os from 'os';
 import * as readline from 'readline';
-import { getProjectHash } from '@qwen-code/qwen-code-core/src/utils/paths.js';
+import * as crypto from 'crypto';
+import { getGitBranch, getProjectHash } from '@qwen-code/qwen-code-core';
+import { getRuntimeBaseDir } from '../utils/paths.js';
+import { truncatePanelTitle } from '../webview/utils/panelTitleUtils.js';
+import { qwenContentToText, qwenRecordToText } from './qwenTranscriptText.js';
 
 export interface QwenMessage {
   id: string;
@@ -21,7 +25,6 @@ export interface QwenMessage {
     output: number;
     cached: number;
     thoughts: number;
-    tool: number;
     total: number;
   };
   model?: string;
@@ -36,14 +39,13 @@ export interface QwenSession {
   filePath?: string;
   messageCount?: number;
   firstUserText?: string;
+  customTitle?: string;
   cwd?: string;
 }
 
 export class QwenSessionReader {
-  private qwenDir: string;
-
-  constructor() {
-    this.qwenDir = path.join(os.homedir(), '.qwen');
+  private get runtimeDir(): string {
+    return getRuntimeBaseDir();
   }
 
   /**
@@ -59,14 +61,19 @@ export class QwenSessionReader {
       if (!allProjects && workingDir) {
         // Current project only
         const projectHash = getProjectHash(workingDir);
-        const chatsDir = path.join(this.qwenDir, 'tmp', projectHash, 'chats');
+        const chatsDir = path.join(
+          this.runtimeDir,
+          'tmp',
+          projectHash,
+          'chats',
+        );
         const projectSessions = await this.readSessionsFromDir(chatsDir);
         sessions.push(...projectSessions);
       } else {
         // All projects
-        const tmpDir = path.join(this.qwenDir, 'tmp');
+        const tmpDir = path.join(this.runtimeDir, 'tmp');
         if (!fs.existsSync(tmpDir)) {
-          console.log('[QwenSessionReader] Tmp directory not found:', tmpDir);
+          logger.log('[QwenSessionReader] Tmp directory not found:', tmpDir);
           return [];
         }
 
@@ -86,7 +93,7 @@ export class QwenSessionReader {
 
       return sessions;
     } catch (error) {
-      console.error('[QwenSessionReader] Failed to get sessions:', error);
+      logger.error('[QwenSessionReader] Failed to get sessions:', error);
       return [];
     }
   }
@@ -119,7 +126,7 @@ export class QwenSessionReader {
         session.filePath = filePath;
         sessions.push(session);
       } catch (error) {
-        console.error(
+        logger.error(
           '[QwenSessionReader] Failed to read session file:',
           filePath,
           error,
@@ -136,7 +143,7 @@ export class QwenSessionReader {
           sessions.push(session);
         }
       } catch (error) {
-        console.error(
+        logger.error(
           '[QwenSessionReader] Failed to read JSONL session file:',
           filePath,
           error,
@@ -181,23 +188,20 @@ export class QwenSessionReader {
    * Get session title (based on first user message)
    */
   getSessionTitle(session: QwenSession): string {
+    // Prefer custom title set via /rename
+    if (session.customTitle) {
+      return session.customTitle;
+    }
     // Prefer cached prompt text to avoid loading messages for JSONL sessions
-    if (session.firstUserText) {
-      return (
-        session.firstUserText.substring(0, 50) +
-        (session.firstUserText.length > 50 ? '...' : '')
-      );
+    const text = session.firstUserText
+      ? session.firstUserText
+      : (session.messages.find((m) => m.type === 'user')?.content ?? '');
+
+    if (!text) {
+      return 'Untitled Session';
     }
 
-    const firstUserMessage = session.messages.find((m) => m.type === 'user');
-    if (firstUserMessage) {
-      // Extract first 50 characters as title
-      return (
-        firstUserMessage.content.substring(0, 50) +
-        (firstUserMessage.content.length > 50 ? '...' : '')
-      );
-    }
-    return 'Untitled Session';
+    return truncatePanelTitle(text);
   }
 
   /**
@@ -225,6 +229,7 @@ export class QwenSessionReader {
       let sessionId: string | undefined;
       let startTime: string | undefined;
       let firstUserText: string | undefined;
+      let customTitle: string | undefined;
       let cwd: string | undefined;
 
       for await (const line of rl) {
@@ -257,7 +262,10 @@ export class QwenSessionReader {
             seenUuids.add(uuid);
           }
 
-          const text = this.contentToText(obj.message);
+          const text =
+            type === 'user'
+              ? qwenRecordToText(obj)
+              : qwenContentToText(obj.message);
           if (includeMessages) {
             messages.push({
               id: uuid || `${messages.length}`,
@@ -269,6 +277,19 @@ export class QwenSessionReader {
 
           if (!firstUserText && type === 'user' && text) {
             firstUserText = text;
+          }
+        }
+
+        // Extract custom title from system records (last one wins)
+        if (
+          type === 'system' &&
+          obj.subtype === 'custom_title' &&
+          typeof obj.systemPayload === 'object' &&
+          obj.systemPayload !== null
+        ) {
+          const payload = obj.systemPayload as Record<string, unknown>;
+          if (typeof payload.customTitle === 'string') {
+            customTitle = payload.customTitle;
           }
         }
       }
@@ -293,60 +314,118 @@ export class QwenSessionReader {
         filePath,
         messageCount: seenUuids.size,
         firstUserText,
+        customTitle,
         cwd,
       };
     } catch (error) {
-      console.error(
-        '[QwenSessionReader] Failed to parse JSONL session:',
-        error,
-      );
+      logger.error('[QwenSessionReader] Failed to parse JSONL session:', error);
       return null;
     }
   }
 
-  // Extract plain text from CLI Content structure
-  private contentToText(message: unknown): string {
+  /**
+   * Reads the UUID of the last record in a JSONL file via tail-read.
+   */
+  private readLastRecordUuid(filePath: string): string | null {
     try {
-      if (typeof message !== 'object' || message === null) {
-        return '';
+      const TAIL_SIZE = 64 * 1024;
+      const stats = fs.statSync(filePath);
+      const readStart = Math.max(0, stats.size - TAIL_SIZE);
+      const readLength = Math.min(stats.size, TAIL_SIZE);
+
+      const fd = fs.openSync(filePath, 'r');
+      let buffer: Buffer;
+      try {
+        buffer = Buffer.alloc(readLength);
+        fs.readSync(fd, buffer, 0, readLength, readStart);
+      } finally {
+        fs.closeSync(fd);
       }
 
-      const typed = message as { parts?: unknown[] };
-      const parts = Array.isArray(typed.parts) ? typed.parts : [];
-      const texts: string[] = [];
-      for (const part of parts) {
-        if (typeof part !== 'object' || part === null) {
+      const lines = buffer.toString('utf-8').split('\n');
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const trimmed = lines[i].trim();
+        if (!trimmed) {
           continue;
         }
-        const p = part as Record<string, unknown>;
-        if (typeof p.text === 'string') {
-          texts.push(p.text);
-        } else if (typeof p.data === 'string') {
-          texts.push(p.data);
+        try {
+          const record = JSON.parse(trimmed);
+          if (record.uuid) {
+            return record.uuid;
+          }
+        } catch {
+          continue;
         }
       }
-      return texts.join('\n');
+      return null;
     } catch {
-      return '';
+      return null;
     }
   }
 
   /**
    * Delete session file
    */
-  async deleteSession(
+  async deleteSession(sessionId: string, workingDir: string): Promise<boolean> {
+    try {
+      const session = await this.getSession(sessionId, workingDir);
+      if (!session || !session.filePath) {
+        return false;
+      }
+      // Verify the session belongs to the current project
+      const expectedHash = getProjectHash(workingDir);
+      if (session.projectHash && session.projectHash !== expectedHash) {
+        return false;
+      }
+      fs.unlinkSync(session.filePath);
+      return true;
+    } catch (error) {
+      logger.error('[QwenSessionReader] Failed to delete session:', error);
+      return false;
+    }
+  }
+
+  /**
+   * Rename session by appending a custom_title system record to the JSONL file.
+   */
+  async renameSession(
     sessionId: string,
-    _workingDir: string,
+    title: string,
+    workingDir: string,
   ): Promise<boolean> {
     try {
-      const session = await this.getSession(sessionId, _workingDir);
-      if (session && session.filePath) {
-        fs.unlinkSync(session.filePath);
-        return true;
+      const session = await this.getSession(sessionId, workingDir);
+      if (!session || !session.filePath) {
+        return false;
       }
-      return false;
+      // Verify the session belongs to the current project
+      const expectedHash = getProjectHash(workingDir);
+      if (session.projectHash && session.projectHash !== expectedHash) {
+        return false;
+      }
+
+      // Read the last record's UUID so the custom_title record is properly
+      // chained into the parent history (reconstructHistory walks from tail).
+      const lastUuid = this.readLastRecordUuid(session.filePath);
+
+      const cwd = session.cwd || workingDir;
+      const record = JSON.stringify({
+        uuid: crypto.randomUUID(),
+        parentUuid: lastUuid,
+        sessionId,
+        timestamp: new Date().toISOString(),
+        type: 'system',
+        subtype: 'custom_title',
+        cwd,
+        version: 'vscode',
+        gitBranch: getGitBranch(cwd),
+        systemPayload: { customTitle: title },
+      });
+
+      fs.appendFileSync(session.filePath, record + '\n');
+      return true;
     } catch (error) {
-      console.error('[QwenSessionReader] Failed to delete session:', error);
+      logger.error('[QwenSessionReader] Failed to rename session:', error);
       return false;
     }
   }

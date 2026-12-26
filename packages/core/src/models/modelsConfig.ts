@@ -10,28 +10,143 @@ import { AuthType } from '../core/contentGenerator.js';
 import type { ContentGeneratorConfig } from '../core/contentGenerator.js';
 import type { ContentGeneratorConfigSources } from '../core/contentGenerator.js';
 import { DEFAULT_QWEN_MODEL } from '../config/models.js';
+import {
+  QWEN_SUBSCRIPTION_TOKEN_PLACEHOLDER,
+  QWEN_SUBSCRIPTION_BASE_URL,
+} from '../qwen/oauth-config.js';
+import { QwenSubscriptionSession } from '../qwen/subscription-session.js';
+import {
+  readCachedSubscriptionCatalog,
+  type SubscriptionScene,
+  type SubscriptionModelMetadata,
+} from '../qwen/subscription-models.js';
+import { SubscriptionOAuthError } from '../qwen/subscription-oauth-client.js';
+import { normalizeOpenAiWireBaseUrl } from '../core/openaiContentGenerator/constants.js';
 import { tokenLimit } from '../core/tokenLimits.js';
 import { defaultModalities } from '../core/modalityDefaults.js';
+import {
+  RUNTIME_SNAPSHOT_PREFIX,
+  buildRuntimeSnapshotId,
+} from '../utils/runtimeModelPrefix.js';
+import { createDebugLogger } from '../utils/debugLogger.js';
 
-import { ModelRegistry } from './modelRegistry.js';
+import {
+  ModelRegistry,
+  resolveModelSelectionAuthType,
+} from './modelRegistry.js';
 import {
   type ModelProvidersConfig,
+  type ProviderProtocolConfig,
   type ResolvedModelConfig,
   type AvailableModel,
   type ModelSwitchMetadata,
   type RuntimeModelSnapshot,
 } from './types.js';
 import {
+  AUTH_ENV_MAPPINGS,
   MODEL_GENERATION_CONFIG_FIELDS,
   CREDENTIAL_FIELDS,
   PROVIDER_SOURCED_FIELDS,
 } from './constants.js';
+import type { ConfigSource } from '../utils/configResolver.js';
 
 export {
   MODEL_GENERATION_CONFIG_FIELDS,
   CREDENTIAL_FIELDS,
   PROVIDER_SOURCED_FIELDS,
 };
+
+const debugLogger = createDebugLogger('ModelsConfig');
+
+function isOpenAiCompatibleAuthType(authType: AuthType): boolean {
+  return (
+    authType === AuthType.USE_OPENAI ||
+    authType === AuthType.USE_OPENAI_RESPONSES
+  );
+}
+
+function compatibleAuthScope(selected: string, authType: AuthType): boolean {
+  return (
+    selected === authType ||
+    ((selected === AuthType.USE_OPENAI ||
+      selected === AuthType.USE_OPENAI_RESPONSES) &&
+      isOpenAiCompatibleAuthType(authType))
+  );
+}
+
+export interface ModelBaseUrlOverrideLayers {
+  cli?: string;
+  settings?: { selectedType?: string; baseUrl?: string };
+}
+
+function resolveAmbientSwitchBaseUrl(
+  layers: ModelBaseUrlOverrideLayers | undefined,
+  authType: AuthType,
+  environment: Readonly<NodeJS.ProcessEnv>,
+): { value: string; source: ConfigSource } | undefined {
+  if (
+    authType === AuthType.QWEN_OAUTH ||
+    authType === AuthType.QWEN_SUBSCRIPTION
+  ) {
+    return undefined;
+  }
+  if (layers?.cli?.trim()) {
+    return {
+      value: layers.cli,
+      source: { kind: 'cli', detail: '--openaiBaseUrl' },
+    };
+  }
+  for (const envKey of AUTH_ENV_MAPPINGS[authType].baseUrl) {
+    const value = environment[envKey];
+    if (value?.trim()) {
+      return { value, source: { kind: 'env', envKey } };
+    }
+  }
+  const settings = layers?.settings;
+  if (
+    settings?.baseUrl?.trim() &&
+    (!settings.selectedType ||
+      compatibleAuthScope(settings.selectedType, authType))
+  ) {
+    return {
+      value: settings.baseUrl,
+      source: { kind: 'settings', settingsPath: 'security.auth.baseUrl' },
+    };
+  }
+  return undefined;
+}
+
+function preservedSwitchBaseUrl(
+  source: ConfigSource | undefined,
+  value: string | undefined,
+  previousAuthType: AuthType | undefined,
+  authType: AuthType,
+  hasRegistryBaseUrl: boolean,
+  override: { value: string; source: ConfigSource } | undefined,
+  ambientLayersTracked: boolean,
+): { value: string; source: ConfigSource } | undefined {
+  if (hasRegistryBaseUrl) return undefined;
+  if (ambientLayersTracked)
+    return override?.value.trim() ? override : undefined;
+  const previous =
+    value?.trim() &&
+    source &&
+    ((source.kind === 'env' &&
+      source.envKey !== undefined &&
+      AUTH_ENV_MAPPINGS[authType].baseUrl.some(
+        (key) => key === source.envKey,
+      )) ||
+      ((source.kind === 'cli' || source.kind === 'settings') &&
+        (previousAuthType === authType ||
+          (previousAuthType !== undefined &&
+            isOpenAiCompatibleAuthType(previousAuthType) &&
+            isOpenAiCompatibleAuthType(authType)))))
+      ? { value, source }
+      : undefined;
+  if (previous?.source.kind === 'cli') return previous;
+  if (override?.value.trim()) return override;
+  return previous;
+}
 
 /**
  * Callback for when the model changes.
@@ -40,7 +155,14 @@ export {
 export type OnModelChangeCallback = (
   authType: AuthType,
   requiresRefresh: boolean,
+  initializeIfNeeded?: boolean,
 ) => Promise<void>;
+
+export interface ModelSwitchOptions {
+  requireCachedCredentials?: boolean;
+  baseUrl?: string;
+  initializeIfNeeded?: boolean;
+}
 
 /**
  * Options for creating ModelsConfig
@@ -50,10 +172,15 @@ export interface ModelsConfigOptions {
   initialAuthType?: AuthType;
   /** Model providers configuration */
   modelProvidersConfig?: ModelProvidersConfig;
+  /** Maps custom provider ids to their SDK protocol (AuthType). */
+  providerProtocolConfig?: ProviderProtocolConfig;
   /** Generation config from CLI/settings */
   generationConfig?: Partial<ContentGeneratorConfig>;
   /** Source tracking for generation config */
   generationConfigSources?: ContentGeneratorConfigSources;
+  /** Exact initial registry baseUrl; null selects an implicit route. */
+  initialRegistryBaseUrl?: string | null;
+  baseUrlOverrideLayers?: ModelBaseUrlOverrideLayers;
   /** Callback when model changes require refresh */
   onModelChange?: OnModelChangeCallback;
 }
@@ -71,9 +198,14 @@ export interface ModelsConfigOptions {
  */
 export class ModelsConfig {
   private readonly modelRegistry: ModelRegistry;
+  private baseUrlOverrideLayers?: ModelBaseUrlOverrideLayers;
+  private subscriptionCatalogIdentity?: string;
+  private subscriptionModelsRevision = 0;
+  private subscriptionScenesRevision = 0;
 
   // Current selection state
   private currentAuthType: AuthType | undefined;
+  private currentRegistryBaseUrl: string | null | undefined;
 
   // Generation config state
   private _generationConfig: Partial<ContentGeneratorConfig>;
@@ -143,8 +275,15 @@ export class ModelsConfig {
   }
 
   constructor(options: ModelsConfigOptions = {}) {
-    this.modelRegistry = new ModelRegistry(options.modelProvidersConfig);
+    const cachedSubscriptionCatalog = readCachedSubscriptionCatalog();
+    this.subscriptionCatalogIdentity = cachedSubscriptionCatalog?.revision;
+    this.modelRegistry = new ModelRegistry(
+      options.modelProvidersConfig,
+      options.providerProtocolConfig,
+      { cachedSubscriptionCatalog: cachedSubscriptionCatalog ?? null },
+    );
     this.onModelChange = options.onModelChange;
+    this.baseUrlOverrideLayers = options.baseUrlOverrideLayers;
 
     // Initialize generation config
     // Note: generationConfig.model should already be fully resolved by ModelConfigResolver
@@ -158,7 +297,28 @@ export class ModelsConfig {
     this.authTypeWasExplicitlyProvided = options.initialAuthType !== undefined;
 
     // Initialize selection state
-    this.currentAuthType = options.initialAuthType;
+    const initialModelId = this._generationConfig.model;
+    this.currentAuthType = options.initialAuthType
+      ? resolveModelSelectionAuthType(
+          options.initialAuthType,
+          this.generationConfigSources['model']?.kind === 'default'
+            ? undefined
+            : initialModelId,
+          options.modelProvidersConfig,
+          options.providerProtocolConfig,
+          options.initialRegistryBaseUrl,
+        )
+      : undefined;
+    if (this.currentAuthType && initialModelId) {
+      const initialModel = this.modelRegistry.getModel(
+        this.currentAuthType,
+        initialModelId,
+        options.initialRegistryBaseUrl,
+      );
+      if (initialModel) {
+        this.currentRegistryBaseUrl = initialModel.registryBaseUrl ?? null;
+      }
+    }
   }
 
   /**
@@ -175,6 +335,7 @@ export class ModelsConfig {
     requireCachedQwenCredentialsOnce: boolean;
     hasManualCredentials: boolean;
     activeRuntimeModelSnapshotId: string | undefined;
+    currentRegistryBaseUrl: string | null | undefined;
   } {
     return {
       currentAuthType: this.currentAuthType,
@@ -186,6 +347,7 @@ export class ModelsConfig {
       requireCachedQwenCredentialsOnce: this.requireCachedQwenCredentialsOnce,
       hasManualCredentials: this.hasManualCredentials,
       activeRuntimeModelSnapshotId: this.activeRuntimeModelSnapshotId,
+      currentRegistryBaseUrl: this.currentRegistryBaseUrl,
     };
   }
 
@@ -206,6 +368,7 @@ export class ModelsConfig {
       snapshot.requireCachedQwenCredentialsOnce;
     this.hasManualCredentials = snapshot.hasManualCredentials;
     this.activeRuntimeModelSnapshotId = snapshot.activeRuntimeModelSnapshotId;
+    this.currentRegistryBaseUrl = snapshot.currentRegistryBaseUrl;
   }
 
   /**
@@ -222,6 +385,22 @@ export class ModelsConfig {
     return this.currentAuthType;
   }
 
+  clearAuth(): void {
+    this.currentAuthType = undefined;
+    this._generationConfig = {};
+    this.generationConfigSources = {};
+    this.currentRegistryBaseUrl = undefined;
+    this.activeRuntimeModelSnapshotId = undefined;
+    this.hasManualCredentials = false;
+    this.strictModelProviderSelection = false;
+    this.requireCachedQwenCredentialsOnce = false;
+    this.resetSubscriptionCatalogs();
+  }
+
+  getCurrentRegistryBaseUrl(): string | null | undefined {
+    return this.currentRegistryBaseUrl;
+  }
+
   /**
    * Check if authType was explicitly provided (via CLI or settings).
    * If false, no authType was provided yet (fresh user).
@@ -230,12 +409,156 @@ export class ModelsConfig {
     return this.authTypeWasExplicitlyProvided;
   }
 
+  setSubscriptionModels(
+    models: string[],
+    metadata?: SubscriptionModelMetadata[],
+  ): void {
+    const identity = new QwenSubscriptionSession().getIdentity();
+    if (identity !== this.subscriptionCatalogIdentity)
+      this.resetSubscriptionCatalogs(identity);
+    this.subscriptionModelsRevision++;
+    this.modelRegistry.setSubscriptionModels(models, metadata);
+    this.clearRegisteredSubscriptionRuntimeModel(models);
+  }
+
+  invalidateSubscriptionModels(): void {
+    this.subscriptionModelsRevision++;
+    this.modelRegistry.invalidateSubscriptionCatalog(false);
+  }
+
+  getSubscriptionModelIds(scene?: SubscriptionScene): string[] {
+    return this.modelRegistry.getSubscriptionModelIds(scene);
+  }
+
+  hasSubscriptionCatalog(scene?: SubscriptionScene): boolean {
+    return (
+      this.modelRegistry.hasSubscriptionCatalog(scene) &&
+      this.subscriptionCatalogIdentity ===
+        new QwenSubscriptionSession().getIdentity()
+    );
+  }
+
+  async refreshSubscriptionModels(
+    signal?: AbortSignal,
+    cliVersion?: string,
+  ): Promise<{ models: string[]; cached: boolean }> {
+    const session = new QwenSubscriptionSession();
+    const identity = session.getIdentity();
+    const revision = this.beginSubscriptionCatalogRefresh(identity, false);
+    const result = await session
+      .getModels(signal, cliVersion)
+      .catch((error: unknown) => {
+        this.assertSubscriptionCatalogRefresh(
+          session,
+          identity,
+          false,
+          revision,
+        );
+        signal?.throwIfAborted();
+        this.modelRegistry.invalidateSubscriptionCatalog(false);
+        throw error;
+      });
+    this.assertSubscriptionCatalogRefresh(session, identity, false, revision);
+    this.modelRegistry.setSubscriptionModels(
+      result.models,
+      result.modelMetadata,
+    );
+    this.clearRegisteredSubscriptionRuntimeModel(result.models);
+    return result;
+  }
+
+  async refreshSubscriptionScenes(signal?: AbortSignal, cliVersion?: string) {
+    const session = new QwenSubscriptionSession();
+    const identity = session.getIdentity();
+    const revision = this.beginSubscriptionCatalogRefresh(identity, true);
+    const result = await session
+      .getScenes(signal, cliVersion)
+      .catch((error: unknown) => {
+        this.assertSubscriptionCatalogRefresh(
+          session,
+          identity,
+          true,
+          revision,
+        );
+        signal?.throwIfAborted();
+        this.modelRegistry.invalidateSubscriptionCatalog(true);
+        throw error;
+      });
+    this.assertSubscriptionCatalogRefresh(session, identity, true, revision);
+    this.modelRegistry.setSubscriptionScenes(result.scenes);
+    this.clearRegisteredSubscriptionRuntimeModel(
+      Object.values(result.scenes).flatMap(
+        (models) => models?.map(({ id }) => id) ?? [],
+      ),
+    );
+    return result;
+  }
+
+  private clearRegisteredSubscriptionRuntimeModel(models: string[]): void {
+    const snapshot = this.getActiveRuntimeModelSnapshot();
+    if (
+      snapshot?.authType !== AuthType.QWEN_SUBSCRIPTION ||
+      !models.includes(snapshot.modelId)
+    )
+      return;
+    const model = this.modelRegistry.getModel(
+      snapshot.authType,
+      snapshot.modelId,
+      snapshot.baseUrl,
+    );
+    if (model?.subscriptionChatModel === true)
+      this.clearRuntimeModelSnapshotForAuthType(snapshot.authType);
+  }
+
+  private resetSubscriptionCatalogs(identity?: string): void {
+    this.subscriptionCatalogIdentity = identity;
+    this.subscriptionModelsRevision++;
+    this.subscriptionScenesRevision++;
+    this.modelRegistry.setSubscriptionModels(undefined);
+    this.modelRegistry.setSubscriptionScenes(undefined);
+  }
+
+  private beginSubscriptionCatalogRefresh(
+    identity: string | undefined,
+    scene: boolean,
+  ): number {
+    if (identity !== this.subscriptionCatalogIdentity)
+      this.resetSubscriptionCatalogs(identity);
+    return scene
+      ? ++this.subscriptionScenesRevision
+      : ++this.subscriptionModelsRevision;
+  }
+
+  private assertSubscriptionCatalogRefresh(
+    session: QwenSubscriptionSession,
+    identity: string | undefined,
+    scene: boolean,
+    revision: number,
+  ): void {
+    if (
+      revision !==
+      (scene
+        ? this.subscriptionScenesRevision
+        : this.subscriptionModelsRevision)
+    )
+      throw new DOMException(
+        'Model catalog request was superseded.',
+        'AbortError',
+      );
+    if (session.getIdentity() !== identity) {
+      this.resetSubscriptionCatalogs();
+      throw new SubscriptionOAuthError('session_changed');
+    }
+  }
+
   /**
    * Get available models for current authType
    */
   getAvailableModels(): AvailableModel[] {
     return this.currentAuthType
-      ? this.modelRegistry.getModelsForAuthType(this.currentAuthType)
+      ? this.modelRegistry
+          .getModelsForAuthType(this.currentAuthType)
+          .filter((model) => model.subscriptionChatModel !== false)
       : [];
   }
 
@@ -308,8 +631,29 @@ export class ModelsConfig {
   getResolvedModel(
     authType: AuthType,
     modelId: string,
+    baseUrl?: string | null,
   ): ResolvedModelConfig | undefined {
-    return this.modelRegistry.getModel(authType, modelId);
+    return this.modelRegistry.getModel(authType, modelId, baseUrl);
+  }
+
+  /**
+   * Get the display name for a model by its id.
+   * Looks up the model in the registry using the current authType and returns
+   * its resolved name. Falls back to the raw model id when the model is not
+   * found in the registry (e.g. runtime models or unknown models).
+   */
+  getModelDisplayName(modelId: string): string {
+    if (!this.currentAuthType) return modelId;
+    const resolved =
+      (this.currentRegistryBaseUrl !== undefined
+        ? this.modelRegistry.getModel(
+            this.currentAuthType,
+            modelId,
+            this.currentRegistryBaseUrl,
+          )
+        : undefined) ??
+      this.modelRegistry.getModel(this.currentAuthType, modelId);
+    return resolved?.name ?? modelId;
   }
 
   /**
@@ -327,11 +671,16 @@ export class ModelsConfig {
       newModel === DEFAULT_QWEN_MODEL
     ) {
       this.strictModelProviderSelection = false;
+      this.currentRegistryBaseUrl = undefined;
       this._generationConfig.model = newModel;
       this.generationConfigSources['model'] = {
         kind: 'programmatic',
         detail: metadata?.reason || 'setModel',
       };
+      // Refresh model-derived defaults (modalities, context window) for the new
+      // model — otherwise the previous model's modalities linger and the vision
+      // bridge gate misreads whether the current model accepts images.
+      this.applyRawModelDerivedDefaults(newModel);
 
       // Notify Config to update contentGeneratorConfig
       if (this.onModelChange) {
@@ -349,13 +698,80 @@ export class ModelsConfig {
       return;
     }
 
+    // The registry buckets each model under the wire its `wireApi` derives, which
+    // may be the sibling OpenAI wire of the session's currentAuthType — probe
+    // it before falling back to a raw override that would bind the model id to
+    // the current wire's credentials and defaults.
+    const siblingWire =
+      this.currentAuthType === AuthType.USE_OPENAI
+        ? AuthType.USE_OPENAI_RESPONSES
+        : this.currentAuthType === AuthType.USE_OPENAI_RESPONSES
+          ? AuthType.USE_OPENAI
+          : undefined;
+    if (siblingWire && this.modelRegistry.hasModel(siblingWire, newModel)) {
+      await this.switchModel(siblingWire, newModel);
+      return;
+    }
+
     // Raw model override: update generation config in-place
-    this.strictModelProviderSelection = false;
-    this._generationConfig.model = newModel;
-    this.generationConfigSources['model'] = {
-      kind: 'programmatic',
-      detail: metadata?.reason || 'setModel',
-    };
+    const rollbackSnapshot = this.createStateSnapshotForRollback();
+    try {
+      this.strictModelProviderSelection = false;
+      this.currentRegistryBaseUrl = undefined;
+      this._generationConfig.model = newModel;
+      this.generationConfigSources['model'] = {
+        kind: 'programmatic',
+        detail: metadata?.reason || 'setModel',
+      };
+      this.applyRawModelDerivedDefaults(newModel);
+
+      if (this.onModelChange && this.currentAuthType) {
+        await this.onModelChange(this.currentAuthType, true);
+      }
+    } catch (error) {
+      this.rollbackToStateSnapshot(rollbackSnapshot);
+      throw error;
+    }
+  }
+
+  /**
+   * Raw model switches keep the current credentials, but model-derived
+   * generation defaults must follow the new model. Otherwise a switch from a
+   * multimodal registry model to a text-only raw model can keep stale image
+   * support and send unsupported inline media.
+   */
+  private applyRawModelDerivedDefaults(modelId: string): void {
+    if (this.shouldUpdateModelDerivedDefault('modalities')) {
+      this._generationConfig.modalities = defaultModalities(modelId);
+      this.generationConfigSources['modalities'] = {
+        kind: 'computed',
+        detail: 'auto-detected from model',
+      };
+    }
+
+    if (this.shouldUpdateModelDerivedDefault('contextWindowSize')) {
+      this._generationConfig.contextWindowSize = tokenLimit(modelId, 'input', {
+        baseUrl: this._generationConfig.baseUrl,
+      });
+      this.generationConfigSources['contextWindowSize'] = {
+        kind: 'computed',
+        detail: 'auto-detected from model',
+      };
+    }
+  }
+
+  private shouldUpdateModelDerivedDefault(
+    field: 'modalities' | 'contextWindowSize',
+  ): boolean {
+    const source = this.generationConfigSources[field];
+    return (
+      source === undefined ||
+      source.kind === 'computed' ||
+      source.kind === 'default' ||
+      source.kind === 'modelProviders' ||
+      source.kind === 'programmatic' ||
+      source.kind === 'unknown'
+    );
   }
 
   /**
@@ -372,12 +788,15 @@ export class ModelsConfig {
   async switchModel(
     authType: AuthType,
     modelId: string,
-    options?: { requireCachedCredentials?: boolean },
+    options?: ModelSwitchOptions,
   ): Promise<void> {
     // Check if this is a RuntimeModelSnapshot reference
     const runtimeModelSnapshotId = this.extractRuntimeModelSnapshotId(modelId);
     if (runtimeModelSnapshotId) {
-      await this.switchToRuntimeModel(runtimeModelSnapshotId);
+      await this.switchToRuntimeModel(
+        runtimeModelSnapshotId,
+        options?.initializeIfNeeded,
+      );
       return;
     }
 
@@ -390,15 +809,96 @@ export class ModelsConfig {
       const isAuthTypeChange = authType !== this.currentAuthType;
       this.currentAuthType = authType;
 
-      const model = this.modelRegistry.getModel(authType, modelId);
-      if (!model) {
+      const model = this.modelRegistry.getModel(
+        authType,
+        modelId,
+        options?.baseUrl,
+      );
+      if (!model || model.subscriptionChatModel === false) {
         throw new Error(
           `Model '${modelId}' not found for authType '${authType}'`,
         );
       }
+      if (
+        model.videoOnly ||
+        model.imageOnly ||
+        model.voiceOnly ||
+        model.realtimeOnly
+      ) {
+        throw new Error(
+          `${model.videoOnly ? 'Video' : model.imageOnly ? 'Image' : model.voiceOnly ? 'Voice' : 'Realtime'}-only model '${modelId}' cannot be used as the primary model`,
+        );
+      }
+
+      const previousModelId = rollbackSnapshot.generationConfig.model || '';
+      const previousAuthType = rollbackSnapshot.currentAuthType;
+      const previousModel =
+        previousAuthType && previousModelId
+          ? (this.modelRegistry.getModel(
+              previousAuthType,
+              previousModelId,
+              rollbackSnapshot.currentRegistryBaseUrl,
+            ) ?? this.modelRegistry.getModel(previousAuthType, previousModelId))
+          : undefined;
+      const sharesOpenAICredentials =
+        (authType === AuthType.USE_OPENAI ||
+          authType === AuthType.USE_OPENAI_RESPONSES) &&
+        (previousAuthType === AuthType.USE_OPENAI ||
+          previousAuthType === AuthType.USE_OPENAI_RESPONSES);
+      const sameEndpoint = (a: string | undefined, b: string | undefined) =>
+        a === b ||
+        (isAuthTypeChange &&
+          sharesOpenAICredentials &&
+          normalizeOpenAiWireBaseUrl(a) === normalizeOpenAiWireBaseUrl(b));
+      const canReusePreviousApiKey =
+        authType !== AuthType.QWEN_OAUTH &&
+        (!isAuthTypeChange ||
+          (sharesOpenAICredentials &&
+            sameEndpoint(
+              rollbackSnapshot.generationConfig.baseUrl,
+              model.baseUrl,
+            ))) &&
+        !!rollbackSnapshot.generationConfig.apiKey &&
+        !!model.envKey &&
+        previousModel !== undefined &&
+        previousModel.envKey === model.envKey &&
+        sameEndpoint(previousModel.baseUrl, model.baseUrl);
+      const previousApiKey = canReusePreviousApiKey
+        ? rollbackSnapshot.generationConfig.apiKey
+        : undefined;
+      const previousApiKeySource = canReusePreviousApiKey
+        ? rollbackSnapshot.generationConfigSources['apiKey']
+        : undefined;
+
+      const swappedBaseUrl = preservedSwitchBaseUrl(
+        rollbackSnapshot.generationConfigSources['baseUrl'],
+        rollbackSnapshot.generationConfig.baseUrl,
+        previousAuthType,
+        authType,
+        model.registryBaseUrl !== undefined,
+        resolveAmbientSwitchBaseUrl(
+          this.baseUrlOverrideLayers,
+          authType,
+          process.env,
+        ),
+        this.baseUrlOverrideLayers !== undefined,
+      );
 
       // Apply model defaults
       this.applyResolvedModelDefaults(model);
+      if (!this._generationConfig.apiKey && previousApiKey) {
+        this._generationConfig.apiKey = previousApiKey;
+        if (previousApiKeySource) {
+          this.generationConfigSources['apiKey'] =
+            ModelsConfig.deepClone(previousApiKeySource);
+        }
+      }
+      if (swappedBaseUrl) {
+        this._generationConfig.baseUrl = swappedBaseUrl.value;
+        this.generationConfigSources['baseUrl'] = ModelsConfig.deepClone(
+          swappedBaseUrl.source,
+        );
+      }
 
       // Clear active runtime model snapshot since we're now using a registry model
       this.activeRuntimeModelSnapshotId = undefined;
@@ -406,11 +906,16 @@ export class ModelsConfig {
       const requiresRefresh = isAuthTypeChange
         ? true
         : this.checkRequiresRefresh(
-            rollbackSnapshot.generationConfig.model || '',
+            previousModelId,
+            rollbackSnapshot.currentRegistryBaseUrl,
           );
 
       if (this.onModelChange) {
-        await this.onModelChange(authType, requiresRefresh);
+        await this.onModelChange(
+          authType,
+          requiresRefresh,
+          options?.initializeIfNeeded,
+        );
       }
     } catch (error) {
       // Rollback on error
@@ -418,12 +923,6 @@ export class ModelsConfig {
       throw error;
     }
   }
-
-  /**
-   * Prefix used to identify RuntimeModelSnapshot IDs.
-   * Chosen to avoid conflicts with real model IDs which may contain `-` or `:`.
-   */
-  private static readonly RUNTIME_SNAPSHOT_PREFIX = '$runtime|';
 
   /**
    * Build a RuntimeModelSnapshot ID from authType and modelId.
@@ -440,7 +939,7 @@ export class ModelsConfig {
     authType: AuthType,
     modelId: string,
   ): string {
-    return `${ModelsConfig.RUNTIME_SNAPSHOT_PREFIX}${authType}|${modelId}`;
+    return buildRuntimeSnapshotId(authType, modelId);
   }
 
   /**
@@ -459,7 +958,7 @@ export class ModelsConfig {
    */
   private extractRuntimeModelSnapshotId(modelId: string): string | undefined {
     // Check if modelId starts with the runtime snapshot prefix
-    if (modelId.startsWith(ModelsConfig.RUNTIME_SNAPSHOT_PREFIX)) {
+    if (modelId.startsWith(RUNTIME_SNAPSHOT_PREFIX)) {
       // Verify the snapshot exists
       if (this.runtimeModelSnapshots.has(modelId)) {
         return modelId;
@@ -551,6 +1050,7 @@ export class ModelsConfig {
      */
     if (credentials.apiKey || credentials.baseUrl || credentials.model) {
       this.hasManualCredentials = true;
+      this.currentRegistryBaseUrl = undefined;
       this.clearProviderSourcedConfig();
     }
 
@@ -613,7 +1113,7 @@ export class ModelsConfig {
     }
 
     // Check if model exists in registry - if so, don't create RuntimeModelSnapshot
-    if (this.modelRegistry.hasModel(currentAuthType, model)) {
+    if (this.modelRegistry.hasModel(currentAuthType, model, baseUrl)) {
       return;
     }
 
@@ -694,6 +1194,7 @@ export class ModelsConfig {
    */
   private applyResolvedModelDefaults(model: ResolvedModelConfig): void {
     this.strictModelProviderSelection = true;
+    this.currentRegistryBaseUrl = model.registryBaseUrl ?? null;
     // We're explicitly applying modelProvider defaults now, so manual overrides
     // should no longer block syncAfterAuthRefresh from applying provider defaults.
     this.hasManualCredentials = false;
@@ -708,17 +1209,26 @@ export class ModelsConfig {
 
     // Clear credentials to avoid reusing previous model's API key
 
-    // For Qwen OAuth, apiKey must always be a placeholder. It will be dynamically
+    // For Qwen authentication, apiKey must be a placeholder. It will be dynamically
     // replaced when building requests. Do not preserve any previous key or read
     // from envKey.
     //
     // (OpenAI client instantiation requires an apiKey even though it will be
     // replaced later.)
-    if (this.currentAuthType === AuthType.QWEN_OAUTH) {
-      this._generationConfig.apiKey = 'QWEN_OAUTH_DYNAMIC_TOKEN';
+    if (
+      this.currentAuthType === AuthType.QWEN_OAUTH ||
+      this.currentAuthType === AuthType.QWEN_SUBSCRIPTION
+    ) {
+      this._generationConfig.apiKey =
+        this.currentAuthType === AuthType.QWEN_SUBSCRIPTION
+          ? QWEN_SUBSCRIPTION_TOKEN_PLACEHOLDER
+          : 'QWEN_OAUTH_DYNAMIC_TOKEN';
       this.generationConfigSources['apiKey'] = {
         kind: 'computed',
-        detail: 'Qwen OAuth placeholder token',
+        detail:
+          this.currentAuthType === AuthType.QWEN_SUBSCRIPTION
+            ? 'Qwen Subscription placeholder token'
+            : 'Qwen OAuth placeholder token',
       };
       this._generationConfig.apiKeyEnvKey = undefined;
       delete this.generationConfigSources['apiKeyEnvKey'];
@@ -742,6 +1252,12 @@ export class ModelsConfig {
             detail: 'envKey',
           },
         };
+      } else {
+        debugLogger.debug(
+          `No API key found for model "${model.id}": ` +
+            `process.env["${model.envKey}"] is ${apiKey === '' ? 'empty string' : 'not set'}. ` +
+            `Run /auth or set ${model.envKey} in your environment.`,
+        );
       }
       this._generationConfig.apiKeyEnvKey = model.envKey;
       this.generationConfigSources['apiKeyEnvKey'] = {
@@ -776,7 +1292,9 @@ export class ModelsConfig {
 
     // contextWindowSize fallback: auto-detect from model when not set by provider
     if (gc.contextWindowSize === undefined) {
-      this._generationConfig.contextWindowSize = tokenLimit(model.id, 'input');
+      this._generationConfig.contextWindowSize = tokenLimit(model.id, 'input', {
+        baseUrl: model.baseUrl,
+      });
       this.generationConfigSources['contextWindowSize'] = {
         kind: 'computed',
         detail: 'auto-detected from model',
@@ -812,7 +1330,10 @@ export class ModelsConfig {
    * - OpenAI -> Qwen OAuth: handled by switchModel(authType, modelId), always refreshes
    * - Qwen OAuth -> OpenAI: handled by switchModel(authType, modelId), always refreshes
    */
-  private checkRequiresRefresh(previousModelId: string): boolean {
+  private checkRequiresRefresh(
+    previousModelId: string,
+    previousBaseUrl?: string | null,
+  ): boolean {
     // Defensive: this method is only called after switchModel() sets currentAuthType,
     // but keep type safety for any future callsites.
     const authType = this.currentAuthType;
@@ -826,14 +1347,19 @@ export class ModelsConfig {
       return false;
     }
 
-    // Get previous and current model configs
-    const previousModel = this.modelRegistry.getModel(
-      authType,
-      previousModelId,
-    );
+    // Get previous and current model configs.
+    // Use current baseUrl to disambiguate when multiple models share the same id.
     const currentModel = this.modelRegistry.getModel(
       authType,
       this._generationConfig.model || '',
+      this.currentRegistryBaseUrl !== undefined
+        ? this.currentRegistryBaseUrl
+        : this._generationConfig.baseUrl || undefined,
+    );
+    const previousModel = this.modelRegistry.getModel(
+      authType,
+      previousModelId,
+      previousBaseUrl,
     );
 
     // If either model is not in registry, require refresh to be safe
@@ -865,24 +1391,157 @@ export class ModelsConfig {
    * 4. If no default is available, leave the generationConfig incomplete and let
    *    resolveContentGeneratorConfigWithSources throw exceptions as expected.
    */
-  syncAfterAuthRefresh(authType: AuthType, modelId?: string): void {
-    this.strictModelProviderSelection = false;
+  syncAfterAuthRefresh(
+    authType: AuthType,
+    modelId?: string,
+    providerBaseUrlOverride?: string,
+  ): void {
     const previousAuthType = this.currentAuthType;
-    this.currentAuthType = authType;
 
     // Step 1: If modelId exists in registry, always use config from modelRegistry
-    // Manual credentials won't have a modelId that matches a provider model (handleAuthSelect prevents it),
+    // Manual credentials won't have a modelId that matches a provider model (the /auth provider-setup flow prevents it),
     // so if modelId exists in registry, we should always use provider config.
     // This handles provider switching even within the same authType.
-    if (modelId && this.modelRegistry.hasModel(authType, modelId)) {
-      const resolved = this.modelRegistry.getModel(authType, modelId);
-      if (resolved) {
-        this.applyResolvedModelDefaults(resolved);
-        this.strictModelProviderSelection = true;
-        // Clear active runtime model snapshot since we're now using a registry model
-        this.activeRuntimeModelSnapshotId = undefined;
-        return;
+    // Prefer exact match (id+baseUrl) when the current baseUrl was set by a
+    // model provider switch; fall back to any model with the same id.
+    const providerBaseUrl =
+      providerBaseUrlOverride ??
+      (previousAuthType === authType &&
+      this.currentRegistryBaseUrl !== undefined
+        ? this.currentRegistryBaseUrl
+        : this.generationConfigSources['baseUrl']?.kind === 'modelProviders'
+          ? this._generationConfig.baseUrl
+          : undefined);
+    const wasRegistered =
+      (authType === AuthType.USE_OPENAI ||
+        authType === AuthType.USE_OPENAI_RESPONSES) &&
+      previousAuthType === authType &&
+      this.currentRegistryBaseUrl !== undefined &&
+      modelId === this._generationConfig.model;
+    const resolved = modelId
+      ? (this.modelRegistry.getModel(authType, modelId, providerBaseUrl) ??
+        this.modelRegistry.getModel(authType, modelId))
+      : undefined;
+    if (resolved?.subscriptionChatModel === false) {
+      throw new Error(
+        `Model '${modelId}' not found for authType '${authType}'`,
+      );
+    }
+    if (wasRegistered && !resolved) {
+      throw new Error(
+        `Model '${modelId}' is no longer configured for authType '${authType}'. Select an available model.`,
+      );
+    }
+    if (
+      resolved?.videoOnly ||
+      resolved?.imageOnly ||
+      resolved?.voiceOnly ||
+      resolved?.realtimeOnly
+    ) {
+      throw new Error(
+        `${resolved.videoOnly ? 'Video' : resolved.imageOnly ? 'Image' : resolved.voiceOnly ? 'Voice' : 'Realtime'}-only model '${modelId}' cannot be used as the primary model`,
+      );
+    }
+
+    this.strictModelProviderSelection = false;
+    this.currentAuthType = authType;
+    if (resolved) {
+      // When authType and modelId haven't changed (startup/restart scenario),
+      // the current apiKey was already correctly resolved by
+      // resolveCliGenerationConfig. Save it so we can restore it if
+      // applyResolvedModelDefaults clears it (i.e. process.env[envKey] is
+      // absent). For cross-provider switches (different modelId), we must
+      // NOT preserve the previous key — it may belong to a different
+      // service. Also detect hot-reload scenarios where the provider
+      // config changed in place (same modelId, different envKey/baseUrl)
+      // by comparing fields that applyResolvedModelDefaults sets. Use
+      // baseUrl source === 'modelProviders' as the "has been applied"
+      // signal — it covers both envKey and no-envKey models, and avoids
+      // false positives when startup baseUrl differs from registry
+      // default. (See #3417)
+      const hasBeenApplied =
+        this.generationConfigSources['baseUrl']?.kind === 'modelProviders';
+      const isProviderChanged =
+        hasBeenApplied &&
+        (this._generationConfig.apiKeyEnvKey !== resolved.envKey ||
+          this._generationConfig.baseUrl !== resolved.baseUrl);
+      const isUnchanged =
+        previousAuthType === authType &&
+        this._generationConfig.model === modelId &&
+        !isProviderChanged;
+      const savedApiKey = isUnchanged
+        ? this._generationConfig.apiKey
+        : undefined;
+      const savedApiKeySource = isUnchanged
+        ? this.generationConfigSources['apiKey']
+          ? { ...this.generationConfigSources['apiKey'] }
+          : undefined
+        : undefined;
+      const baseUrlSource = this.generationConfigSources['baseUrl'];
+      const shouldPreserveResolvedBaseUrl =
+        this.baseUrlOverrideLayers === undefined &&
+        isUnchanged &&
+        !!this._generationConfig.baseUrl &&
+        (baseUrlSource?.kind === 'cli' ||
+          baseUrlSource?.kind === 'env' ||
+          baseUrlSource?.kind === 'settings');
+      const savedBaseUrl = shouldPreserveResolvedBaseUrl
+        ? this._generationConfig.baseUrl
+        : undefined;
+      const savedBaseUrlSource = shouldPreserveResolvedBaseUrl
+        ? baseUrlSource
+          ? { ...baseUrlSource }
+          : undefined
+        : undefined;
+
+      this.applyResolvedModelDefaults(resolved);
+
+      // Restore the previously-resolved apiKey if applyResolvedModelDefaults
+      // cleared it (env var not found) and this is the same model.
+      if (isUnchanged && !this._generationConfig.apiKey && savedApiKey) {
+        this._generationConfig.apiKey = savedApiKey;
+        if (savedApiKeySource) {
+          this.generationConfigSources['apiKey'] = savedApiKeySource;
+        }
       }
+      if (savedBaseUrl) {
+        this._generationConfig.baseUrl = savedBaseUrl;
+        if (savedBaseUrlSource) {
+          this.generationConfigSources['baseUrl'] = savedBaseUrlSource;
+        }
+      } else if (
+        this.baseUrlOverrideLayers !== undefined &&
+        resolved.registryBaseUrl === undefined
+      ) {
+        const ambientBaseUrl = resolveAmbientSwitchBaseUrl(
+          this.baseUrlOverrideLayers,
+          authType,
+          process.env,
+        );
+        if (ambientBaseUrl?.value.trim()) {
+          this._generationConfig.baseUrl = ambientBaseUrl.value;
+          this.generationConfigSources['baseUrl'] = ModelsConfig.deepClone(
+            ambientBaseUrl.source,
+          );
+        }
+      }
+
+      this.strictModelProviderSelection = true;
+      // Clear active runtime model snapshot since we're now using a registry model
+      this.activeRuntimeModelSnapshotId = undefined;
+      return;
+    }
+
+    if (authType === AuthType.QWEN_SUBSCRIPTION && modelId) {
+      this.applyResolvedModelDefaults({
+        id: modelId,
+        name: modelId,
+        authType,
+        baseUrl: QWEN_SUBSCRIPTION_BASE_URL,
+        capabilities: {},
+        generationConfig: {},
+      });
+      return;
     }
 
     // Step 2: Check if there are existing credentials from other sources (not modelProviders)
@@ -911,6 +1570,7 @@ export class ModelsConfig {
       (this.hasManualCredentials || hasExistingCredentials);
 
     if (shouldPreserveCredentials) {
+      this.currentRegistryBaseUrl = undefined;
       // Preserve existing credentials, just update authType and modelId if provided
       if (modelId) {
         this._generationConfig.model = modelId;
@@ -937,6 +1597,7 @@ export class ModelsConfig {
     // Step 4: No default available - leave generationConfig incomplete
     // resolveContentGeneratorConfigWithSources will throw exceptions as expected
     if (modelId) {
+      this.currentRegistryBaseUrl = undefined;
       this._generationConfig.model = modelId;
       if (!this.generationConfigSources['model']) {
         this.generationConfigSources['model'] = {
@@ -979,7 +1640,7 @@ export class ModelsConfig {
     }
 
     // Check if model exists in registry - if so, it's not a runtime model
-    if (this.modelRegistry.hasModel(currentAuthType, currentModel)) {
+    if (this.modelRegistry.hasModel(currentAuthType, currentModel, baseUrl)) {
       // Current is a registry model, clear any previous RuntimeModelSnapshot for this authType
       this.clearRuntimeModelSnapshotForAuthType(currentAuthType);
       return undefined;
@@ -1012,6 +1673,7 @@ export class ModelsConfig {
 
     this.runtimeModelSnapshots.set(snapshotId, snapshot);
     this.activeRuntimeModelSnapshotId = snapshotId;
+    this.currentRegistryBaseUrl = undefined;
 
     // Enforce per-authType limit
     this.cleanupOldRuntimeModelSnapshots();
@@ -1049,7 +1711,10 @@ export class ModelsConfig {
    *
    * @param snapshotId - The ID of the RuntimeModelSnapshot to switch to
    */
-  async switchToRuntimeModel(snapshotId: string): Promise<void> {
+  async switchToRuntimeModel(
+    snapshotId: string,
+    initializeIfNeeded?: boolean,
+  ): Promise<void> {
     const runtimeModelSnapshot = this.runtimeModelSnapshots.get(snapshotId);
     if (!runtimeModelSnapshot) {
       throw new Error(`Runtime model snapshot '${snapshotId}' not found`);
@@ -1062,6 +1727,7 @@ export class ModelsConfig {
         runtimeModelSnapshot.authType !== this.currentAuthType;
       this.currentAuthType = runtimeModelSnapshot.authType;
       this.activeRuntimeModelSnapshotId = snapshotId;
+      this.currentRegistryBaseUrl = undefined;
 
       // Apply runtime configuration
       this.strictModelProviderSelection = false;
@@ -1111,6 +1777,7 @@ export class ModelsConfig {
         await this.onModelChange(
           runtimeModelSnapshot.authType,
           requiresRefresh,
+          initializeIfNeeded,
         );
       }
     } catch (error) {
@@ -1203,10 +1870,29 @@ export class ModelsConfig {
    * This enables hot-reloading of modelProviders settings without restarting the CLI.
    *
    * @param modelProvidersConfig - The updated model providers configuration
+   * @param providerProtocolConfig - Updated provider->protocol map; `undefined`
+   *   preserves the existing map (see {@link ModelRegistry.reloadModels}).
    */
   reloadModelProvidersConfig(
     modelProvidersConfig?: ModelProvidersConfig,
+    providerProtocolConfig?: ProviderProtocolConfig,
   ): void {
-    this.modelRegistry.reloadModels(modelProvidersConfig);
+    this.modelRegistry.reloadModels(
+      modelProvidersConfig,
+      providerProtocolConfig,
+    );
+  }
+
+  updateBaseUrlOverrideLayers(layers?: ModelBaseUrlOverrideLayers): void {
+    this.baseUrlOverrideLayers = layers;
+  }
+
+  /** The raw providers config the registry was last built from. */
+  getModelProvidersConfig(): ModelProvidersConfig | undefined {
+    return this.modelRegistry.getModelProvidersConfig();
+  }
+
+  getProviderProtocolConfig(): ProviderProtocolConfig {
+    return this.modelRegistry.getProviderProtocolConfig();
   }
 }

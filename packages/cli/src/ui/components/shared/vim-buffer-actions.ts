@@ -4,7 +4,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import type { TextBufferState, TextBufferAction } from './text-buffer.js';
+import type {
+  TextBufferState,
+  TextBufferAction,
+  TextBufferGeometry,
+} from './text-buffer.js';
 import {
   getLineRangeOffsets,
   getPositionFromOffsets,
@@ -50,6 +54,7 @@ export type VimAction = Extract<
   | { type: 'vim_delete_to_end_of_line' }
   | { type: 'vim_change_to_end_of_line' }
   | { type: 'vim_change_movement' }
+  | { type: 'vim_delete_movement' }
   | { type: 'vim_move_left' }
   | { type: 'vim_move_right' }
   | { type: 'vim_move_up' }
@@ -77,6 +82,14 @@ export function handleVimAction(
   state: TextBufferState,
   action: VimAction,
 ): TextBufferState {
+  return applyVimAction(state, action, pushUndo);
+}
+
+export function applyVimAction<T extends TextBufferGeometry>(
+  state: T,
+  action: VimAction,
+  prepareEdit: (state: T) => T,
+): T {
   const { lines, cursorRow, cursorCol } = state;
 
   switch (action.type) {
@@ -105,7 +118,7 @@ export function handleVimAction(
       }
 
       if (endRow !== cursorRow || endCol !== cursorCol) {
-        const nextState = pushUndo(state);
+        const nextState = prepareEdit(state);
         return replaceRangeInternal(
           nextState,
           cursorRow,
@@ -135,7 +148,7 @@ export function handleVimAction(
       }
 
       if (startRow !== cursorRow || startCol !== cursorCol) {
-        const nextState = pushUndo(state);
+        const nextState = prepareEdit(state);
         return replaceRangeInternal(
           nextState,
           startRow,
@@ -188,7 +201,7 @@ export function handleVimAction(
       }
 
       if (endRow !== cursorRow || endCol !== cursorCol) {
-        const nextState = pushUndo(state);
+        const nextState = prepareEdit(state);
         return replaceRangeInternal(
           nextState,
           cursorRow,
@@ -211,7 +224,7 @@ export function handleVimAction(
       if (totalLines === 1 || linesToDelete >= totalLines) {
         // If there's only one line, or we're deleting all remaining lines,
         // clear the content but keep one empty line (text editors should never be completely empty)
-        const nextState = pushUndo(state);
+        const nextState = prepareEdit(state);
         return {
           ...nextState,
           lines: [''],
@@ -221,7 +234,7 @@ export function handleVimAction(
         };
       }
 
-      const nextState = pushUndo(state);
+      const nextState = prepareEdit(state);
       const newLines = [...nextState.lines];
       newLines.splice(cursorRow, linesToDelete);
 
@@ -243,7 +256,7 @@ export function handleVimAction(
       if (lines.length === 0) return state;
 
       const linesToChange = Math.min(count, lines.length - cursorRow);
-      const nextState = pushUndo(state);
+      const nextState = prepareEdit(state);
 
       const { startOffset, endOffset } = getLineRangeOffsets(
         cursorRow,
@@ -269,7 +282,7 @@ export function handleVimAction(
     case 'vim_change_to_end_of_line': {
       const currentLine = lines[cursorRow] || '';
       if (cursorCol < cpLen(currentLine)) {
-        const nextState = pushUndo(state);
+        const nextState = prepareEdit(state);
         return replaceRangeInternal(
           nextState,
           cursorRow,
@@ -292,7 +305,7 @@ export function handleVimAction(
           // Change N characters to the left
           const startCol = Math.max(0, cursorCol - count);
           return replaceRangeInternal(
-            pushUndo(state),
+            prepareEdit(state),
             cursorRow,
             startCol,
             cursorRow,
@@ -302,13 +315,13 @@ export function handleVimAction(
         }
 
         case 'j': {
-          // Down
-          const linesToChange = Math.min(count, totalLines - cursorRow);
+          // Down - change current line + count lines below (count + 1 total)
+          const linesToChange = Math.min(count + 1, totalLines - cursorRow);
           if (linesToChange > 0) {
             if (totalLines === 1) {
               const currentLine = state.lines[0] || '';
               return replaceRangeInternal(
-                pushUndo(state),
+                prepareEdit(state),
                 0,
                 0,
                 0,
@@ -316,7 +329,7 @@ export function handleVimAction(
                 '',
               );
             } else {
-              const nextState = pushUndo(state);
+              const nextState = prepareEdit(state);
               const { startOffset, endOffset } = getLineRangeOffsets(
                 cursorRow,
                 linesToChange,
@@ -338,13 +351,13 @@ export function handleVimAction(
         }
 
         case 'k': {
-          // Up
-          const upLines = Math.min(count, cursorRow + 1);
+          // Up - change current line + count lines above (count + 1 total)
+          const upLines = Math.min(count + 1, cursorRow + 1);
           if (upLines > 0) {
             if (state.lines.length === 1) {
               const currentLine = state.lines[0] || '';
               return replaceRangeInternal(
-                pushUndo(state),
+                prepareEdit(state),
                 0,
                 0,
                 0,
@@ -352,9 +365,9 @@ export function handleVimAction(
                 '',
               );
             } else {
-              const startRow = Math.max(0, cursorRow - count + 1);
+              const startRow = Math.max(0, cursorRow - count);
               const linesToChange = cursorRow - startRow + 1;
-              const nextState = pushUndo(state);
+              const nextState = prepareEdit(state);
               const { startOffset, endOffset } = getLineRangeOffsets(
                 startRow,
                 linesToChange,
@@ -392,7 +405,131 @@ export function handleVimAction(
           // Right
           // Change N characters to the right
           return replaceRangeInternal(
-            pushUndo(state),
+            prepareEdit(state),
+            cursorRow,
+            cursorCol,
+            cursorRow,
+            Math.min(cpLen(lines[cursorRow] || ''), cursorCol + count),
+            '',
+          );
+        }
+
+        default:
+          return state;
+      }
+    }
+
+    case 'vim_delete_movement': {
+      const { movement, count } = action.payload;
+      const totalLines = lines.length;
+
+      switch (movement) {
+        case 'h': {
+          // Left
+          // Delete N characters to the left
+          const startCol = Math.max(0, cursorCol - count);
+          return replaceRangeInternal(
+            prepareEdit(state),
+            cursorRow,
+            startCol,
+            cursorRow,
+            cursorCol,
+            '',
+          );
+        }
+
+        case 'j': {
+          // Down - delete current line + count lines below (count + 1 total)
+          const linesToDelete = Math.min(count + 1, totalLines - cursorRow);
+          if (linesToDelete > 0) {
+            if (totalLines === 1) {
+              const currentLine = state.lines[0] || '';
+              return replaceRangeInternal(
+                prepareEdit(state),
+                0,
+                0,
+                0,
+                cpLen(currentLine),
+                '',
+              );
+            } else {
+              const nextState = prepareEdit(state);
+              const { startOffset, endOffset } = getLineRangeOffsets(
+                cursorRow,
+                linesToDelete,
+                nextState.lines,
+              );
+              const { startRow, startCol, endRow, endCol } =
+                getPositionFromOffsets(startOffset, endOffset, nextState.lines);
+              return replaceRangeInternal(
+                nextState,
+                startRow,
+                startCol,
+                endRow,
+                endCol,
+                '',
+              );
+            }
+          }
+          return state;
+        }
+
+        case 'k': {
+          // Up - delete current line + count lines above (count + 1 total)
+          const upLines = Math.min(count + 1, cursorRow + 1);
+          if (upLines > 0) {
+            if (state.lines.length === 1) {
+              const currentLine = state.lines[0] || '';
+              return replaceRangeInternal(
+                prepareEdit(state),
+                0,
+                0,
+                0,
+                cpLen(currentLine),
+                '',
+              );
+            } else {
+              const startRow = Math.max(0, cursorRow - count);
+              const linesToDelete = cursorRow - startRow + 1;
+              const nextState = prepareEdit(state);
+              const { startOffset, endOffset } = getLineRangeOffsets(
+                startRow,
+                linesToDelete,
+                nextState.lines,
+              );
+              const {
+                startRow: newStartRow,
+                startCol,
+                endRow,
+                endCol,
+              } = getPositionFromOffsets(
+                startOffset,
+                endOffset,
+                nextState.lines,
+              );
+              const resultState = replaceRangeInternal(
+                nextState,
+                newStartRow,
+                startCol,
+                endRow,
+                endCol,
+                '',
+              );
+              return {
+                ...resultState,
+                cursorRow: startRow,
+                cursorCol: 0,
+              };
+            }
+          }
+          return state;
+        }
+
+        case 'l': {
+          // Right
+          // Delete N characters to the right
+          return replaceRangeInternal(
+            prepareEdit(state),
             cursorRow,
             cursorCol,
             cursorRow,
@@ -624,7 +761,7 @@ export function handleVimAction(
 
       if (cursorCol < lineLength) {
         const deleteCount = Math.min(count, lineLength - cursorCol);
-        const nextState = pushUndo(state);
+        const nextState = prepareEdit(state);
         return replaceRangeInternal(
           nextState,
           cursorRow,
@@ -656,7 +793,7 @@ export function handleVimAction(
 
     case 'vim_open_line_below': {
       const { cursorRow, lines } = state;
-      const nextState = pushUndo(state);
+      const nextState = prepareEdit(state);
 
       // Insert newline at end of current line
       const endOfLine = cpLen(lines[cursorRow] || '');
@@ -672,7 +809,7 @@ export function handleVimAction(
 
     case 'vim_open_line_above': {
       const { cursorRow } = state;
-      const nextState = pushUndo(state);
+      const nextState = prepareEdit(state);
 
       // Insert newline at beginning of current line
       const resultState = replaceRangeInternal(

@@ -8,21 +8,28 @@ import * as vscode from 'vscode';
 import { IDEServer } from './ide-server.js';
 import semver from 'semver';
 import { DiffContentProvider, DiffManager } from './diff-manager.js';
-import { createLogger } from './utils/logger.js';
+import { createLogger, logger, resetLoggerSink } from './utils/logger.js';
 import {
   detectIdeFromEnv,
   IDE_DEFINITIONS,
   type IdeInfo,
-} from '@qwen-code/qwen-code-core/src/ide/detect-ide.js';
+} from '@qwen-code/qwen-code-core';
+import { redactLogCredentials } from '@qwen-code/acp-bridge/logRedaction';
 import { WebViewProvider } from './webview/providers/WebViewProvider.js';
 import { ChatProviderRegistry } from './webview/providers/ChatProviderRegistry.js';
 import { registerChatViewProviders } from './webview/providers/chatViewRegistration.js';
 import { registerNewCommands } from './commands/index.js';
 import { ReadonlyFileSystemProvider } from './services/readonlyFileSystemProvider.js';
 import { isWindows } from './utils/platform.js';
+import { getCliNodeExecutable } from './utils/nodeRuntime.js';
+
+// Keep the dormant daemon IDE adapter on the VSIX bundle path without wiring it
+// into the active extension flow yet.
+export { createSdkDaemonSessionFactory as __daemonIdeSessionFactoryForBundle } from './services/daemonIdeConnection.js';
 
 const CLI_IDE_COMPANION_IDENTIFIER = 'qwenlm.qwen-code-vscode-ide-companion';
 const INFO_MESSAGE_SHOWN_KEY = 'qwenCodeInfoMessageShown';
+const IDE_WORKSPACE_PATH_ENV_VAR = 'QWEN_CODE_IDE_WORKSPACE_PATH';
 export const DIFF_SCHEME = 'qwen-diff';
 
 /**
@@ -36,10 +43,8 @@ const HIDE_INSTALLATION_GREETING_IDES: ReadonlySet<IdeInfo['name']> = new Set([
 ]);
 
 let ideServer: IDEServer;
-let logger: vscode.OutputChannel;
+let outputChannel: vscode.OutputChannel;
 let chatProviderRegistry: ChatProviderRegistry<WebViewProvider> | null = null;
-
-let log: (message: string) => void = () => {};
 
 async function checkForUpdates(
   context: vscode.ExtensionContext,
@@ -108,11 +113,16 @@ async function checkForUpdates(
 }
 
 export async function activate(context: vscode.ExtensionContext) {
-  logger = vscode.window.createOutputChannel('Qwen Code Companion');
-  log = createLogger(context, logger);
-  log('Extension activated');
+  await vscode.commands.executeCommand(
+    'setContext',
+    'qwen-code.subscriptionEnabled',
+    true,
+  );
+  outputChannel = vscode.window.createOutputChannel('Qwen Code Companion');
+  createLogger(outputChannel, redactLogCredentials);
+  logger.info('Extension activated');
 
-  checkForUpdates(context, log);
+  checkForUpdates(context, logger.info);
 
   // Create and register readonly file system provider
   // The provider registers itself as a singleton in the constructor
@@ -125,7 +135,7 @@ export async function activate(context: vscode.ExtensionContext) {
     ),
     readonlyProvider,
   );
-  log('Readonly file system provider registered');
+  logger.info('Readonly file system provider registered');
 
   chatProviderRegistry = new ChatProviderRegistry(
     () => new WebViewProvider(context, context.extensionUri),
@@ -133,7 +143,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
   const diffContentProvider = new DiffContentProvider();
   const diffManager = new DiffManager(
-    log,
+    logger.info,
     diffContentProvider,
     // Delay when any chat surface has a pending permission drawer
     () =>
@@ -160,7 +170,7 @@ export async function activate(context: vscode.ExtensionContext) {
   const createViewProvider = (): WebViewProvider =>
     chatProviderRegistry!.createViewProvider();
 
-  const supportsSecondarySidebar = registerChatViewProviders({
+  registerChatViewProviders({
     context,
     createViewProvider,
   });
@@ -172,18 +182,18 @@ export async function activate(context: vscode.ExtensionContext) {
         webviewPanel: vscode.WebviewPanel,
         state: unknown,
       ) {
-        console.log(
+        logger.log(
           '[Extension] Deserializing WebView panel with state:',
           state,
         );
 
         // Create a new provider for the restored panel
         const provider = createWebViewProvider();
-        console.log('[Extension] Provider created for deserialization');
+        logger.log('[Extension] Provider created for deserialization');
 
         // Restore state if available BEFORE restoring the panel
         if (state && typeof state === 'object') {
-          console.log('[Extension] Restoring state:', state);
+          logger.log('[Extension] Restoring state:', state);
           provider.restoreState(
             state as {
               conversationId: string | null;
@@ -191,13 +201,13 @@ export async function activate(context: vscode.ExtensionContext) {
             },
           );
         } else {
-          console.log('[Extension] No state to restore or invalid state');
+          logger.log('[Extension] No state to restore or invalid state');
         }
 
         await provider.restorePanel(webviewPanel);
-        console.log('[Extension] Panel restore completed');
+        logger.log('[Extension] Panel restore completed');
 
-        log('WebView panel restored from serialization');
+        logger.info('WebView panel restored from serialization');
       },
     }),
   );
@@ -205,12 +215,33 @@ export async function activate(context: vscode.ExtensionContext) {
   // Register newly added commands via commands module
   registerNewCommands(
     context,
-    log,
+    logger.info,
     diffManager,
     () => chatProviderRegistry?.getEditorProviders() ?? [],
     createWebViewProvider,
-    logger,
-    supportsSecondarySidebar,
+    outputChannel,
+  );
+
+  // Register copy commands for webview context menu
+  // Only send to the first provider with an active webview (the one the user right-clicked)
+  const sendCopyToActive = (action: string) => {
+    for (const provider of chatProviderRegistry?.getPermissionAwareProviders() ??
+      []) {
+      if (provider.sendCopyCommand(action)) {
+        break;
+      }
+    }
+  };
+  context.subscriptions.push(
+    vscode.commands.registerCommand('qwen-code.copyMessage', () =>
+      sendCopyToActive('copyMessage'),
+    ),
+    vscode.commands.registerCommand('qwen-code.copyAllMessages', () =>
+      sendCopyToActive('copyAllMessages'),
+    ),
+    vscode.commands.registerCommand('qwen-code.copyLastReply', () =>
+      sendCopyToActive('copyLastReply'),
+    ),
   );
 
   context.subscriptions.push(
@@ -219,68 +250,117 @@ export async function activate(context: vscode.ExtensionContext) {
         diffManager.cancelDiff(doc.uri);
       }
     }),
+    // Closing a permission diff by hand is not a vote. Tell every chat surface
+    // so the one holding that request can show the edit again instead of
+    // leaving the user to approve or reject something they can no longer look
+    // at (#10557).
+    diffManager.onDidClosePermissionDiff(({ permissionRequestId }) => {
+      try {
+        const providers =
+          chatProviderRegistry?.getPermissionAwareProviders() ?? [];
+        if (providers.length === 0) {
+          // The only silent drop on the dismissal chain with nothing below it:
+          // no chat surface is listening, so the request's owner never learns
+          // the diff is gone. Log it the way the open direction does (#10557).
+          logger.log(
+            '[Extension] Permission diff closed, no permission-aware provider to notify',
+          );
+          return;
+        }
+        for (const provider of providers) {
+          provider.notifyPermissionDiffClosed(permissionRequestId);
+        }
+      } catch (err) {
+        // A disposed or half-torn-down surface must not take down the emitter
+        // and with it every other surface's notification, the same way the
+        // vote commands above guard their fan-out.
+        logger.warn('[Extension] Permission diff close fan-out failed:', err);
+      }
+    }),
     vscode.workspace.registerTextDocumentContentProvider(
       DIFF_SCHEME,
       diffContentProvider,
     ),
-    (vscode.commands.registerCommand('qwen.diff.accept', (uri?: vscode.Uri) => {
-      const docUri = uri ?? vscode.window.activeTextEditor?.document.uri;
-      if (docUri && docUri.scheme === DIFF_SCHEME) {
-        diffManager.acceptDiff(docUri);
-      }
-      // If any chat surface is requesting permission, actively select allow (prefer once)
-      try {
-        for (const provider of chatProviderRegistry?.getPermissionAwareProviders() ??
-          []) {
-          if (provider?.hasPendingPermission()) {
-            provider.respondToPendingPermission('allow');
-          }
+    vscode.commands.registerCommand(
+      'qwen.diff.accept',
+      async (uri?: vscode.Uri) => {
+        const docUri = uri ?? vscode.window.activeTextEditor?.document.uri;
+        const isManagedDiff =
+          docUri?.scheme === DIFF_SCHEME && diffManager.hasDiff(docUri);
+        const permissionRequestId = isManagedDiff
+          ? diffManager.getPermissionRequestId(docUri)
+          : undefined;
+        if (docUri && isManagedDiff && !permissionRequestId) {
+          await diffManager.acceptDiff(docUri);
         }
-      } catch (err) {
-        console.warn('[Extension] Auto-allow on diff.accept failed:', err);
-      }
-      console.log('[Extension] Diff accepted');
-    }),
-    vscode.commands.registerCommand('qwen.diff.cancel', (uri?: vscode.Uri) => {
-      const docUri = uri ?? vscode.window.activeTextEditor?.document.uri;
-      if (docUri && docUri.scheme === DIFF_SCHEME) {
-        diffManager.cancelDiff(docUri);
-      }
-      // If any chat surface is requesting permission, actively select reject/cancel
-      try {
-        for (const provider of chatProviderRegistry?.getPermissionAwareProviders() ??
-          []) {
-          if (provider?.hasPendingPermission()) {
-            provider.respondToPendingPermission('cancel');
+        // If any chat surface is requesting permission, actively select allow (prefer once)
+        try {
+          if (permissionRequestId) {
+            for (const provider of chatProviderRegistry?.getPermissionAwareProviders() ??
+              []) {
+              provider.respondToPendingPermission('allow', {
+                fromDiffEditor: true,
+                permissionRequestId,
+              });
+            }
           }
+        } catch (err) {
+          logger.warn('[Extension] Auto-allow on diff.accept failed:', err);
         }
-      } catch (err) {
-        console.warn('[Extension] Auto-reject on diff.cancel failed:', err);
-      }
-      console.log('[Extension] Diff cancelled');
-    })),
+        logger.log('[Extension] Diff accepted');
+      },
+    ),
+    vscode.commands.registerCommand(
+      'qwen.diff.cancel',
+      async (uri?: vscode.Uri) => {
+        const docUri = uri ?? vscode.window.activeTextEditor?.document.uri;
+        const isManagedDiff =
+          docUri?.scheme === DIFF_SCHEME && diffManager.hasDiff(docUri);
+        const permissionRequestId = isManagedDiff
+          ? diffManager.getPermissionRequestId(docUri)
+          : undefined;
+        if (docUri && isManagedDiff && !permissionRequestId) {
+          await diffManager.cancelDiff(docUri);
+        }
+        // If any chat surface is requesting permission, actively select reject/cancel
+        try {
+          if (permissionRequestId) {
+            for (const provider of chatProviderRegistry?.getPermissionAwareProviders() ??
+              []) {
+              provider.respondToPendingPermission('cancel', {
+                fromDiffEditor: true,
+                permissionRequestId,
+              });
+            }
+          }
+        } catch (err) {
+          logger.warn('[Extension] Auto-reject on diff.cancel failed:', err);
+        }
+        logger.log('[Extension] Diff cancelled');
+      },
+    ),
     vscode.commands.registerCommand('qwen.diff.closeAll', async () => {
       try {
         await diffManager.closeAll();
       } catch (err) {
-        console.warn('[Extension] qwen.diff.closeAll failed:', err);
+        logger.warn('[Extension] qwen.diff.closeAll failed:', err);
       }
     }),
     vscode.commands.registerCommand('qwen.diff.suppressBriefly', async () => {
       try {
         diffManager.suppressFor(1200);
       } catch (err) {
-        console.warn('[Extension] qwen.diff.suppressBriefly failed:', err);
+        logger.warn('[Extension] qwen.diff.suppressBriefly failed:', err);
       }
     }),
   );
 
-  ideServer = new IDEServer(log, diffManager);
+  ideServer = new IDEServer(logger.info, diffManager);
   try {
     await ideServer.start(context);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    log(`Failed to start IDE server: ${message}`);
+    logger.warn(`Failed to start IDE server: ${message}`);
   }
 
   const infoMessageEnabled = !HIDE_INSTALLATION_GREETING_IDES.has(
@@ -332,11 +412,15 @@ export async function activate(context: vscode.ExtensionContext) {
             'qwen-cli',
             'cli.js',
           ).fsPath;
-          const execPath = process.execPath;
 
           const terminalOptions: vscode.TerminalOptions = {
             name: `Qwen Code (${selectedFolder.name})`,
             cwd: selectedFolder.uri.fsPath,
+            env: {
+              [IDE_WORKSPACE_PATH_ENV_VAR]: JSON.stringify(
+                workspaceFolders.map((folder) => folder.uri.fsPath),
+              ),
+            },
             location,
           };
 
@@ -354,11 +438,21 @@ export async function activate(context: vscode.ExtensionContext) {
             terminalOptions.shellPath = process.env.ComSpec;
           } else {
             // macOS/Linux: All VSCode-like IDEs (VSCode, Cursor, Windsurf, etc.)
-            // are Electron-based, so we always need ELECTRON_RUN_AS_NODE=1
-            // to run Node.js scripts using the IDE's bundled runtime.
-            const quotePosix = (s: string) => `"${s.replace(/"/g, '\\"')}"`;
-            const baseCmd = `${quotePosix(execPath)} ${quotePosix(cliEntry)}`;
-            qwenCmd = `ELECTRON_RUN_AS_NODE=1 ${baseCmd}`;
+            // are Electron-based, so running a Node.js script through the IDE's
+            // own binary needs ELECTRON_RUN_AS_NODE=1. On Linux a system Node
+            // is preferred instead (#19263), and then that variable is noise.
+            const nodeExecutable = getCliNodeExecutable(
+              selectedFolder.uri.fsPath,
+            );
+            // Single quotes stop $, backtick and backslash expansion that
+            // double quotes leave active; a Node under a space-containing
+            // path (common with nvm) would otherwise word-split.
+            const quotePosix = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+            const baseCmd = `${quotePosix(nodeExecutable)} ${quotePosix(cliEntry)}`;
+            qwenCmd =
+              nodeExecutable === process.execPath
+                ? `ELECTRON_RUN_AS_NODE=1 ${baseCmd}`
+                : baseCmd;
           }
 
           const terminal = vscode.window.createTerminal(terminalOptions);
@@ -378,7 +472,7 @@ export async function activate(context: vscode.ExtensionContext) {
 }
 
 export async function deactivate(): Promise<void> {
-  log('Extension deactivated');
+  logger.info('Extension deactivated');
   try {
     if (ideServer) {
       await ideServer.stop();
@@ -387,10 +481,11 @@ export async function deactivate(): Promise<void> {
     chatProviderRegistry = null;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    log(`Failed to stop IDE server during deactivation: ${message}`);
+    logger.warn(`Failed to stop IDE server during deactivation: ${message}`);
   } finally {
-    if (logger) {
-      logger.dispose();
+    if (outputChannel) {
+      resetLoggerSink();
+      outputChannel.dispose();
     }
   }
 }

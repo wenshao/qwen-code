@@ -6,7 +6,8 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { validateNonInteractiveAuth } from './validateNonInterActiveAuth.js';
-import { AuthType, OutputFormat } from '@qwen-code/qwen-code-core';
+import { AuthType } from '@qwen-code/qwen-code-core/utils/auth-type.js';
+import { OutputFormat } from '@qwen-code/qwen-code-core/output/types.js';
 import type { Config } from '@qwen-code/qwen-code-core';
 import * as auth from './config/auth.js';
 import { type LoadedSettings } from './config/settings.js';
@@ -16,7 +17,7 @@ import * as cleanupModule from './utils/cleanup.js';
 
 const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 
-vi.mock('./utils/stdioHelpers.js', () => ({
+vi.mock('@qwen-code/serve/support/utils/stdioHelpers.js', () => ({
   writeStderrLine: mockWriteStderrLine,
   writeStdoutLine: vi.fn(),
   clearScreen: vi.fn(),
@@ -29,6 +30,7 @@ function createMockConfig(overrides?: Partial<Config>): Config {
   const baseModelsConfig = {
     getModel: vi.fn().mockReturnValue('default-model'),
     getCurrentAuthType: vi.fn().mockReturnValue(AuthType.QWEN_OAUTH),
+    getGenerationConfig: vi.fn().mockReturnValue({}),
   } as unknown as ModelsConfig;
   const baseConfig: Partial<Config> = {
     refreshAuth: vi.fn().mockResolvedValue('refreshed'),
@@ -89,7 +91,7 @@ describe('validateNonInterActiveAuth', () => {
         },
       },
       isTrusted: true,
-      migratedInMemorScopes: new Set(),
+      migratedInMemoryScopes: new Set(),
       forScope: vi.fn(),
       computeMergedSettings: vi.fn(),
     } as unknown as LoadedSettings;
@@ -169,6 +171,7 @@ describe('validateNonInterActiveAuth', () => {
       getModelsConfig: vi.fn().mockReturnValue({
         getModel: vi.fn().mockReturnValue('default-model'),
         getCurrentAuthType: vi.fn().mockReturnValue(AuthType.USE_OPENAI),
+        getGenerationConfig: vi.fn().mockReturnValue({}),
       }),
     });
     await validateNonInteractiveAuth(
@@ -179,20 +182,21 @@ describe('validateNonInterActiveAuth', () => {
     expect(refreshAuthMock).toHaveBeenCalledWith(AuthType.USE_OPENAI);
   });
 
-  it('uses configured QWEN_OAUTH if provided', async () => {
+  it('exits with error for QWEN_OAUTH (free tier discontinued)', async () => {
     const nonInteractiveConfig = createMockConfig({
       refreshAuth: refreshAuthMock,
       getModelsConfig: vi.fn().mockReturnValue({
         getModel: vi.fn().mockReturnValue('default-model'),
         getCurrentAuthType: vi.fn().mockReturnValue(AuthType.QWEN_OAUTH),
+        getGenerationConfig: vi.fn().mockReturnValue({}),
       }),
     });
-    await validateNonInteractiveAuth(
-      undefined,
-      nonInteractiveConfig,
-      mockSettings,
+    await expect(
+      validateNonInteractiveAuth(undefined, nonInteractiveConfig, mockSettings),
+    ).rejects.toThrow('process.exit(1)');
+    expect(mockWriteStderrLine).toHaveBeenCalledWith(
+      expect.stringContaining('discontinued'),
     );
-    expect(refreshAuthMock).toHaveBeenCalledWith(AuthType.QWEN_OAUTH);
   });
 
   it('exits if validateAuthMethod returns error', async () => {
@@ -249,6 +253,7 @@ describe('validateNonInterActiveAuth', () => {
       getModelsConfig: vi.fn().mockReturnValue({
         getModel: vi.fn().mockReturnValue('default-model'),
         getCurrentAuthType: vi.fn().mockReturnValue(AuthType.USE_OPENAI),
+        getGenerationConfig: vi.fn().mockReturnValue({}),
       }),
     });
     await validateNonInteractiveAuth(
@@ -267,6 +272,7 @@ describe('validateNonInterActiveAuth', () => {
       getModelsConfig: vi.fn().mockReturnValue({
         getModel: vi.fn().mockReturnValue('default-model'),
         getCurrentAuthType: vi.fn().mockReturnValue(AuthType.USE_OPENAI),
+        getGenerationConfig: vi.fn().mockReturnValue({}),
       }),
     });
     try {
@@ -283,6 +289,26 @@ describe('validateNonInterActiveAuth', () => {
       'The configured auth type is qwen-oauth, but the current auth type is openai. Please re-authenticate with the correct type.',
     );
     expect(processExitSpy).toHaveBeenCalledWith(1);
+  });
+
+  it('does not broaden enforced OpenAI auth to the Responses API', async () => {
+    mockSettings.merged.security!.auth!.enforcedType = AuthType.USE_OPENAI;
+    const nonInteractiveConfig = createMockConfig({
+      refreshAuth: refreshAuthMock,
+      getModelsConfig: vi.fn().mockReturnValue({
+        getCurrentAuthType: vi
+          .fn()
+          .mockReturnValue(AuthType.USE_OPENAI_RESPONSES),
+      }),
+    });
+
+    await expect(
+      validateNonInteractiveAuth(undefined, nonInteractiveConfig, mockSettings),
+    ).rejects.toThrow('process.exit(1) called');
+    expect(mockWriteStderrLine).toHaveBeenCalledWith(
+      'The configured auth type is openai, but the current auth type is openai-responses. Please re-authenticate with the correct type.',
+    );
+    expect(refreshAuthMock).not.toHaveBeenCalled();
   });
 
   describe('JSON output mode', () => {

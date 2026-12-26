@@ -7,10 +7,10 @@
 import * as vscode from 'vscode';
 import {
   CloseDiffRequestSchema,
+  detectIdeFromEnv,
   IdeContextNotificationSchema,
   OpenDiffRequestSchema,
-} from '@qwen-code/qwen-code-core/src/ide/types.js';
-import { detectIdeFromEnv } from '@qwen-code/qwen-code-core/src/ide/detect-ide.js';
+} from '@qwen-code/qwen-code-core';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -24,11 +24,11 @@ import { randomUUID } from 'node:crypto';
 import { type Server as HTTPServer } from 'node:http';
 import * as path from 'node:path';
 import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
 import type { z } from 'zod';
 import type { DiffManager } from './diff-manager.js';
 import { OpenFilesManager } from './open-files-manager.js';
 import { ACP_ERROR_CODES } from './constants/acpSchema.js';
+import { getGlobalQwenDir } from './utils/paths.js';
 
 class CORSError extends Error {
   constructor(message: string) {
@@ -40,17 +40,29 @@ class CORSError extends Error {
 const MCP_SESSION_ID_HEADER = 'mcp-session-id';
 const IDE_SERVER_PORT_ENV_VAR = 'QWEN_CODE_IDE_SERVER_PORT';
 const IDE_WORKSPACE_PATH_ENV_VAR = 'QWEN_CODE_IDE_WORKSPACE_PATH';
-const QWEN_DIR = '.qwen';
 const IDE_DIR = 'ide';
 
+// mkdir's mode applies only to directories it creates, so a pre-existing
+// ~/.qwen/ide keeps whatever mode it was first given. Normalize it
+// best-effort so the lock directory is owner-only on every activation.
+async function ensurePrivateDir(dir: string): Promise<void> {
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') {
+    try {
+      await fs.chmod(dir, 0o700);
+    } catch {
+      // Non-fatal: the lock file itself is still written with 0o600 below.
+    }
+  }
+}
+
 async function getGlobalIdeDir(): Promise<string> {
-  const homeDir = os.homedir();
-  // Prefer home dir, but fall back to tmpdir if unavailable (matches core Storage behavior).
-  const baseDir = homeDir
-    ? path.join(homeDir, QWEN_DIR)
-    : path.join(os.tmpdir(), QWEN_DIR);
-  const ideDir = path.join(baseDir, IDE_DIR);
-  await fs.mkdir(ideDir, { recursive: true });
+  // Anchored to the global Qwen dir (not the runtime base dir) so the CLI's
+  // discovery path matches: the CLI can resolve runtime dirs from settings,
+  // but this extension only sees env vars, so settings-based overrides would
+  // silently desync the lock-file location.
+  const ideDir = path.join(getGlobalQwenDir(), IDE_DIR);
+  await ensurePrivateDir(ideDir);
   return ideDir;
 }
 
@@ -74,20 +86,31 @@ async function writePortAndWorkspace({
     workspaceFolders && workspaceFolders.length > 0
       ? workspaceFolders.map((folder) => folder.uri.fsPath).join(path.delimiter)
       : '';
+  const persistedWorkspacePath =
+    context.environmentVariableCollection.get(IDE_WORKSPACE_PATH_ENV_VAR)
+      ?.value ?? '';
+  const effectiveWorkspacePath = workspacePath || persistedWorkspacePath;
 
   context.environmentVariableCollection.replace(
     IDE_SERVER_PORT_ENV_VAR,
     port.toString(),
   );
-  context.environmentVariableCollection.replace(
-    IDE_WORKSPACE_PATH_ENV_VAR,
-    workspacePath,
-  );
+  // The collection persists across activations, so on Remote-SSH it can
+  // already hold a path before workspaceFolders resolves. Don't overwrite that
+  // with an empty string; syncEnvVars rewrites it once the folders appear. A
+  // window that never had folders has nothing to preserve, so the empty
+  // sentinel is still written there.
+  if (workspacePath || !persistedWorkspacePath) {
+    context.environmentVariableCollection.replace(
+      IDE_WORKSPACE_PATH_ENV_VAR,
+      workspacePath,
+    );
+  }
 
   const ideInfo = detectIdeFromEnv();
   const content = JSON.stringify({
     port,
-    workspacePath,
+    workspacePath: effectiveWorkspacePath,
     ppid: process.ppid,
     authToken,
     ideName: ideInfo.displayName,
@@ -96,8 +119,8 @@ async function writePortAndWorkspace({
   log(`Writing IDE lock file to: ${lockFile}`);
 
   try {
-    await fs.mkdir(path.dirname(lockFile), { recursive: true });
-    await fs.writeFile(lockFile, content);
+    await ensurePrivateDir(path.dirname(lockFile));
+    await fs.writeFile(lockFile, content, { mode: 0o600 });
     await fs.chmod(lockFile, 0o600);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -206,8 +229,6 @@ export class IDEServer {
         next();
       });
 
-      const mcpServer = createMcpServer(this.diffManager);
-
       this.openFilesManager = new OpenFilesManager(context);
       const onDidChangeSubscription = this.openFilesManager.onDidChange(() => {
         this.broadcastIdeContextUpdate();
@@ -249,6 +270,8 @@ export class IDEServer {
             }
           }, 30000); // 30 sec
 
+          const mcpServer = createMcpServer(this.diffManager);
+
           transport.onclose = () => {
             clearInterval(keepAlive);
             if (transport.sessionId) {
@@ -257,7 +280,7 @@ export class IDEServer {
               delete this.transports[transport.sessionId];
             }
           };
-          mcpServer.connect(transport);
+          await mcpServer.connect(transport);
         } else {
           this.log(
             'Bad Request: No valid session ID provided for non-initialize request.',
@@ -433,13 +456,13 @@ const createMcpServer = (diffManager: DiffManager) => {
       name: 'qwen-code-companion-mcp-server',
       version: '1.0.0',
     },
-    { capabilities: { logging: {} } },
+    { capabilities: { logging: {} }, maxToolInputElements: 100_000 },
   );
   server.registerTool(
     'openDiff',
     {
       description:
-        '(IDE Tool) Open a diff view to create or modify a file. Returns a notification once the diff has been accepted or rejcted.',
+        '(IDE Tool) Open a diff view to create or modify a file. Returns a notification once the diff has been accepted or rejected.',
       inputSchema: OpenDiffRequestSchema.shape,
     },
     async ({ filePath, newContent }: z.infer<typeof OpenDiffRequestSchema>) => {

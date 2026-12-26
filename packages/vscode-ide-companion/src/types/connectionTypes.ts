@@ -21,13 +21,17 @@ export interface PendingRequest<T = unknown> {
   method: string;
 }
 
+export interface PromptSubmissionOptions {
+  submittedPrompt?: string;
+}
+
 export interface AcpConnectionCallbacks {
   onSessionUpdate: (data: SessionNotification) => void;
   onPermissionRequest: (data: RequestPermissionRequest) => Promise<{
     optionId: string;
   }>;
   onAuthenticateUpdate: (data: AuthenticateUpdateNotification) => void;
-  onEndTurn: (reason?: string) => void;
+  onEndTurn: (reason?: string, source?: string) => void;
   onAskUserQuestion: (data: AskUserQuestionRequest) => Promise<{
     optionId: string;
     answers?: Record<string, string>;

@@ -4,29 +4,171 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-/**
- * Simple YAML parser for subagent frontmatter.
- * This is a minimal implementation that handles the basic YAML structures
- * needed for subagent configuration files.
- */
+import * as yaml from 'yaml';
+import { createDebugLogger } from './debugLogger.js';
+
+const debugLogger = createDebugLogger('YAML_PARSER');
+const MAX_CACHE_ENTRIES = 256;
+const MAX_CACHE_INPUT_LENGTH = 16 * 1024;
+const rawCache = new Map<string, Record<string, unknown>>();
+const PARSE_OPTIONS: yaml.ParseOptions &
+  yaml.DocumentOptions &
+  yaml.SchemaOptions = {
+  schema: 'core',
+  // Belt-and-suspenders: filter timestamp/binary from schema tags.
+  // The core schema doesn't include them, so this is a no-op in
+  // practice — the real defense is in sanitizeValue() which catches
+  // Date/Uint8Array from explicit !!tags that bypass schema filtering.
+  customTags: (tags) =>
+    tags.filter((tag) => {
+      const uri = typeof tag === 'string' ? tag : tag.tag;
+      return (
+        uri !== 'tag:yaml.org,2002:timestamp' &&
+        uri !== 'tag:yaml.org,2002:binary' &&
+        uri !== 'timestamp' &&
+        uri !== 'binary'
+      );
+    }),
+};
+
+function hasQuietMapKeys(document: yaml.Document): boolean {
+  let quiet = true;
+  yaml.visit(document, {
+    Pair(_key, pair) {
+      const key = pair.key;
+      // Collection-valued keys warn during toJS(), outside document.warnings.
+      if (
+        key !== null &&
+        (!yaml.isScalar(key) ||
+          (key.value !== null && typeof key.value === 'object'))
+      ) {
+        quiet = false;
+        return yaml.visit.BREAK;
+      }
+      return undefined;
+    },
+  });
+  return quiet;
+}
 
 /**
- * Parses a simple YAML string into a JavaScript object.
- * Supports basic key-value pairs, arrays, and nested objects.
+ * Parses a YAML string with full spec support (block scalars, nested
+ * structures, etc.), falling back to the simple parser on failure so
+ * that slightly malformed frontmatter still loads where possible.
  *
  * @param yamlString - YAML string to parse
  * @returns Parsed object
  */
 export function parse(yamlString: string): Record<string, unknown> {
+  try {
+    const useCache =
+      typeof yamlString === 'string' &&
+      yamlString.length <= MAX_CACHE_INPUT_LENGTH &&
+      !process.env['LOG_TOKENS'] &&
+      !process.env['LOG_STREAM'];
+    const cached = useCache ? rawCache.get(yamlString) : undefined;
+    if (cached) return stripNullValues(cached);
+
+    let result: unknown;
+    let cacheable = false;
+    if (useCache) {
+      const document = yaml.parseDocument(yamlString, PARSE_OPTIONS);
+      if (
+        document.errors.length === 0 &&
+        document.warnings.length === 0 &&
+        hasQuietMapKeys(document)
+      ) {
+        result = document.toJS({ reviver: undefined, ...PARSE_OPTIONS });
+        cacheable = true;
+      }
+    }
+    if (!cacheable) result = yaml.parse(yamlString, PARSE_OPTIONS);
+    if (result && typeof result === 'object' && !Array.isArray(result)) {
+      const fresh = stripNullValues(result as Record<string, unknown>);
+      if (cacheable) {
+        if (rawCache.size >= MAX_CACHE_ENTRIES) {
+          rawCache.delete(rawCache.keys().next().value!);
+        }
+        rawCache.set(yamlString, result as Record<string, unknown>);
+      }
+      return fresh;
+    }
+    debugLogger.warn(
+      `Full YAML parser returned non-object (${typeof result}), falling back to simple parser`,
+    );
+  } catch (error) {
+    debugLogger.warn(
+      `Full YAML parser failed, falling back to simple parser: ${error}`,
+    );
+  }
+  return stripNullValues(parseSimple(yamlString));
+}
+
+/**
+ * Recursively sanitizes parsed YAML values:
+ * - Strips null values so callers can use `!== undefined` consistently
+ * - Converts Date / Uint8Array (from explicit !!tags) back to strings
+ * - Wraps nested objects in null-prototype containers to prevent
+ *   prototype pollution via `__proto__` keys
+ */
+export function sanitizeValue(value: unknown): unknown {
+  if (value === null) {
+    return undefined;
+  }
+  // Explicit YAML tags (!!timestamp, !!binary) bypass schema filtering
+  // and produce Date / Uint8Array objects. Coerce them back to strings
+  // so downstream code that expects plain JSON-style values stays safe.
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  if (value instanceof Uint8Array) {
+    return new TextDecoder().decode(value);
+  }
+  // Recurse into nested plain objects so __proto__ / Date / Uint8Array
+  // values inside hooks or metadata are also sanitized.
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return stripNullValues(value as Record<string, unknown>);
+  }
+  if (Array.isArray(value)) {
+    return value.map(sanitizeValue).filter((v) => v !== undefined);
+  }
+  return value;
+}
+
+function stripNullValues(
+  obj: Record<string, unknown>,
+): Record<string, unknown> {
+  // Object.create(null) prevents prototype pollution: a YAML key of
+  // "__proto__" becomes a plain own property instead of triggering the
+  // __proto__ setter that would replace the object's prototype.
+  const cleaned = Object.create(null) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(obj)) {
+    const sanitized = sanitizeValue(value);
+    if (sanitized !== undefined) {
+      cleaned[key] = sanitized;
+    }
+  }
+  return cleaned;
+}
+
+/**
+ * Simple YAML parser for subagent frontmatter.
+ * This is a minimal implementation that handles the basic YAML structures
+ * needed for subagent configuration files.
+ *
+ * @param yamlString - YAML string to parse
+ * @returns Parsed object
+ */
+function parseSimple(yamlString: string): Record<string, unknown> {
   const lines = yamlString
     .split('\n')
     .filter((line) => line.trim() && !line.trim().startsWith('#'));
-  const result: Record<string, unknown> = {};
+  const result = Object.create(null) as Record<string, unknown>;
 
   let currentKey = '';
   let currentArray: unknown[] = [];
   let inArray = false;
-  let currentObject: Record<string, unknown> = {};
+  let currentObject = Object.create(null) as Record<string, unknown>;
   let inObject = false;
   let objectKey = '';
 
@@ -64,7 +206,7 @@ export function parse(yamlString: string): Record<string, unknown> {
     if (inObject && !line.startsWith('  ')) {
       result[objectKey] = currentObject;
       inObject = false;
-      currentObject = {};
+      currentObject = Object.create(null) as Record<string, unknown>;
       objectKey = '';
     }
 
@@ -87,7 +229,7 @@ export function parse(yamlString: string): Record<string, unknown> {
             // Next line is indented, so this is an object
             inObject = true;
             objectKey = currentKey;
-            currentObject = {};
+            currentObject = Object.create(null) as Record<string, unknown>;
             currentKey = '';
             continue;
           }
@@ -110,83 +252,71 @@ export function parse(yamlString: string): Record<string, unknown> {
 }
 
 /**
- * Converts a JavaScript object to a simple YAML string.
+ * Serializes a record back to YAML using the full eemeli/yaml stringifier so
+ * arbitrarily nested values (e.g. CC-style `mcpServers` / `hooks`) round-trip
+ * cleanly. The previous hand-rolled formatter only walked one level of
+ * nesting and emitted `[object Object]` for anything deeper, corrupting the
+ * file on save — see `docs/design/yaml-parser-replacement.md` for the audit.
  *
- * @param obj - Object to stringify
- * @param options - Stringify options
- * @returns YAML string
+ * `lineWidth: 0` disables automatic line wrapping so multi-line strings are
+ * preserved as-is, matching the stable-output posture the test suite assumes.
  */
 export function stringify(
   obj: Record<string, unknown>,
-  _options?: { lineWidth?: number; minContentWidth?: number },
+  options?: { lineWidth?: number; minContentWidth?: number },
 ): string {
-  const lines: string[] = [];
-
-  for (const [key, value] of Object.entries(obj)) {
-    if (Array.isArray(value)) {
-      lines.push(`${key}:`);
-      for (const item of value) {
-        lines.push(`  - ${formatValue(item)}`);
-      }
-    } else if (typeof value === 'object' && value !== null) {
-      lines.push(`${key}:`);
-      for (const [subKey, subValue] of Object.entries(
-        value as Record<string, unknown>,
-      )) {
-        lines.push(`  ${subKey}: ${formatValue(subValue)}`);
-      }
-    } else {
-      lines.push(`${key}: ${formatValue(value)}`);
-    }
-  }
-
-  return lines.join('\n');
+  return yaml.stringify(obj, {
+    lineWidth: options?.lineWidth ?? 0,
+    minContentWidth: options?.minContentWidth ?? 20,
+  });
 }
 
 /**
- * Parses a value string into appropriate JavaScript type.
+ * A `key: value` line's value. A scalar is decoded by the YAML parser, so a
+ * comment, a quote and an escape come out as the full parse would have
+ * delivered them, without a hand-written grammar to keep in step with it
+ * (#17323 R16-1, R18-1). A flow collection stays as written, comment
+ * included: the callers that accept one decode it themselves, and their
+ * parser reads the comment for what it is. An anchored or tagged one stays
+ * text for a second reason — decoded, a self-referencing alias would send
+ * the null-stripping walk above round in circles. A block scalar's header
+ * stays as written too: its content is on the lines after it, which this
+ * line-based parser does not assemble.
  */
 function parseValue(value: string): unknown {
-  if (value === 'true') return true;
-  if (value === 'false') return false;
-  if (value === 'null') return null;
-  if (value === '') return '';
-
-  // Handle quoted strings
-  if (value.startsWith('"') && value.endsWith('"') && value.length >= 2) {
-    const unquoted = value.slice(1, -1);
-    // Unescape quotes and backslashes
-    return unquoted.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  if (value === '' || value.startsWith('#')) return '';
+  // Each step takes one `!` or `&` and then characters that are neither, so
+  // a run of them has one reading; with `\S*` there the engine tried every
+  // partition once no bracket followed (#17323 R21-1).
+  if (/^(?:[!&][^\s!&]*\s*)*(?:\[|\{)/.test(value)) return value;
+  if (value.startsWith('|') || value.startsWith('>')) {
+    return asWritten(value);
   }
-
-  // Try to parse as number
-  const num = Number(value);
-  if (!isNaN(num) && isFinite(num)) {
-    return num;
+  try {
+    return (yaml.parse(`v: ${value}\n`, PARSE_OPTIONS) as { v?: unknown }).v;
+  } catch {
+    return asWritten(value);
   }
-
-  // Return as string
-  return value;
 }
 
 /**
- * Formats a value for YAML output.
+ * A value the parser could not read — an unclosed quote, an escape it does
+ * not know, a reserved first character — kept as written up to a comment. A
+ * closed double-quoted one loses its quotes, a `#` inside it being data.
  */
-function formatValue(value: unknown): string {
-  if (typeof value === 'string') {
-    // Quote strings that might be ambiguous or contain special characters
-    if (
-      value.includes(':') ||
-      value.includes('#') ||
-      value.includes('"') ||
-      value.includes('\\') ||
-      value.trim() !== value
-    ) {
-      // Escape backslashes THEN quotes
-      return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
-    }
-    return value;
+function asWritten(value: string): string {
+  const close = closingQuote(value);
+  if (close !== -1 && /^\s*(?:#.*)?$/.test(value.slice(close + 1))) {
+    return value.slice(1, close).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
   }
+  return value.replace(/\s#.*$/, '').trimEnd();
+}
 
-  return String(value);
+function closingQuote(value: string): number {
+  if (!value.startsWith('"')) return -1;
+  for (let i = 1; i < value.length; i++) {
+    if (value.charAt(i) === '\\') i++;
+    else if (value.charAt(i) === '"') return i;
+  }
+  return -1;
 }

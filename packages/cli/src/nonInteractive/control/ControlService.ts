@@ -32,7 +32,6 @@ import type {
   PermissionServiceAPI,
   SystemServiceAPI,
   // McpServiceAPI,
-  // HookServiceAPI,
 } from './types/serviceAPIs.js';
 
 /**
@@ -84,6 +83,18 @@ export class ControlService {
        */
       getToolCallUpdateCallback:
         controller.getToolCallUpdateCallback.bind(controller),
+
+      /**
+       * Handle a teammate tool approval request (stream-json sessions).
+       */
+      handleTeammateApproval:
+        controller.handleTeammateApproval.bind(controller),
+
+      handleSubagentApproval:
+        controller.handleSubagentApproval.bind(controller),
+
+      handleWorkflowApproval:
+        controller.handleWorkflowApproval.bind(controller),
     };
   }
 
@@ -153,17 +164,6 @@ export class ControlService {
   //       return [...new Set([...sdkServers, ...cliServers])];
   //     },
   //   };
-  // }
-
-  /**
-   * Hook Domain API
-   *
-   * Handles hook callback processing (placeholder for future expansion).
-   * Delegates to the shared HookController instance.
-   */
-  // get hook(): HookServiceAPI {
-  //   // HookController has no public methods yet - controller access reserved for future use
-  //   return {};
   // }
 
   /**

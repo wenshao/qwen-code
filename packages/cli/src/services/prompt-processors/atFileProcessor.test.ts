@@ -14,13 +14,9 @@ import type { PartUnion } from '@google/genai';
 
 // Mock the core dependency
 const mockReadPathFromWorkspace = vi.hoisted(() => vi.fn());
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const original = await importOriginal<object>();
-  return {
-    ...original,
-    readPathFromWorkspace: mockReadPathFromWorkspace,
-  };
-});
+vi.mock('@qwen-code/qwen-code-core/utils/pathReader.js', () => ({
+  readPathFromWorkspace: mockReadPathFromWorkspace,
+}));
 
 describe('AtFileProcessor', () => {
   let context: CommandContext;
@@ -205,7 +201,7 @@ describe('AtFileProcessor', () => {
       expect(context.ui.addItem).toHaveBeenCalledWith(
         {
           type: MessageType.INFO,
-          text: "File '@{ignored.txt}' was ignored by .gitignore or .qwenignore and was not included in the prompt.",
+          text: "File '@{ignored.txt}' was ignored by .gitignore or configured Qwen ignore files and was not included in the prompt.",
         },
         expect.any(Number),
       );

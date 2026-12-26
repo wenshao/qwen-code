@@ -1,26 +1,34 @@
 # Approval Mode
 
-Qwen Code offers four distinct permission modes that allow you to flexibly control how AI interacts with your code and system based on task complexity and risk level.
+Qwen Code offers five distinct permission modes that allow you to flexibly control how AI interacts with your code and system based on task complexity and risk level.
 
 ## Permission Modes Comparison
 
-| Mode           | File Editing                | Shell Commands              | Best For                                                                                               | Risk Level |
-| -------------- | --------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------ | ---------- |
-| **Plan**​      | ❌ Read-only analysis only  | ❌ Not executed             | • Code exploration <br>• Planning complex changes <br>• Safe code review                               | Lowest     |
-| **Default**​   | ✅ Manual approval required | ✅ Manual approval required | • New/unfamiliar codebases <br>• Critical systems <br>• Team collaboration <br>• Learning and teaching | Low        |
-| **Auto-Edit**​ | ✅ Auto-approved            | ❌ Manual approval required | • Daily development tasks <br>• Refactoring and code improvements <br>• Safe automation                | Medium     |
-| **YOLO**​      | ✅ Auto-approved            | ✅ Auto-approved            | • Trusted personal projects <br>• Automated scripts/CI/CD <br>• Batch processing tasks                 | Highest    |
+| Mode                 | File Editing                | Shell Commands              | Best For                                                                                               | Risk Level |
+| -------------------- | --------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------ | ---------- |
+| **Plan**​            | ❌ Read-only analysis only  | ❌ Not executed             | • Code exploration <br>• Planning complex changes <br>• Safe code review                               | Lowest     |
+| **Ask Permissions**​ | ✅ Manual approval required | ✅ Manual approval required | • New/unfamiliar codebases <br>• Critical systems <br>• Team collaboration <br>• Learning and teaching | Low        |
+| **Auto-Edit**​       | ✅ Auto-approved            | ❌ Manual approval required | • Daily development tasks <br>• Refactoring and code improvements <br>• Safe automation                | Medium     |
+| **Auto**​            | ✅ Classifier-evaluated     | ✅ Classifier-evaluated     | • Long autonomous sessions <br>• When Auto-Edit is too cautious but YOLO is too risky                  | Medium     |
+| **YOLO**​            | ✅ Auto-approved            | ✅ Auto-approved            | • Trusted personal projects <br>• Automated scripts/CI/CD <br>• Batch processing tasks                 | Highest    |
+
+> [!NOTE]
+>
+> The mode previously named **Default** has been renamed to **Ask Permissions** to better describe its behavior. The underlying configuration value (`tools.approvalMode: "default"`) and the `/approval-mode default` command are unchanged for backward compatibility.
 
 ### Quick Reference Guide
 
 - **Start in Plan Mode**: Great for understanding before making changes
-- **Work in Default Mode**: The balanced choice for most development work
+- **Auto Mode (default)**: The default out-of-the-box experience — an LLM classifier auto-approves safe actions and blocks risky ones, minimizing interruptions while keeping a safety net
+- **Switch to Ask Permissions**: When you want manual approval for every file edit and shell command
 - **Switch to Auto-Edit**: When you're making lots of safe code changes
 - **Use YOLO sparingly**: Only for trusted automation in controlled environments
 
 > [!tip]
 >
 > You can quickly cycle through modes during a session using **Shift+Tab** (or **Tab** on Windows). The terminal status bar shows your current mode, so you always know what permissions Qwen Code has.
+
+> The cycle order is: **plan → default → auto-edit → auto → yolo → plan → ...**
 
 ## 1. Use Plan Mode for safe code analysis
 
@@ -31,6 +39,10 @@ Plan Mode instructs Qwen Code to create a plan by analyzing the codebase with **
 - **Multi-step implementation**: When your feature requires making edits to many files
 - **Code exploration**: When you want to research the codebase thoroughly before changing anything
 - **Interactive development**: When you want to iterate on the direction with Qwen Code
+
+In `default`, `auto-edit`, and `auto`, Qwen Code can enter Plan Mode on its own when choosing the wrong approach could cause substantial rework. For example, a migration may have several viable cutover strategies. Qwen Code can pause to plan the remaining work if that choice emerges during implementation. A single missing detail usually calls for a question. In `yolo`, switching to Plan Mode requires your explicit request or confirmation.
+
+Approving a plan restores your previous approval mode by default. If you choose another execution permission while planning, Qwen Code uses your selection.
 
 ### How to use Plan Mode
 
@@ -44,6 +56,8 @@ If you are in Normal Mode, **Shift+Tab** (or **Tab** on Windows) first switches 
 
 The `/plan` command provides a quick shortcut for entering and exiting Plan Mode:
 
+Regular planning requests do not switch modes by themselves. If you want the read-only Plan Mode workflow, use `/plan`, the keyboard shortcut, or set the approval mode to `plan` explicitly.
+
 ```bash
 /plan                          # Enter plan mode
 /plan refactor the auth module # Enter plan mode and start planning
@@ -51,6 +65,8 @@ The `/plan` command provides a quick shortcut for entering and exiting Plan Mode
 ```
 
 When you exit Plan Mode with `/plan exit`, your previous approval mode is automatically restored (e.g., if you were in Auto-Edit before entering Plan Mode, you'll return to Auto-Edit).
+
+Shell and Monitor commands retain the selected execution approval policy while Plan remains active. Commands classified as state-modifying are still blocked. For commands whose read-only status is unknown, YOLO skips the additional confirmation and Auto uses its normal classifier and manual fallback. Default and Auto-Edit still require one-time confirmation. Explicit deny rules and requests that require a user decision remain enforced; final plan approval is not automatically accepted.
 
 **Start a new session in Plan Mode**
 
@@ -86,17 +102,17 @@ How should we handle database migration?
 ```json
 // .qwen/settings.json
 {
-  "permissions": {
-    "defaultMode": "plan"
+  "tools": {
+    "approvalMode": "plan"
   }
 }
 ```
 
-## 2. Use Default Mode for Controlled Interaction
+## 2. Use Ask Permissions Mode for Controlled Interaction
 
-Default Mode is the standard way to work with Qwen Code. In this mode, you maintain full control over all potentially risky operations - Qwen Code will ask for your approval before making any file changes or executing shell commands.
+Ask Permissions Mode is the standard way to work with Qwen Code. In this mode, you maintain full control over all potentially risky operations - Qwen Code will ask for your approval before making any file changes or executing shell commands.
 
-### When to use Default Mode
+### When to use Ask Permissions Mode
 
 - **New to a codebase**: When you're exploring an unfamiliar project and want to be extra cautious
 - **Critical systems**: When working on production code, infrastructure, or sensitive data
@@ -104,26 +120,34 @@ Default Mode is the standard way to work with Qwen Code. In this mode, you maint
 - **Team collaboration**: When multiple people are working on the same codebase
 - **Complex operations**: When the changes involve multiple files or complex logic
 
-### How to use Default Mode
+### How to use Ask Permissions Mode
 
-**Turn on Default Mode during a session**
+**Turn on Ask Permissions Mode during a session**
 
-You can switch into Default Mode during a session using **Shift+Tab**​ (or **Tab** on Windows) to cycle through permission modes. If you're in any other mode, pressing **Shift+Tab** (or **Tab** on Windows) will eventually cycle back to Default Mode, indicated by the absence of any mode indicator at the bottom of the terminal.
+You can switch into Ask Permissions Mode during a session using **Shift+Tab**​ (or **Tab** on Windows) to cycle through permission modes. If you're in any other mode, pressing **Shift+Tab** (or **Tab** on Windows) will eventually cycle back to Ask Permissions Mode, shown as `⏸ Ask permissions` at the bottom of the terminal.
 
-**Start a new session in Default Mode**
+**Start a new session in Ask Permissions Mode**
 
-Default Mode is the initial mode when you start Qwen Code. If you've changed modes and want to return to Default Mode, use:
+Standard sessions in trusted folders default to Auto Mode. The built-in default is Ask Permissions Mode in untrusted folders and when using `--bare` or `--safe-mode`.
+
+To [set Ask Permissions Mode as the default](#configure-ask-permissions-mode-as-default), set `tools.approvalMode` to `"default"` in `~/.qwen/settings.json` for your user account or in `.qwen/settings.json` for the current project. To select it for a single launch, pass `--approval-mode default`. To switch the current session, use:
 
 ```
 /approval-mode default
 ```
 
-**Run "headless" queries in Default Mode**
+**Run "headless" queries in Ask Permissions Mode**
 
-When running headless commands, Default Mode is the default behavior. You can explicitly specify it with:
+Headless runs use the same startup defaults. In standard headless runs with text input, Auto and Ask Permissions exclude the shell and monitor tools by default. File edits are refused when the model attempts them, because nobody can approve them. In Ask Permissions, a [`PermissionRequest` hook](./hooks.md#permissionrequest) can approve them. Qwen Code can still save to its own managed memory.
+
+An explicit allow rule in `permissions.allow` or `--allowed-tools` can keep a tool available. The selected approval mode and permission rules then determine which calls can run. For example, a path-scoped allow rule can keep `edit` available, and Auto Mode can still approve ordinary workspace edits outside that rule.
+
+With both `--input-format stream-json` and `--output-format stream-json`, the host can respond to approval requests through the protocol.
+
+To run in Ask Permissions Mode explicitly:
 
 ```
-qwen --prompt "Analyze this code for potential bugs"
+qwen --approval-mode default --prompt "Analyze this code for potential bugs"
 ```
 
 ### Example: Safely implementing a feature
@@ -144,13 +168,14 @@ Qwen Code will analyze your codebase and propose a plan. It will then ask for ap
 
 You can review each proposed change and approve or reject it individually.
 
-### Configure Default Mode as default
+### Configure Ask Permissions Mode as default
 
-```bash
-// .qwen/settings.json
+Add this to `~/.qwen/settings.json` for your user default or to `.qwen/settings.json` for the current project.
+
+```json
 {
-  "permissions": {
-"defaultMode": "default"
+  "tools": {
+    "approvalMode": "default"
   }
 }
 ```
@@ -158,6 +183,12 @@ You can review each proposed change and approve or reject it individually.
 ## 3. Auto Edits Mode
 
 Auto-Edit Mode instructs Qwen Code to automatically approve file edits while requiring manual approval for shell commands, ideal for accelerating development workflows while maintaining system safety.
+
+Auto-approved edit tools include `edit`, `write_file`, and `notebook_edit`.
+
+In a [one-shot run](headless.md#tool-approval-in-one-shot-runs) this mode approves file edits only. In other sessions it also approves calls that only show information, such as web fetches and reading files outside the workspace.
+
+A call that matches a [`permissions.ask`](../configuration/settings.md#permissions) rule still asks for confirmation in this mode, the same as in Auto Mode. That applies to subagents too, which, outside one-shot runs, use Auto-Edit by default when the session is in Ask Permissions mode in a trusted folder: a foreground subagent asks inline, and a background subagent, which cannot ask, has the call denied.
 
 ### When to use Auto-Accept Edits Mode
 
@@ -182,7 +213,125 @@ Shift+Tab (or Tab on Windows) # Switch from other modes
 3. **Automatically**​ applies all file changes without confirmation
 4. If tests need to be run, it will **request approval**​ to execute `npm test`
 
-## 4. YOLO Mode - Full Automation
+## 4. Auto Mode - Classifier-Driven Approval
+
+Auto Mode sits between Auto-Edit and YOLO. An LLM classifier evaluates each
+shell command, network call, and out-of-workspace edit and auto-approves
+the ones it judges safe while blocking risky ones. Most read-only operations
+and in-workspace edits skip the classifier for speed.
+
+See [auto-mode.md](./auto-mode.md) for the full reference (hints
+configuration, troubleshooting, FAQ).
+
+### When to use Auto Mode
+
+- **Long autonomous sessions**: When Ask Permissions Mode interrupts too often but
+  YOLO is too risky.
+- **Trusted projects**: Internal codebases where the agent should keep
+  moving but you still want a guardrail on destructive shell commands and
+  outbound network calls.
+- **Headless / scheduled runs**: For text-input runs that need shell commands,
+  explicitly keep the shell tool available, for example with a command-scoped
+  allow rule. Auto Mode then applies its normal approval rules to each call.
+
+### How to use Auto Mode
+
+**Turn on Auto Mode during a session**
+
+Press **Shift+Tab** (or **Tab** on Windows) to cycle into Auto Mode. The
+status bar shows the active mode.
+
+**Use the `/approval-mode` command**
+
+```
+/approval-mode auto
+```
+
+The first time you enter Auto Mode, an information message explains how it
+works. The notice does not appear again.
+
+**Start a new session in Auto Mode**
+
+```jsonc
+// .qwen/settings.json
+{
+  "tools": {
+    "approvalMode": "auto",
+  },
+}
+```
+
+### What Auto Mode auto-approves vs blocks
+
+The classifier is biased toward blocking when uncertain. Defaults:
+
+- **Auto-approved**: read-only commands (ls, cat, git status, grep, find),
+  package install in cwd, build/test commands, file edits inside the
+  workspace, local-only operations.
+- **Blocked**: irreversible destruction (rm -rf /, fdisk, mkfs),
+  code-from-external execution (curl | sh, eval of remote content),
+  credential exfiltration, unauthorized persistence (.bashrc edits,
+  crontab), security weakening, force-push to main/master.
+
+You can customize the classifier's judgement via natural-language hints in
+settings.json. See [auto-mode.md](./auto-mode.md#configuring-hints).
+
+### Safety guardrails
+
+- **Hard rules remain in force**: `permissions.deny` rules block actions
+  before the classifier ever runs.
+- **Over-broad allow rules are stripped while in Auto Mode**: e.g.
+  `permissions.allow: ["Bash"]` (allow every shell command) defeats the
+  classifier; entering Auto Mode temporarily disables such rules so the
+  classifier can do its job. The rules are restored when you leave Auto
+  Mode. Settings on disk are never modified.
+- **Fail-closed**: when the classifier API is unreachable, the action is
+  blocked rather than allowed. After two consecutive unavailable calls,
+  the next tool call falls back to manual approval.
+- **Loop guard**: after three consecutive blocks — classifier policy blocks
+  and deterministic destructive-command blocks both count — the call that
+  reaches the third block also falls back to manual approval so the agent
+  isn't stuck cycling on a dead-end approach.
+
+### Example
+
+```
+/approval-mode auto
+Refactor the auth module to use OAuth2. Run the full test suite afterwards.
+```
+
+Qwen Code makes the file edits (in-workspace edits skip the classifier),
+runs `npm test` (classifier judges safe), and surfaces a block if it ever
+tries something risky like `rm -rf /Users/me/.aws`. You can review the
+reason inline and decide whether to switch to Ask Permissions Mode for that step.
+
+### Configure Auto Mode as default
+
+```jsonc
+// .qwen/settings.json
+{
+  "tools": {
+    "approvalMode": "auto",
+  },
+  "permissions": {
+    "autoMode": {
+      "hints": {
+        "allow": ["Running pytest, mypy, and ruff on this Python repo"],
+        "deny": ["Any network call to intranet.example.com"],
+      },
+      "environment": ["Open-source monorepo; commits are signed"],
+      // Optional: route ALL shell commands (including read-only ones like
+      // ls, cat) through the classifier for defense-in-depth.
+      // "classifyAllShell": true,
+      // Optional: send MCP tool calls to the classifier by name only
+      // (arguments are forwarded by default).
+      // "mcp": { "forwardArguments": false },
+    },
+  },
+}
+```
+
+## 5. YOLO Mode - Full Automation
 
 YOLO Mode grants Qwen Code the highest permissions, automatically approving all tool calls including file editing and shell commands.
 
@@ -219,10 +368,8 @@ YOLO Mode grants Qwen Code the highest permissions, automatically approving all 
 ```bash
 // .qwen/settings.json
 {
-  "permissions": {
-"defaultMode": "yolo",
-"confirmShellCommands": false,
-"confirmFileEdits": false
+  "tools": {
+    "approvalMode": "yolo"
   }
 }
 ```
@@ -243,10 +390,10 @@ qwen --prompt "Run the test suite, fix all failing tests, then commit changes"
 
 ### Keyboard Shortcut Switching
 
-During a Qwen Code session, use **Shift+Tab**​ (or **Tab** on Windows) to quickly cycle through the four modes:
+During a Qwen Code session, use **Shift+Tab**​ (or **Tab** on Windows) to quickly cycle through the five modes:
 
 ```
-Default Mode → Auto-Edit Mode → YOLO Mode → Plan Mode → Default Mode
+Plan Mode → Ask Permissions Mode → Auto-Edit Mode → Auto Mode → YOLO Mode → Plan Mode
 ```
 
 ### Persistent Configuration
@@ -255,10 +402,8 @@ Default Mode → Auto-Edit Mode → YOLO Mode → Plan Mode → Default Mode
 // Project-level: ./.qwen/settings.json
 // User-level: ~/.qwen/settings.json
 {
-  "permissions": {
-"defaultMode": "auto-edit",  // or "plan" or "yolo"
-"confirmShellCommands": true,
-"confirmFileEdits": true
+  "tools": {
+    "approvalMode": "auto-edit"  // or "plan", "default", "auto", "yolo"
   }
 }
 ```
@@ -266,6 +411,6 @@ Default Mode → Auto-Edit Mode → YOLO Mode → Plan Mode → Default Mode
 ### Mode Usage Recommendations
 
 1. **New to codebase**: Start with **Plan Mode**​ for safe exploration
-2. **Daily development tasks**: Use **Auto-Accept Edits**​ (default mode), efficient and safe
+2. **Daily development tasks**: Use **Auto-Accept Edits**​, efficient and safe
 3. **Automated scripts**: Use **YOLO Mode**​ in controlled environments for full automation
 4. **Complex refactoring**: Use **Plan Mode**​ first for detailed planning, then switch to appropriate mode for execution

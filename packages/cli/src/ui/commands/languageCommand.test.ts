@@ -8,10 +8,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import { type CommandContext, CommandKind } from './types.js';
 import { createMockCommandContext } from '../../test-utils/mockCommandContext.js';
-import type { LoadedSettings } from '../../config/settings.js';
+import type { LoadedSettings } from '@qwen-code/settings/config/settings.js';
 
 // Mock i18n module
-vi.mock('../../i18n/index.js', () => ({
+vi.mock('@qwen-code/serve/support/i18n/index.js', () => ({
   setLanguageAsync: vi.fn().mockResolvedValue(undefined),
   getCurrentLanguage: vi.fn().mockReturnValue('en'),
   detectSystemLanguage: vi.fn().mockReturnValue('en'),
@@ -30,7 +30,7 @@ vi.mock('../../i18n/index.js', () => ({
 }));
 
 // Mock settings module to avoid Storage side effect
-vi.mock('../../config/settings.js', () => ({
+vi.mock('@qwen-code/settings/config/settings.js', () => ({
   SettingScope: {
     User: 'user',
     Workspace: 'workspace',
@@ -57,26 +57,11 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
-// Mock Storage from core
-vi.mock('@qwen-code/qwen-code-core', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('@qwen-code/qwen-code-core')>();
-  return {
-    ...actual,
-    Storage: {
-      getGlobalQwenDir: vi.fn().mockReturnValue('/mock/.qwen'),
-      getGlobalSettingsPath: vi
-        .fn()
-        .mockReturnValue('/mock/.qwen/settings.json'),
-    },
-  };
-});
-
 // Import modules after mocking
-import * as i18n from '../../i18n/index.js';
+import * as i18n from '@qwen-code/serve/support/i18n/index.js';
 import { SUPPORTED_LANGUAGES } from '../../i18n/languages.js';
 import { languageCommand } from './languageCommand.js';
-import { initializeLlmOutputLanguage } from '../../utils/languageUtils.js';
+import { initializeLlmOutputLanguage } from '@qwen-code/serve/support/i18n/languageUtils.js';
 
 describe('languageCommand', () => {
   let mockContext: CommandContext;
@@ -87,17 +72,30 @@ describe('languageCommand', () => {
       services: {
         config: {
           getModel: vi.fn().mockReturnValue('test-model'),
+          getOutputLanguageFilePath: vi.fn().mockReturnValue(undefined),
+          setOutputLanguageFilePath: vi.fn(),
         },
         settings: {
           merged: {},
           setValue: vi.fn(),
+          setValues: vi.fn(),
         },
       },
     });
 
     // Reset i18n mocks
     vi.mocked(i18n.getCurrentLanguage).mockReturnValue('en');
-    vi.mocked(i18n.t).mockImplementation((key: string) => key);
+    vi.mocked(i18n.t).mockImplementation(
+      (key: string, params?: Record<string, string>) => {
+        if (!params) {
+          return key;
+        }
+        return Object.entries(params).reduce(
+          (result, [name, value]) => result.replace(`{{${name}}}`, value ?? ''),
+          key,
+        );
+      },
+    );
 
     // Reset fs mocks
     vi.mocked(fs.existsSync).mockReturnValue(false);
@@ -204,15 +202,13 @@ describe('languageCommand', () => {
       });
     });
 
-    it('should show auto-detected language when set to auto', async () => {
+    it('should show same-language mode when output language is auto', async () => {
       // Set the outputLanguage setting to 'auto'
       mockContext.services.settings = {
         ...mockContext.services.settings,
         merged: { general: { outputLanguage: 'auto' } },
         setValue: vi.fn(),
       } as unknown as LoadedSettings;
-      vi.mocked(i18n.detectSystemLanguage).mockReturnValue('zh');
-
       vi.mocked(i18n.t).mockImplementation(
         (key: string, params?: Record<string, string>) => {
           if (params && key.includes('{{lang}}')) {
@@ -228,16 +224,16 @@ describe('languageCommand', () => {
 
       const result = await languageCommand.action(mockContext, '');
 
-      // Verify it shows "Auto (detect from system) → Chinese"
+      // Verify it shows the dynamic auto mode instead of a detected fixed language.
       expect(result).toEqual({
         type: 'message',
         messageType: 'info',
-        content: expect.stringContaining('Auto (detect from system)'),
+        content: expect.stringContaining('Auto (follow user input)'),
       });
       expect(result).toEqual({
         type: 'message',
         messageType: 'info',
-        content: expect.stringContaining('Chinese'),
+        content: expect.not.stringContaining('Chinese'),
       });
     });
   });
@@ -393,7 +389,107 @@ describe('languageCommand', () => {
         expect.anything(), // SettingScope.User
         'general.language',
         'en',
+        undefined,
+        { throwOnWriteFailure: true },
       );
+    });
+
+    it('persists to user scope with --global', async () => {
+      if (!languageCommand.action) {
+        throw new Error('The language command must have an action.');
+      }
+
+      await languageCommand.action(mockContext, 'ui en --global');
+
+      expect(i18n.setLanguageAsync).toHaveBeenCalledWith('en');
+      expect(mockContext.services.settings.setValue).toHaveBeenCalledWith(
+        'user',
+        'general.language',
+        'en',
+        undefined,
+        { throwOnWriteFailure: true },
+      );
+    });
+
+    it('persists to workspace scope with --project when trusted', async () => {
+      if (!languageCommand.action) {
+        throw new Error('The language command must have an action.');
+      }
+      (mockContext.services.settings as { isTrusted?: boolean }).isTrusted =
+        true;
+
+      await languageCommand.action(mockContext, 'ui zh --project');
+
+      expect(i18n.setLanguageAsync).toHaveBeenCalledWith('zh');
+      expect(mockContext.services.settings.setValue).toHaveBeenCalledWith(
+        'workspace',
+        'general.language',
+        'zh',
+        undefined,
+        { throwOnWriteFailure: true },
+      );
+    });
+
+    it('rejects --project in an untrusted workspace without persisting', async () => {
+      if (!languageCommand.action) {
+        throw new Error('The language command must have an action.');
+      }
+      (mockContext.services.settings as { isTrusted?: boolean }).isTrusted =
+        false;
+
+      const result = await languageCommand.action(
+        mockContext,
+        'ui en --project',
+      );
+
+      expect(i18n.setLanguageAsync).not.toHaveBeenCalled();
+      expect(mockContext.services.settings.setValue).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        messageType: 'error',
+        content: expect.stringContaining('untrusted'),
+      });
+    });
+
+    it('rejects --project when workspace settings writes are disabled', async () => {
+      if (!languageCommand.action) {
+        throw new Error('The language command must have an action.');
+      }
+      mockContext.executionPolicy = {
+        allowSessionReset: false,
+        allowWorkspaceSettingsWrite: false,
+        persistModelSelection: false,
+        blockedBuiltinCommandNames: [],
+      };
+
+      const result = await languageCommand.action(
+        mockContext,
+        'ui en --project',
+      );
+
+      expect(i18n.setLanguageAsync).not.toHaveBeenCalled();
+      expect(mockContext.services.settings.setValue).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        messageType: 'error',
+        content: expect.stringContaining('not available'),
+      });
+    });
+
+    it('rejects using both --project and --global together', async () => {
+      if (!languageCommand.action) {
+        throw new Error('The language command must have an action.');
+      }
+
+      const result = await languageCommand.action(
+        mockContext,
+        'ui en --project --global',
+      );
+
+      expect(i18n.setLanguageAsync).not.toHaveBeenCalled();
+      expect(mockContext.services.settings.setValue).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        messageType: 'error',
+        content: expect.stringContaining('Cannot use both'),
+      });
     });
   });
 
@@ -422,12 +518,18 @@ describe('languageCommand', () => {
         'output Chinese',
       );
 
-      // Verify setting was saved (rule file is updated on restart)
+      // Verify the setting was persisted.
       expect(mockContext.services.settings?.setValue).toHaveBeenCalledWith(
         expect.anything(), // SettingScope.User
         'general.outputLanguage',
         'Chinese',
       );
+      // Verify path registration on first-time creation (getOutputLanguageFilePath returned undefined)
+      expect(
+        (mockContext.services.config as unknown as Record<string, unknown>)[
+          'setOutputLanguageFilePath'
+        ],
+      ).toHaveBeenCalledWith(expect.any(String));
       expect(result).toEqual({
         type: 'message',
         messageType: 'info',
@@ -435,20 +537,128 @@ describe('languageCommand', () => {
       });
     });
 
-    it('should include restart notice in success message', async () => {
+    it('should preserve auto through the full output command path', async () => {
       if (!languageCommand.action) {
         throw new Error('The language command must have an action.');
       }
+
+      const refreshHierarchicalMemory = vi.fn().mockResolvedValue(undefined);
+      const refreshSystemInstruction = vi.fn().mockResolvedValue(undefined);
+      const getLlmClient = vi
+        .fn()
+        .mockReturnValue({ refreshSystemInstruction });
+      (
+        mockContext.services as unknown as {
+          config: Record<string, unknown>;
+        }
+      ).config = {
+        getModel: vi.fn().mockReturnValue('test-model'),
+        getOutputLanguageFilePath: vi.fn().mockReturnValue(undefined),
+        setOutputLanguageFilePath: vi.fn(),
+        refreshHierarchicalMemory,
+        getLlmClient,
+      };
+
+      const result = await languageCommand.action(mockContext, 'output auto');
+
+      expect(mockContext.services.settings?.setValue).toHaveBeenCalledWith(
+        expect.anything(),
+        'general.outputLanguage',
+        'auto',
+      );
+      const writtenContent = vi.mocked(fs.writeFileSync).mock
+        .calls[0][1] as string;
+      expect(writtenContent).toContain('# Output language preference: auto');
+      expect(writtenContent).toContain(
+        "Respond in the same language as the user's input.",
+      );
+      expect(writtenContent).not.toContain('Chinese');
+      expect(i18n.detectSystemLanguage).not.toHaveBeenCalled();
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'info',
+        content: 'LLM output language set to Auto (follow user input)',
+      });
+    });
+
+    it('should apply the new output language to the running session without requiring a restart', async () => {
+      if (!languageCommand.action) {
+        throw new Error('The language command must have an action.');
+      }
+
+      const refreshHierarchicalMemory = vi.fn().mockResolvedValue(undefined);
+      const refreshSystemInstruction = vi.fn().mockResolvedValue(undefined);
+      const getLlmClient = vi
+        .fn()
+        .mockReturnValue({ refreshSystemInstruction });
+      (
+        mockContext.services as unknown as {
+          config: Record<string, unknown>;
+        }
+      ).config = {
+        getModel: vi.fn().mockReturnValue('test-model'),
+        getOutputLanguageFilePath: vi.fn().mockReturnValue(undefined),
+        setOutputLanguageFilePath: vi.fn(),
+        refreshHierarchicalMemory,
+        getLlmClient,
+      };
 
       const result = await languageCommand.action(
         mockContext,
         'output Japanese',
       );
 
+      expect(refreshHierarchicalMemory).toHaveBeenCalledTimes(1);
+      expect(getLlmClient).toHaveBeenCalledTimes(1);
+      expect(refreshSystemInstruction).toHaveBeenCalledTimes(1);
+      // Memory MUST be refreshed before the system instruction is rebuilt;
+      // otherwise the new instruction would be built from stale userMemory
+      // and the language switch would silently fail to take effect.
+      const memoryOrder = refreshHierarchicalMemory.mock.invocationCallOrder[0];
+      const instructionOrder =
+        refreshSystemInstruction.mock.invocationCallOrder[0];
+      expect(memoryOrder).toBeLessThan(instructionOrder);
+      // The success message no longer asks the user to restart.
       expect(result).toEqual({
         type: 'message',
         messageType: 'info',
-        content: expect.stringContaining('restart'),
+        content: expect.not.stringContaining('restart'),
+      });
+    });
+
+    it('should still report success when applying to the running session fails', async () => {
+      if (!languageCommand.action) {
+        throw new Error('The language command must have an action.');
+      }
+
+      const refreshHierarchicalMemory = vi
+        .fn()
+        .mockRejectedValue(new Error('boom'));
+      (
+        mockContext.services as unknown as {
+          config: Record<string, unknown>;
+        }
+      ).config = {
+        getModel: vi.fn().mockReturnValue('test-model'),
+        getOutputLanguageFilePath: vi.fn().mockReturnValue(undefined),
+        setOutputLanguageFilePath: vi.fn(),
+        refreshHierarchicalMemory,
+        // No getLlmClient — refreshSystemInstruction must not be reached.
+      };
+
+      const result = await languageCommand.action(mockContext, 'output Korean');
+
+      // The setting was still persisted; the user-facing message reports
+      // success and does not surface the in-session refresh failure.
+      expect(mockContext.services.settings?.setValue).toHaveBeenCalledWith(
+        expect.anything(),
+        'general.outputLanguage',
+        'Korean',
+      );
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'info',
+        content: expect.stringContaining('LLM output language set to'),
       });
     });
 
@@ -467,6 +677,20 @@ describe('languageCommand', () => {
       );
     });
 
+    it('should normalize output language name "english" to "English"', async () => {
+      if (!languageCommand.action) {
+        throw new Error('The language command must have an action.');
+      }
+
+      await languageCommand.action(mockContext, 'output english');
+
+      expect(mockContext.services.settings?.setValue).toHaveBeenCalledWith(
+        expect.anything(),
+        'general.outputLanguage',
+        'English',
+      );
+    });
+
     it('should normalize locale code "de" to "German"', async () => {
       if (!languageCommand.action) {
         throw new Error('The language command must have an action.');
@@ -482,8 +706,7 @@ describe('languageCommand', () => {
       );
     });
 
-    it('should save setting without immediate rule file update', async () => {
-      // Even though rule file updates happen on restart, the setting should still be saved
+    it('should save the setting and report success on a valid argument', async () => {
       if (!languageCommand.action) {
         throw new Error('The language command must have an action.');
       }
@@ -507,7 +730,6 @@ describe('languageCommand', () => {
       });
     });
   });
-
   describe('backward compatibility - direct language arguments', () => {
     it('should set Chinese with direct "zh" argument', async () => {
       if (!languageCommand.action) {
@@ -607,7 +829,7 @@ describe('languageCommand', () => {
 
       const result = await outputSubcommand.action(mockContext, 'French');
 
-      // Verify setting was saved (rule file is updated on restart)
+      // Verify the setting was persisted.
       expect(mockContext.services.settings?.setValue).toHaveBeenCalledWith(
         expect.anything(),
         'general.outputLanguage',
@@ -698,6 +920,60 @@ describe('languageCommand', () => {
       });
     });
 
+    const koKRSubcommand = uiSubcommand?.subCommands?.find(
+      (c) => c.name === 'ko-KR',
+    );
+    it('ko-KR action should set Korean', async () => {
+      if (!koKRSubcommand?.action) {
+        throw new Error('ko-KR subcommand must have an action.');
+      }
+
+      const result = await koKRSubcommand.action(mockContext, '');
+
+      expect(i18n.setLanguageAsync).toHaveBeenCalledWith('ko');
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'info',
+        content: expect.stringContaining('UI language changed'),
+      });
+    });
+
+    const esESSubcommand = uiSubcommand?.subCommands?.find(
+      (c) => c.name === 'es-ES',
+    );
+    it('es-ES action should set Spanish', async () => {
+      if (!esESSubcommand?.action) {
+        throw new Error('es-ES subcommand must have an action.');
+      }
+
+      const result = await esESSubcommand.action(mockContext, '');
+
+      expect(i18n.setLanguageAsync).toHaveBeenCalledWith('es');
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'info',
+        content: expect.stringContaining('UI language changed'),
+      });
+    });
+
+    const arSASubcommand = uiSubcommand?.subCommands?.find(
+      (c) => c.name === 'ar-SA',
+    );
+    it('ar-SA action should set Arabic', async () => {
+      if (!arSASubcommand?.action) {
+        throw new Error('ar-SA subcommand must have an action.');
+      }
+
+      const result = await arSASubcommand.action(mockContext, '');
+
+      expect(i18n.setLanguageAsync).toHaveBeenCalledWith('ar');
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'info',
+        content: expect.stringContaining('UI language changed'),
+      });
+    });
+
     it('should reject extra arguments', async () => {
       if (!zhCNSubcommand?.action) {
         throw new Error('zh-CN subcommand must have an action.');
@@ -705,6 +981,128 @@ describe('languageCommand', () => {
 
       const result = await zhCNSubcommand.action(mockContext, 'extra args');
 
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'error',
+        content: expect.stringContaining('do not accept additional arguments'),
+      });
+    });
+
+    // Regression for #8592: the web-shell settings panel switches language
+    // via `/language ui <id> --global|--project`, and the router descends
+    // into these nested subcommands, so scope flags must not be rejected.
+    it('zh-CN action should accept --global and persist to user scope', async () => {
+      if (!zhCNSubcommand?.action) {
+        throw new Error('zh-CN subcommand must have an action.');
+      }
+
+      const result = await zhCNSubcommand.action(mockContext, '--global');
+
+      expect(i18n.setLanguageAsync).toHaveBeenCalledWith('zh');
+      expect(mockContext.services.settings.setValue).toHaveBeenCalledWith(
+        'user',
+        'general.language',
+        'zh',
+        undefined,
+        { throwOnWriteFailure: true },
+      );
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'info',
+        content: expect.stringContaining('UI language changed'),
+      });
+    });
+
+    it('zh-CN action should accept --project and persist to workspace scope when trusted', async () => {
+      if (!zhCNSubcommand?.action) {
+        throw new Error('zh-CN subcommand must have an action.');
+      }
+      (mockContext.services.settings as { isTrusted?: boolean }).isTrusted =
+        true;
+
+      const result = await zhCNSubcommand.action(mockContext, '--project');
+
+      expect(i18n.setLanguageAsync).toHaveBeenCalledWith('zh');
+      expect(mockContext.services.settings.setValue).toHaveBeenCalledWith(
+        'workspace',
+        'general.language',
+        'zh',
+        undefined,
+        { throwOnWriteFailure: true },
+      );
+      expect(result).toEqual({
+        type: 'message',
+        messageType: 'info',
+        content: expect.stringContaining('UI language changed'),
+      });
+    });
+
+    it('reports a workspace persistence failure without changing the language', async () => {
+      if (!zhCNSubcommand?.action) {
+        throw new Error('zh-CN subcommand must have an action.');
+      }
+      (mockContext.services.settings as { isTrusted?: boolean }).isTrusted =
+        true;
+      vi.mocked(mockContext.services.settings.setValue).mockImplementation(
+        () => {
+          throw new Error('EACCES');
+        },
+      );
+
+      const result = await zhCNSubcommand.action(mockContext, '--project');
+
+      expect(i18n.setLanguageAsync).not.toHaveBeenCalled();
+      expect(mockContext.ui.reloadCommands).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        messageType: 'error',
+        content: expect.stringContaining('EACCES'),
+      });
+    });
+
+    it('zh-CN action should reject --project in an untrusted workspace without persisting', async () => {
+      if (!zhCNSubcommand?.action) {
+        throw new Error('zh-CN subcommand must have an action.');
+      }
+      (mockContext.services.settings as { isTrusted?: boolean }).isTrusted =
+        false;
+
+      const result = await zhCNSubcommand.action(mockContext, '--project');
+
+      expect(i18n.setLanguageAsync).not.toHaveBeenCalled();
+      expect(mockContext.services.settings.setValue).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        messageType: 'error',
+        content: expect.stringContaining('untrusted'),
+      });
+    });
+
+    it('zh-CN action should reject using both --project and --global together', async () => {
+      if (!zhCNSubcommand?.action) {
+        throw new Error('zh-CN subcommand must have an action.');
+      }
+
+      const result = await zhCNSubcommand.action(
+        mockContext,
+        '--project --global',
+      );
+
+      expect(i18n.setLanguageAsync).not.toHaveBeenCalled();
+      expect(mockContext.services.settings.setValue).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        messageType: 'error',
+        content: expect.stringContaining('Cannot use both'),
+      });
+    });
+
+    it('zh-CN action should still reject extra arguments after a scope flag', async () => {
+      if (!zhCNSubcommand?.action) {
+        throw new Error('zh-CN subcommand must have an action.');
+      }
+
+      const result = await zhCNSubcommand.action(mockContext, '--global extra');
+
+      expect(i18n.setLanguageAsync).not.toHaveBeenCalled();
+      expect(mockContext.services.settings.setValue).not.toHaveBeenCalled();
       expect(result).toEqual({
         type: 'message',
         messageType: 'error',
@@ -720,20 +1118,6 @@ describe('languageCommand', () => {
       vi.mocked(fs.mkdirSync).mockImplementation(() => undefined);
       vi.mocked(fs.writeFileSync).mockImplementation(() => undefined);
       vi.mocked(fs.readFileSync).mockImplementation(() => '');
-    });
-
-    it('should create file when it does not exist', () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
-      vi.mocked(i18n.detectSystemLanguage).mockReturnValue('en');
-
-      initializeLlmOutputLanguage();
-
-      expect(fs.mkdirSync).toHaveBeenCalled();
-      expect(fs.writeFileSync).toHaveBeenCalledWith(
-        expect.stringContaining('output-language.md'),
-        expect.stringContaining('English'),
-        'utf-8',
-      );
     });
 
     it('should NOT overwrite existing file when content matches resolved language', () => {
@@ -764,63 +1148,10 @@ describe('languageCommand', () => {
       expect(fs.writeFileSync).not.toHaveBeenCalled();
     });
 
-    it('should resolve auto setting to detected system language', () => {
+    it('should normalize Japanese locale and create Japanese rule file', () => {
       vi.mocked(fs.existsSync).mockReturnValue(false);
-      vi.mocked(i18n.detectSystemLanguage).mockReturnValue('zh');
 
-      initializeLlmOutputLanguage('auto');
-
-      expect(fs.writeFileSync).toHaveBeenCalledWith(
-        expect.stringContaining('output-language.md'),
-        expect.stringContaining('Chinese'),
-        'utf-8',
-      );
-    });
-
-    it('should detect Chinese locale and create Chinese rule file', () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
-      vi.mocked(i18n.detectSystemLanguage).mockReturnValue('zh');
-
-      initializeLlmOutputLanguage();
-
-      expect(fs.writeFileSync).toHaveBeenCalledWith(
-        expect.stringContaining('output-language.md'),
-        expect.stringContaining('Chinese'),
-        'utf-8',
-      );
-    });
-
-    it('should detect Russian locale and create Russian rule file', () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
-      vi.mocked(i18n.detectSystemLanguage).mockReturnValue('ru');
-
-      initializeLlmOutputLanguage();
-
-      expect(fs.writeFileSync).toHaveBeenCalledWith(
-        expect.stringContaining('output-language.md'),
-        expect.stringContaining('Russian'),
-        'utf-8',
-      );
-    });
-
-    it('should detect German locale and create German rule file', () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
-      vi.mocked(i18n.detectSystemLanguage).mockReturnValue('de');
-
-      initializeLlmOutputLanguage();
-
-      expect(fs.writeFileSync).toHaveBeenCalledWith(
-        expect.stringContaining('output-language.md'),
-        expect.stringContaining('German'),
-        'utf-8',
-      );
-    });
-
-    it('should detect Japanese locale and create Japanese rule file', () => {
-      vi.mocked(fs.existsSync).mockReturnValue(false);
-      vi.mocked(i18n.detectSystemLanguage).mockReturnValue('ja');
-
-      initializeLlmOutputLanguage();
+      initializeLlmOutputLanguage('ja');
 
       expect(fs.writeFileSync).toHaveBeenCalledWith(
         expect.stringContaining('output-language.md'),
@@ -829,11 +1160,10 @@ describe('languageCommand', () => {
       );
     });
 
-    it('should detect Portuguese locale and create Portuguese rule file', () => {
+    it('should normalize Portuguese locale and create Portuguese rule file', () => {
       vi.mocked(fs.existsSync).mockReturnValue(false);
-      vi.mocked(i18n.detectSystemLanguage).mockReturnValue('pt');
 
-      initializeLlmOutputLanguage();
+      initializeLlmOutputLanguage('pt');
 
       expect(fs.writeFileSync).toHaveBeenCalledWith(
         expect.stringContaining('output-language.md'),

@@ -5,8 +5,9 @@
  */
 
 import { useReducer, useRef, useEffect } from 'react';
-import { createDebugLogger } from '@qwen-code/qwen-code-core';
-import { useKeypress } from './useKeypress.js';
+import { createDebugLogger } from '@qwen-code/qwen-code-core/utils/debugLogger.js';
+import { useKeypress, type Key } from './useKeypress.js';
+import { keyMatchers, Command } from '../keyMatchers.js';
 
 export interface SelectionListItem<T> {
   key: string;
@@ -21,6 +22,14 @@ export interface UseSelectionListOptions<T> {
   onHighlight?: (value: T) => void;
   isFocused?: boolean;
   showNumbers?: boolean;
+  ignoreKey?: (key: Key) => boolean;
+  /**
+   * When true, suppresses vim-style navigation keys (j/k) while keeping
+   * arrow keys, Enter, and all other handlers active. Used by dialogs
+   * that combine a MultiSelect with an inline text filter where j/k are
+   * valid search characters (e.g. "json", "kotlin").
+   */
+  disableVimNav?: boolean;
 }
 
 const debugLogger = createDebugLogger('SELECTION_LIST');
@@ -28,6 +37,8 @@ const debugLogger = createDebugLogger('SELECTION_LIST');
 export interface UseSelectionListResult {
   activeIndex: number;
   setActiveIndex: (index: number) => void;
+  /** Move the active index to `index` and select it (click-to-choose). */
+  selectIndex: (index: number) => void;
 }
 
 interface SelectionListState<T> {
@@ -259,6 +270,8 @@ export function useSelectionList<T>({
   onHighlight,
   isFocused = true,
   showNumbers = false,
+  ignoreKey,
+  disableVimNav = false,
 }: UseSelectionListOptions<T>): UseSelectionListResult {
   const [state, dispatch] = useReducer(selectionListReducer<T>, {
     activeIndex: computeInitialIndex(initialIndex, items),
@@ -316,7 +329,8 @@ export function useSelectionList<T>({
   useKeypress(
     (key) => {
       const { sequence, name } = key;
-      const isNumeric = showNumbers && /^[0-9]$/.test(sequence);
+      const ignored = ignoreKey?.(key);
+      const isNumeric = !ignored && showNumbers && /^[0-9]$/.test(sequence);
 
       // Clear number input buffer on non-numeric key press
       if (!isNumeric && numberInputTimer.current) {
@@ -324,14 +338,23 @@ export function useSelectionList<T>({
         numberInputRef.current = '';
       }
 
-      if (name === 'k' || name === 'up') {
-        dispatch({ type: 'MOVE_UP', payload: { items } });
-        return;
+      if (ignored) return;
+      if (keyMatchers[Command.SELECTION_UP](key)) {
+        if (disableVimNav && key.name === 'k' && !key.ctrl) {
+          // Skip bare 'k' — let the caller's printable-char handler use it
+        } else {
+          dispatch({ type: 'MOVE_UP', payload: { items } });
+          return;
+        }
       }
 
-      if (name === 'j' || name === 'down') {
-        dispatch({ type: 'MOVE_DOWN', payload: { items } });
-        return;
+      if (keyMatchers[Command.SELECTION_DOWN](key)) {
+        if (disableVimNav && key.name === 'j' && !key.ctrl) {
+          // Skip bare 'j' — let the caller's printable-char handler use it
+        } else {
+          dispatch({ type: 'MOVE_DOWN', payload: { items } });
+          return;
+        }
       }
 
       if (name === 'return') {
@@ -398,8 +421,21 @@ export function useSelectionList<T>({
     });
   };
 
+  // Click-to-choose: move the active index to `index` and select it, the
+  // mouse counterpart of arrowing to a row and pressing Enter. Both dispatches
+  // are processed against the evolving reducer state in order, so SELECT_CURRENT
+  // sees the just-set activeIndex. Disabled rows are ignored (the selection
+  // side effect guards on `disabled` too, but bailing here avoids a redundant
+  // highlight dispatch).
+  const selectIndex = (index: number) => {
+    if (items[index]?.disabled) return;
+    dispatch({ type: 'SET_ACTIVE_INDEX', payload: { index, items } });
+    dispatch({ type: 'SELECT_CURRENT', payload: { items } });
+  };
+
   return {
     activeIndex: state.activeIndex,
     setActiveIndex,
+    selectIndex,
   };
 }

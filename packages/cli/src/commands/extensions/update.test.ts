@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { updateCommand, handleUpdate } from './update.js';
 import yargs from 'yargs';
-import { ExtensionUpdateState } from '../../ui/state/extensions.js';
+import { ExtensionUpdateState } from '@qwen-code/qwen-code-core/extension/extensionManager.js';
 
 const mockGetLoadedExtensions = vi.hoisted(() => vi.fn());
 const mockUpdateExtension = vi.hoisted(() => vi.fn());
@@ -19,30 +19,31 @@ const mockWriteStderrLine = vi.hoisted(() => vi.fn());
 
 vi.mock('./utils.js', () => ({
   getExtensionManager: vi.fn().mockResolvedValue({
-    getLoadedExtensions: mockGetLoadedExtensions,
+    getExtensionsForUpdate: mockGetLoadedExtensions,
     updateExtension: mockUpdateExtension,
     checkForAllExtensionUpdates: mockCheckForAllExtensionUpdates,
     updateAllUpdatableExtensions: mockUpdateAllUpdatableExtensions,
   }),
 }));
 
-vi.mock('@qwen-code/qwen-code-core', () => ({
+vi.mock('@qwen-code/qwen-code-core/extension/github.js', () => ({
   checkForExtensionUpdate: mockCheckForExtensionUpdate,
+}));
+
+vi.mock('@qwen-code/qwen-code-core/extension/extensionManager.js', () => ({
+  ExtensionUpdateState: {
+    UPDATE_AVAILABLE: 'update available',
+    UP_TO_DATE: 'up to date',
+    NOT_UPDATABLE: 'not updatable',
+    ERROR: 'error',
+  },
 }));
 
 vi.mock('../../utils/errors.js', () => ({
   getErrorMessage: vi.fn((error: Error) => error.message),
 }));
 
-vi.mock('../../ui/state/extensions.js', () => ({
-  ExtensionUpdateState: {
-    UPDATE_AVAILABLE: 'update available',
-    UP_TO_DATE: 'up to date',
-    ERROR: 'error',
-  },
-}));
-
-vi.mock('../../utils/stdioHelpers.js', () => ({
+vi.mock('@qwen-code/serve/support/utils/stdioHelpers.js', () => ({
   writeStdoutLine: mockWriteStdoutLine,
   writeStderrLine: mockWriteStderrLine,
   clearScreen: vi.fn(),
@@ -125,6 +126,25 @@ describe('handleUpdate', () => {
       );
     });
 
+    it('guides users to switch versions instead of reporting a workspace slot as up to date', async () => {
+      mockGetLoadedExtensions.mockReturnValueOnce([
+        {
+          name: 'test-extension',
+          versionSlot: '1.0.0',
+          installMetadata: { type: 'npm', source: 'test-extension' },
+        },
+      ]);
+      mockCheckForExtensionUpdate.mockResolvedValueOnce(
+        ExtensionUpdateState.NOT_UPDATABLE,
+      );
+
+      await handleUpdate({ name: 'test-extension' });
+
+      expect(mockWriteStdoutLine).toHaveBeenCalledExactlyOnceWith(
+        'Install a new version of "test-extension" with --scope workspace to switch this workspace to it.',
+      );
+    });
+
     it('should update extension when update is available', async () => {
       const mockExtension = {
         name: 'test-extension',
@@ -149,6 +169,34 @@ describe('handleUpdate', () => {
       );
       expect(mockWriteStdoutLine).toHaveBeenCalledWith(
         'Extension "test-extension" successfully updated: 1.0.0 → 2.0.0.',
+      );
+    });
+
+    it('should surface committed update warnings', async () => {
+      const mockExtension = {
+        name: 'test-extension',
+        installMetadata: { source: 'test' },
+      };
+      mockGetLoadedExtensions.mockReturnValueOnce([mockExtension]);
+      mockCheckForExtensionUpdate.mockResolvedValueOnce(
+        ExtensionUpdateState.UPDATE_AVAILABLE,
+      );
+      mockUpdateExtension.mockResolvedValueOnce({
+        name: 'test-extension',
+        originalVersion: '1.0.0',
+        updatedVersion: '2.0.0',
+        warnings: [
+          {
+            code: 'extension_settings_legacy_sync_failed',
+            error: 'keychain unavailable',
+          },
+        ],
+      });
+
+      await handleUpdate({ name: 'test-extension' });
+
+      expect(mockWriteStderrLine).toHaveBeenCalledWith(
+        'Extension "test-extension" updated with warning extension_settings_legacy_sync_failed: keychain unavailable',
       );
     });
 
