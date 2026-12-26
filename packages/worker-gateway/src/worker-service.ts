@@ -154,6 +154,7 @@ export class WorkerService {
     { token: symbol; readonly promise: Promise<void>; desired: boolean }
   >();
   readonly #dirtyNodeCapabilitySync = new Set<string>();
+  readonly #lastNodeCapabilitySyncOk = new Map<string, boolean>();
   #workspaceUpsertGeneration = 0;
 
   constructor(options: WorkerServiceOptions) {
@@ -790,6 +791,7 @@ export class WorkerService {
     >,
     token: symbol,
   ): Promise<void> {
+    let lastRunOk = false;
     try {
       while (this.#dirtyNodeCapabilitySync.delete(key)) {
         let latest: WorkerNodeRecord | null;
@@ -798,6 +800,7 @@ export class WorkerService {
         try {
           latest = this.#store.findNodeById(tenantId, nodeId);
           if (!latest || latest.status === 'REVOKED') {
+            lastRunOk = false;
             this.#syncedNodeShellCapability.delete(key);
             break;
           }
@@ -818,10 +821,12 @@ export class WorkerService {
           // Store may already be closed during gateway shutdown.
           this.#syncedNodeShellCapability.delete(key);
           this.#dirtyNodeCapabilitySync.delete(key);
+          lastRunOk = false;
           break;
         }
         const desired = latest.capabilities.includes('fg-shell/1');
         if (workspaces.length === 0) {
+          lastRunOk = true;
           continue;
         }
         let allSynced = true;
@@ -855,7 +860,8 @@ export class WorkerService {
         } catch {
           canCache = false;
         }
-        if (allSynced && canCache && endDesired === desired) {
+        lastRunOk = allSynced && canCache && endDesired === desired;
+        if (lastRunOk) {
           this.#syncedNodeShellCapability.set(key, desired);
           this.#dirtyNodeCapabilitySync.delete(key);
         } else {
@@ -866,6 +872,7 @@ export class WorkerService {
         }
       }
     } finally {
+      this.#lastNodeCapabilitySyncOk.set(key, lastRunOk);
       if (this.#activeNodeCapabilitySync.get(key)?.token === token) {
         this.#activeNodeCapabilitySync.delete(key);
       }
@@ -1268,6 +1275,13 @@ export class WorkerService {
           force: true,
         },
       );
+      if (this.#lastNodeCapabilitySyncOk.get(key) !== true) {
+        throw new GatewayError(
+          502,
+          'capability_sync_failed',
+          'Workspace registered, but syncing worker Shell capability to the server failed. Retry binding this directory to complete setup.',
+        );
+      }
     }
     return record;
   }

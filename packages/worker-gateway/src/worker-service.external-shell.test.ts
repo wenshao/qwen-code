@@ -414,4 +414,73 @@ describe('WorkerService external shell sync and idempotent bind regressions', ()
       expect(maxInFlight).toBe(1);
     },
   );
+
+  it('reports post-bind capability sync failure instead of silent success and recovers on retry', async () => {
+    const store = new SqliteGatewayStore(':memory:');
+    cleanups.push(() => store.close());
+    const relay = {
+      send: async () => ({
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          allowed: true,
+          canonicalRoot: '/Users/alice/projects/retry-cap',
+          markerId: 'm-f3',
+        }),
+      }),
+    } as unknown as RelayCoordinator;
+
+    let failUpdates = true;
+    let javaShellFlag: boolean | null = null;
+    const javaClient: JavaWorkspaceRegistrationClient = {
+      registerExternalStorage: async () => ({}),
+      materializeExternalWorkspace: async () => ({}),
+      updateExternalStorageCapabilities: async (input) => {
+        if (failUpdates) {
+          throw new GatewayError(500, 'db_lock_timeout', 'lock timeout');
+        }
+        javaShellFlag = input.foregroundShellSupported;
+        return { updated: true };
+      },
+    };
+
+    const service = new WorkerService({
+      store,
+      relay,
+      hasActiveStream: () => true,
+      javaClient,
+      providerId: 'worker-gateway',
+    });
+    const token = service.createEnrollmentToken(
+      'tenant-1',
+      'actor-alice',
+      'F3 Node',
+    );
+    const enrolled = service.enrollWithToken({
+      enrollmentToken: token.enrollmentToken,
+      platform: 'darwin',
+    });
+    const auth = service.authenticateBearerToken(enrolled.deviceToken)!;
+    service.recordHeartbeat(auth, {
+      connectionId: 'c-f3',
+      capabilities: ['files/1'],
+      allowedRoots: ['/Users/alice/projects'],
+    });
+    // Disable heartbeat-triggered background update success noise by failing all until explicitly allowed.
+    const params = {
+      tenantId: 'tenant-1',
+      actorId: 'actor-alice',
+      nodeId: enrolled.nodeId,
+      path: '/Users/alice/projects/retry-cap',
+      displayName: 'Retry Cap',
+      isolationClass: 'session' as const,
+    };
+    await expect(service.registerWorkspace(params)).rejects.toThrow(
+      /syncing worker Shell capability/,
+    );
+    failUpdates = false;
+    const bound = await service.registerWorkspace(params);
+    expect(bound.workspaceId).toBeTruthy();
+    expect(javaShellFlag).toBe(false);
+  });
 });
