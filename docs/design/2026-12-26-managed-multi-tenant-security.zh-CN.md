@@ -16,20 +16,20 @@
 
 ## 现有边界
 
-基线：`36fd14cfb8535`。[服务部署指南](../../packages/managed-agent-server/README.md) 描述了回环地址上的可信上游租户声明、请求签名和生产环境服务认证要求。存在 `AuthenticatedTenantActor` 时，`TenantContextFilter` 校验租户一致性；建立上下文本身并不要求提供用户身份。需要用户身份的操作必须另行强制校验。
+基线：`36fd14cfb8535`（S3 和 S4 的后续契约核对使用 `a44af87b62482`）。[服务部署指南](../../packages/managed-agent-server/README.md) 描述了回环地址上的可信上游租户声明、请求签名和生产环境服务认证要求。存在 `AuthenticatedTenantActor` 时，`TenantContextFilter` 校验租户一致性；建立上下文本身并不要求提供用户身份。需要用户身份的操作必须另行强制校验。
 
-[Runtime Broker 契约](../../packages/managed-agent-server/docs/runtime-broker.md) 将调度授权与会话和绑定状态关联。代际校验可以约束写入者，但不是沙箱。文档中的 `external-scratch` 不能证明已注册工作区具备执行隔离。修改 Harness 前须先核实实际的连接契约；连接器缓存不能代替独立授权。
+[Runtime Broker 契约](../../packages/managed-agent-server/docs/runtime-broker.md) 将调度授权与会话和绑定状态关联。代际校验可以约束写入者，但不是沙箱。文档中的 `external-scratch` 拒绝已注册工作区的 managed-context 请求，不能证明其具备执行隔离。修改 Harness 前须先核实实际的连接契约；连接器缓存不能代替独立授权。
 
 ## 拟议准入策略
 
-拟议的 `qwen.managed-agent.security.profile`（`QWEN_MANAGED_AGENT_SECURITY_PROFILE`）选择要满足的要求，配置值本身不证明合规。
+拟议的 `qwen.managed-agent.security.profile`（`QWEN_MANAGED_AGENT_SECURITY_PROFILE`）选择要满足的要求，配置值本身不证明合规。`enterprise` 和 `untrusted-saas` 是共享等级。
 
 - 未设置：保留现有检查和行为，不标记为合规。显式填写未知值时拒绝启动。
 - `trusted-local`：部署方声明使用单一可信主机和信任域。Node 启动器检查外层监听入口并将判定结果传给 Java。Java 要求提供启动器声明，并独立检查自身监听和认证配置。Java 监听回环地址不能证明外层网关的访问范围。外部转发仍由部署方负责。本等级不隔离互不信任的用户。
 - `enterprise`：强制用户和服务认证、工作区授权、进程隔离、文件隔离、凭据隔离、网络策略、资源上限、可验证清理和审计。互不信任的工作负载必须使用强沙箱。
 - `untrusted-saas`：满足企业级全部要求，且每次执行都必须使用强沙箱。独立进程或目录不足以满足要求。
 
-既有 `qwen.managed-agent.runtime-broker.isolation-class` 和 `qwen.managed-agent.runtime-broker.bound-session-isolation-class` 分别决定未绑定与绑定工作区的会话按会话还是按工作区共享 Runtime Worker。它们控制共享方式，不代表满足安全等级。`session` 仍须具备所选等级要求的证明；`workspace` 共享仅在证明覆盖共享范围且不混用互不信任的工作负载时可用。各等级都不改变这两个设置。
+既有 `qwen.managed-agent.runtime-broker.isolation-class` 适用于未绑定工作区的会话：`session` 为每个会话使用独立 Worker，`workspace` 在配置的工作区共用一个 Worker。`qwen.managed-agent.runtime-broker.bound-session-isolation-class` 适用于绑定工作区的会话：`session` 为每个会话使用独立 Worker，`workspace` 在一个绑定工作区内共用一个 Worker。它们控制共享方式，不代表满足安全等级。`session` 仍须具备所选等级要求的证明；`workspace` 共享仅在证明覆盖共享范围且不混用互不信任的工作负载时可用。各等级都不改变这两个设置。
 
 接收流量前检查静态前提。所选等级的必要能力尚未齐备时拒绝启动，即使后续切片已计划补齐。分配、复用和恢复时，必须核验所选 Provider 与工作负载的有效证明。证明缺失、过期或不一致时，阻止新调度，保留安全停止和清理能力。禁止回退到隔离更弱的 Provider。仅有 Provider 自报声明不足以准入。
 
@@ -38,7 +38,7 @@
 1. 网关从认证身份派生租户和用户。控制面区分用户、租户服务和平台操作。对每个资源应用当前授权，包括下载和异步任务。沿用 `READER`、`OPERATOR` 和 `OWNER`；服务身份不自动获得用户权限。
 2. 创建时绑定会话所属租户及适用的工作区。连接或恢复时，分别验证不可变的归属和当前写入者代际。更换写入者只改变代际，不改变归属。
 3. Broker 签发限定绑定、代际和允许操作的短期凭据。绑定退役时撤销，替换时轮换。平台密钥不得进入租户执行环境。存储层限制资源范围，部署方落实挂载、网络和容量限制。
-4. 复用前验证临时状态和凭据已清除，同时保留持久工作区数据。无法验证的执行环境应隔离停用。审计记录决策和关联 ID，不记录凭据或文件内容。
+4. 在将资源重新分配给其他会话或负载前，验证临时状态和凭据已清除，同时保留持久工作区数据。无法验证的执行环境应隔离停用。审计记录决策和关联 ID，不记录凭据或文件内容。
 
 ## 交付与验收
 

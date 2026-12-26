@@ -42,7 +42,7 @@ For A–D, record the decision, reason, policy and evidence references, correlat
 
 ## Acceptance plan, not test results
 
-S5 fixtures use two synthetic tenants, different roles within one tenant, a controlled clock and a recording provider and transport. For each case compare durable binding, Session and execution records before and after, call counts by target and generation, and redacted decision records. Run the following for both shared profiles:
+S5 fixtures use two synthetic tenants, different roles within one tenant, a controlled clock and a recording provider and transport. For each case compare durable binding, Session and execution records before and after, call counts by target and generation, and redacted decision records. Run the following for both shared profiles (`enterprise` and `untrusted-saas`):
 
 - **A:** Valid scope and identity yield one usable resource across duplicate requests. Missing coverage yields zero creates. Expiry after creation or a different returned resource yields zero usable admissions and zero new dispatches. A lost claim never stops the winner.
 - **B:** A valid continuation dispatches once. Change tenant, role authorization, Workspace generation, workload requirement or pool individually; also expire or withdraw evidence while queued and before handoff. Each denial sends zero new calls, including to fallback providers. A concurrent drain prevents new authorization. Unverified cleanup prevents reassignment; verified cleanup removes temporary markers and credentials but preserves a persistent Workspace marker.

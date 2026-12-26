@@ -15,11 +15,11 @@
 - [数据库基线](../../packages/managed-agent-server/persistence/src/main/resources/db/managed-schema/V1__managed_schema.sql)中，`ma_session` 以 `(tenant_id, session_id)` 为业务键，为已绑定会话记录 `workspace_id`、`workspace_generation` 和 `workspace_storage_id`。`ma_session_head` 包含租户、工作区和会话字段，以及 `writer_id`、`writer_generation` 和 `writer_lease_until`。两者是不同记录，字段存在不证明每条路径都做了比对。
 - [HarnessPoolConnector](../../packages/managed-agent-server/adapters/src/main/java/com/alibaba/qwen/code/managedagent/harness/HarnessPoolConnector.java) 签发凭据时使用调度记录中的工作区；该值为空时使用配置的 Store 工作区。仅凭 Store 命名空间不能认定会话绑定了已注册工作区。
 - [部署指南](../../packages/managed-agent-server/README.md)区分严格创建（私有会话已存在时返回 `409`）与加载（不存在时返回 `404`，绝不初始化）。新绑定遇到冲突或创建结果不确定时可以转为加载；已知绑定只加载。冷加载从限定作用域的 Store 重建状态。[跨实例设计](2026-11-26-managed-control-plane-attachments.zh-CN.md)描述了如何被动加载兼容的驻留会话，而不准入新轮次。
-- 指南将连接时的租户隔离责任交给调用方。Java 缓存使用 `(tenantId, sessionId)`，Harness 查找驻留会话使用 `sessionId`。指南描述了将传入的 `writerId` 与进程启动 ID 核对的行为。[Hosted 契约](../../packages/serve/src/hosted-harness-contract.ts)另行检查 `X-Qwen-Harness-Boot-Id`，启动代际变化时返回 `409 hosted_harness_generation_mismatch`。两者都不能证明会话归属或当前日志写租约有效。指南将 `managed_session_store_conflict` 列为目标，并非已交付保证。
+- Java 连接器按 `(tenantId, sessionId, placementEpoch)` 缓存连接；Harness 驻留会话的内存查找使用 `sessionId`。驻留会话加载时，服务端比较驻留会话头的租户及工作区与调用方的 Store 描述，不一致返回 `409 hosted_session_already_attached`；Store 基础地址不一致返回 `409 hosted_session_store_mismatch`。这些校验比较调用方描述与驻留会话头，本身不能证明持久化的会话归属。服务端还会核对传入的 `writerId` 与进程启动 ID，[Hosted 契约](../../packages/serve/src/hosted-harness-contract.ts)另行检查 `X-Qwen-Harness-Boot-Id`（启动代际变化时返回 `409 hosted_harness_generation_mismatch`）。这些代际校验不能证明会话归属或当前日志写租约有效。指南将 `managed_session_store_conflict` 列为目标，并非已交付保证。
 
 ## 拟议职责
 
-S2 提供操作所需的已认证作用域。控制面解析租户，按操作要求校验用户身份和当前工作区授权，另行认证内部服务。租户头选择作用域，服务身份不授予用户权限。仅有 S2.1 请求上下文还不能决定各项操作的授权。
+S2 提供操作所需的已认证作用域。控制面解析租户，按操作要求校验用户身份和当前工作区授权，另行认证内部服务。租户头选择作用域，服务身份不授予用户权限。仅有 S2 提供的请求上下文还不能决定各项操作的授权。
 
 1. **创建。** 控制面在调度前记录授权范围内的租户、会话及适用的工作区绑定。在对应作用域内初始化私有 Store。明确区分未绑定工作区和绑定信息不完整。不得从目录或 Store 默认值推断已注册工作区。重试转为加载时，执行与其他加载相同的校验。
 2. **连接。** 连接器传递已授权作用域和当前调度归属。返回引用前，将该作用域与持久化归属核对；复用驻留会话时，Harness 还要核对初始化时确定的归属。缓存命中、另一副本接入和被动加载遵循相同判断。缓存只能定位引用，不能授权。被动连接不转移写入权。
