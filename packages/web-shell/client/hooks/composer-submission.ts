@@ -103,6 +103,7 @@ export interface ComposerSubmitMetadata {
   isCurrentDraft?: (options?: { allowSessionAssignment?: boolean }) => boolean;
   inputAnnotations?: DaemonInputAnnotation[];
   shellMode?: boolean;
+  assetReference?: boolean;
   continuationCommand?: { text: string; referenceId: string };
   slashCommandResolved?: boolean;
   slashCommandHandled?: boolean;

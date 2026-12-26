@@ -4211,6 +4211,14 @@ describe('EnhancedMarkdownTable', () => {
     });
     expect(container.textContent).toContain('Custom filter');
 
+    const toolbar = container.querySelector(
+      '[data-selection-copy-table] > [data-selection-copy-ignore]',
+    );
+    act(() => {
+      toolbar!.dispatchEvent(new Event('scroll'));
+    });
+    expect(container.textContent).toContain('Custom filter');
+
     const unrelatedPopover = document.createElement('div');
     unrelatedPopover.dataset.markdownTableFilterOwner = 'unrelated';
     document.body.appendChild(unrelatedPopover);

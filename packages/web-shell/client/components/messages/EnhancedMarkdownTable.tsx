@@ -31,6 +31,7 @@ import {
   useTableSelectionReset,
 } from '../table-selection/TableSelectionAction';
 import { selectionMessages } from '../table-selection/messages';
+import { SelectionBar } from '../table-selection/SelectionBar';
 import {
   markdownSelection,
   selectWithKeyboard,
@@ -2156,6 +2157,7 @@ export function EnhancedTable({
   const fullscreenClickPointerRef = useRef<{ x: number; y: number } | null>(
     null,
   );
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const copyButtonRef = useRef<HTMLButtonElement | null>(null);
   const densityButtonRef = useRef<HTMLButtonElement | null>(null);
   const inlineHeightRef = useRef(0);
@@ -2571,6 +2573,8 @@ export function EnhancedTable({
     // fixed dialog so keyboard-induced background scrolling is ignored.
     const scrollRoot = fullscreen ? shell : document;
     const closeOnScroll = (event: Event) => {
+      // Expiring copy feedback can scroll the toolbar without moving the filter anchor.
+      if (event.target === toolbarRef.current) return;
       if (event.target instanceof Element) {
         const owner = event.target.closest(
           '[data-markdown-table-filter-owner]',
@@ -3136,6 +3140,17 @@ export function EnhancedTable({
       })
       .catch(warnClipboardWriteFailure);
   };
+
+  const keyboardSelection = useRef<SelectionRange | null>(null);
+  useLayoutEffect(() => {
+    if (!selection || keyboardSelection.current !== selection) return;
+    keyboardSelection.current = null;
+    containerRef.current
+      ?.querySelector<HTMLElement>(
+        `td[data-row-index="${selection.focusRow}"][data-column-index="${selection.focusCol}"]`,
+      )
+      ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [selection]);
 
   const selectionRowBounds = useMemo(
     () => (selection ? getSelectionRowBounds(selection) : null),
@@ -3723,7 +3738,11 @@ export function EnhancedTable({
       ),
     [orderedVisibleColumnIndexes, selection, visibleRows],
   );
-  const selectedCount = selectionStatistics?.selectedCount ?? 0;
+  const selectedCount =
+    selectionRowBounds && selectionRowBounds.maxRow < visibleRows.length
+      ? (selectionRowBounds.maxRow - selectionRowBounds.minRow + 1) *
+        selectedColumnIndexSet.size
+      : 0;
   const activeFilterCount =
     Object.values(filters).filter(isFilterActive).length;
   const scrollEdges = useTableScrollEdges(
@@ -3878,6 +3897,7 @@ export function EnhancedTable({
       <TooltipProvider delayDuration={300}>
         <div
           key={`toolbar:${scope ?? ''}`}
+          ref={toolbarRef}
           className={styles.toolbar}
           data-selection-copy-ignore
         >
@@ -3906,6 +3926,17 @@ export function EnhancedTable({
               inlineMessageRow={
                 fullscreen ? inlineMessageRow.current : undefined
               }
+              viewColumns={orderedVisibleColumnIndexes}
+              locate={(sourceRow, column) => {
+                const row = visibleRows.indexOf(table.rows[sourceRow - 1]!);
+                if (row < 0) return;
+                selectCoveredCell(row, column);
+                containerRef.current
+                  ?.querySelector<HTMLElement>(
+                    `td[data-row-index="${row}"][data-column-index="${column}"]`,
+                  )
+                  ?.scrollIntoView?.({ block: 'center', inline: 'center' });
+              }}
               selection={markdownSelection(
                 table,
                 visibleRows,
@@ -3931,26 +3962,30 @@ export function EnhancedTable({
             activeFilterCount={activeFilterCount}
             onClearAllFilters={clearAllFilters}
           />
-          {selectedCount > 0 && selectionStatistics && (
+          {selectedCount > 0 && (
             <div className={styles.selectionStats}>
-              <span className={styles.selectionMetric}>
-                {t('markdownTable.selection.selected')}{' '}
-                <strong className={styles.selectionMetricValue}>
-                  {selectionStatistics.selectedCount}
-                </strong>
-              </span>
-              <span className={styles.selectionMetric}>
-                {t('markdownTable.selection.nonEmpty')}{' '}
-                <strong className={styles.selectionMetricValue}>
-                  {selectionStatistics.nonEmptyCount}
-                </strong>
-              </span>
-              <span className={styles.selectionMetric}>
-                {t('markdownTable.selection.numeric')}{' '}
-                <strong className={styles.selectionMetricValue}>
-                  {selectionStatistics.numericCount}
-                </strong>
-              </span>
+              {selectedCount === 1 && selectionStatistics && (
+                <>
+                  <span className={styles.selectionMetric}>
+                    {t('markdownTable.selection.selected')}{' '}
+                    <strong className={styles.selectionMetricValue}>
+                      {selectionStatistics.selectedCount}
+                    </strong>
+                  </span>
+                  <span className={styles.selectionMetric}>
+                    {t('markdownTable.selection.nonEmpty')}{' '}
+                    <strong className={styles.selectionMetricValue}>
+                      {selectionStatistics.nonEmptyCount}
+                    </strong>
+                  </span>
+                  <span className={styles.selectionMetric}>
+                    {t('markdownTable.selection.numeric')}{' '}
+                    <strong className={styles.selectionMetricValue}>
+                      {selectionStatistics.numericCount}
+                    </strong>
+                  </span>
+                </>
+              )}
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -3980,7 +4015,7 @@ export function EnhancedTable({
               </Tooltip>
             </div>
           )}
-          {selectionStatistics && selectionStatistics.canAggregate && (
+          {selectedCount === 1 && selectionStatistics?.canAggregate && (
             <div
               className={styles.selectionStatsSecondary}
               role="group"
@@ -4210,7 +4245,10 @@ export function EnhancedTable({
                     visibleRows.length,
                     orderedVisibleColumnIndexes,
                     isRtl,
-                    setSelection,
+                    (next) => {
+                      keyboardSelection.current = next;
+                      setSelection(next);
+                    },
                   )
               : undefined
           }
@@ -4564,6 +4602,16 @@ export function EnhancedTable({
           edges={scrollEdges}
           frozen={freezeFirstColumn}
         />
+      </div>
+      {/* Keep the viewport's :last-child status stable during drag selection. */}
+      <div className="contents">
+        {selectedCount > 1 && (
+          <SelectionBar
+            stats={selectionStatistics}
+            count={selectedCount}
+            filtered={!!searchQuery.trim() || activeFilterCount > 0}
+          />
+        )}
       </div>
       <TableOverflowTooltip
         ref={overflowTooltipRef}

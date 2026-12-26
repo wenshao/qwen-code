@@ -4,6 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { chartNumber } from '../table-analysis/chart-data';
+import type { TableSelection } from '../table-selection/selection';
+import { DecimalTotal } from '../table-selection/decimal-total';
+
 export type NumericValueDimension =
   | 'number'
   | 'percent'
@@ -39,6 +43,7 @@ export interface SelectionRange {
 
 export interface SelectionStatistics {
   selectedCount: number;
+  total: DecimalTotal;
   nonEmptyCount: number;
   numericCount: number;
   canAggregate: boolean;
@@ -393,12 +398,32 @@ export function getSelectionStatistics(
   if (!range) return null;
   const { minRow, maxRow } = getSelectionRowBounds(range);
   const selectedColumns = getSelectedColumnIndexes(range, visibleColumnIndexes);
-  if (selectedColumns.length === 0) return null;
+  if (maxRow >= rows.length) return null;
+  return selectionStatistics({
+    source: 'Markdown',
+    rowCount: maxRow - minRow + 1,
+    columns: selectedColumns,
+    value: (row, col) => rows[minRow + row]!.cells[col]?.text ?? '',
+  });
+}
 
-  let selectedCount = 0;
+export function selectionStatistics({
+  source,
+  rowCount,
+  columns,
+  value: read,
+}: Pick<
+  TableSelection,
+  'source' | 'rowCount' | 'columns' | 'value'
+>): SelectionStatistics | null {
+  if (source !== 'Markdown' && source !== 'CSV' && source !== 'TSV')
+    return null;
+  const selectedCount = rowCount * columns.length;
+  if (!selectedCount || selectedCount > 4096) return null;
+  let remaining = 256 * 1024;
   let nonEmptyCount = 0;
   let numericCount = 0;
-  let sum = 0;
+  const total = new DecimalTotal();
   let min = Infinity;
   let max = -Infinity;
   let family: StatFamily | null = null;
@@ -407,22 +432,35 @@ export function getSelectionStatistics(
   let currencySymbol: string | undefined;
   let allTimesSign = true;
 
-  for (let rowIndex = minRow; rowIndex <= maxRow; rowIndex++) {
-    const row = rows[rowIndex];
-    if (!row) continue;
-    for (const columnIndex of selectedColumns) {
-      const cell = row.cells[columnIndex];
-      if (!cell) continue;
-      selectedCount += 1;
-      const value = cell.text.trim();
+  for (let row = 0; row < rowCount; row++) {
+    for (const col of columns) {
+      const raw = read(row, col);
+      if (typeof raw !== 'string') return null;
+      remaining -= raw.length;
+      if (selectedCount > 1 && (remaining < 0 || raw.length > 4096))
+        return null;
+      const value = raw.trim();
       if (!value) continue;
       nonEmptyCount += 1;
-      const parsed = parseNumericValue(value);
-      if (parsed === null) continue;
+      let parsed: ParsedNumericValue | null;
+      if (source === 'Markdown') {
+        parsed = parseNumericValue(value);
+        if (
+          parsed?.dimension === 'number' &&
+          selectedCount > 1 &&
+          chartNumber(value.replace(/[, ]/g, '').replace('−', '-')) === null
+        )
+          continue;
+      } else {
+        const number = chartNumber(value);
+        parsed =
+          number === null ? null : { dimension: 'number', value: number };
+      }
+      if (!parsed) continue;
 
       numericCount += 1;
       family = mergeStatFamily(family, parsed.dimension);
-      sum += parsed.value;
+      total.add(parsed.value);
       min = Math.min(min, parsed.value);
       max = Math.max(max, parsed.value);
 
@@ -456,20 +494,17 @@ export function getSelectionStatistics(
     }
   }
 
-  if (selectedCount === 0) return null;
-  const canAggregate =
-    numericCount > 0 &&
-    family !== null &&
-    family !== 'mixed' &&
-    (family !== 'scalar' || scalarUniform);
-
+  const sum = total.value();
   let format: SelectionStatisticsFormat = 'number';
+  let canAggregate = false;
   if (
     numericCount > 0 &&
+    Number.isFinite(sum) &&
     family !== null &&
     family !== 'mixed' &&
     (family !== 'scalar' || scalarUniform)
   ) {
+    canAggregate = true;
     if (family === 'scalar') {
       format =
         scalarKind === 'percent'
@@ -486,6 +521,7 @@ export function getSelectionStatistics(
 
   return {
     selectedCount,
+    total,
     nonEmptyCount,
     numericCount,
     canAggregate,

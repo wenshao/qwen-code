@@ -58,6 +58,22 @@ export function clearAcceptedManagedDraft(
   }
 }
 
+export function restorePendingSnapshots(
+  editor: EditorHandle | null,
+  current: PendingPrompt,
+) {
+  if (!current.snapshots) return;
+  editor?.addTags(
+    current.snapshots.map(({ id, value, start, end }) => ({
+      id,
+      value,
+      kind: 'table-selection',
+      serialized: current.text.slice(start, end),
+    })),
+    { placement: 'top' },
+  );
+}
+
 export function useRestorePendingDraft(
   pendingHere: PendingPrompt | undefined,
   canRestore: boolean,

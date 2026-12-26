@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => ({
         'messages' | 'showRetryHint' | 'onRetryClick' | 'userShellActions'
       >
     | undefined,
+  addTags: vi.fn(),
   clearEditor: vi.fn(),
   editShellCommand: vi.fn(),
   focusEditor: vi.fn(),
@@ -191,6 +192,7 @@ vi.mock('../ChatEditor', async () => {
         ref,
         () =>
           ({
+            addTags: mocks.addTags,
             setText: update,
             clearText: () => update(''),
             clear: () => {
@@ -266,6 +268,12 @@ vi.mock('../ChatEditor', async () => {
 
 import { ManagedSessionsPage } from './ManagedSessionsPage';
 import { TableSelectionAction } from '../table-selection/TableSelectionAction';
+import { selectionTag } from '../table-selection/selection';
+import {
+  ASSET_PREFIX,
+  buildComposerPrompt,
+  createInputAnnotationsFromComposerTags,
+} from '../../utils/composerTag';
 
 function summary(
   sessionId = 's1',
@@ -405,6 +413,115 @@ describe('ManagedSessionsPage', () => {
       await flush();
     });
   }
+
+  it.each([
+    'mixed',
+    'snapshots',
+    'revoked',
+    'literal',
+    'literal revoked',
+    'switch',
+  ])('recovers an uncertain Managed prompt: %s', async (mode) => {
+    const assetReference = mode === 'mixed';
+    const literal = mode.startsWith('literal');
+    const revoked = mode.endsWith('revoked');
+    const body = literal
+      ? ASSET_PREFIX + 'literal'
+      : assetReference || mode === 'switch'
+        ? 'body'
+        : '';
+    const tags = literal
+      ? []
+      : ['v1', 'v2'].map((revision) =>
+          selectionTag(
+            {
+              source: 'data-result/v1',
+              result: { resultId: 'report', revision, returnedRows: 2 },
+              rowCount: 2,
+              columns: [0],
+              heading: () => 'sales',
+              sourceRow: (i) => i + 1,
+              value: (i) => i,
+            },
+            'en',
+          ),
+        );
+    const text = buildComposerPrompt(
+      body,
+      assetReference
+        ? [{ id: 'asset', serialized: ASSET_PREFIX + 'asset' }, ...tags]
+        : tags,
+    );
+    mocks.restoreEditorDraft.mockReturnValueOnce(body);
+    mocks.client.submitPrompt.mockRejectedValueOnce(
+      new TypeError('Network failed'),
+    );
+    await render('s1');
+    await act(async () => {
+      mocks.editorProps!.onSubmit(
+        text,
+        undefined,
+        undefined,
+        mocks.commitAccepted,
+        {
+          draftText: body,
+          draftTags: tags,
+          assetReference,
+          inputAnnotations: createInputAnnotationsFromComposerTags(text, tags),
+        },
+      );
+      await flush();
+    });
+    expect(mocks.client.submitPrompt).toHaveBeenCalledOnce();
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    if (revoked)
+      mocks.client.getSession.mockResolvedValue(
+        summary('s1', { capabilities: { canSend: false, canCancel: false } }),
+      );
+    await render('s1');
+    if (literal && !revoked) {
+      expect(mocks.messageListProps?.showRetryHint).toBe(true);
+      await act(async () => mocks.messageListProps!.onRetryClick!());
+      expect(mocks.client.submitPrompt.mock.calls[1]).toEqual(
+        mocks.client.submitPrompt.mock.calls[0],
+      );
+      return;
+    }
+    if (assetReference || revoked) {
+      expect(mocks.messageListProps?.showRetryHint).toBe(false);
+      await act(async () => mocks.messageListProps!.onRetryClick!());
+      expect(mocks.client.submitPrompt).toHaveBeenCalledOnce();
+    }
+    const discard = () =>
+      [...container.querySelectorAll('button')]
+        .find((button) => button.textContent === 'Discard this request')!
+        .click();
+    if (mode === 'switch') {
+      const storage = await import('./managed-pending-storage');
+      const gate = Promise.withResolvers<boolean>();
+      const save = vi
+        .spyOn(storage, 'saveManagedPending')
+        .mockReturnValueOnce(gate.promise);
+      try {
+        await act(async () => discard());
+        expect(save).toHaveBeenCalledOnce();
+        await render('s2');
+        await act(async () => gate.resolve(true));
+        expect(container.querySelector('textarea')?.value).not.toContain(body);
+        expect(mocks.addTags).not.toHaveBeenCalled();
+        expect(mocks.client.submitPrompt).toHaveBeenCalledOnce();
+      } finally {
+        save.mockRestore();
+      }
+      return;
+    }
+    await act(async () => discard());
+    expect(mocks.client.submitPrompt).toHaveBeenCalledOnce();
+    expect(container.querySelector('textarea')?.value).toBe(body);
+    if (revoked) expect(mocks.addTags).not.toHaveBeenCalled();
+    else expect(mocks.addTags).toHaveBeenCalledWith(tags, { placement: 'top' });
+  });
 
   it('refuses a table reference carried into shell mode without committing the draft', async () => {
     const runUserShell = vi.fn();
