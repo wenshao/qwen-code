@@ -61,7 +61,7 @@
   - **入口解析与零凭据保证**：优先使用已校验的可执行 `QWEN_CODE_CLI` 稳定启动器（经 `isUnusableScriptEntry` 校验脚本后缀具备 `#!` shebang，并拒绝指向 `.ts`/`.tsx` 的符号链接及 `scripts/dev.js`，避免指向会被托管 npm 更新清理的版本目录）；在 Bun AOT 独立二进制（`isCompiledBun`）下省略虚拟 `/$bunfs/...` `argv[1]`；在解释执行的 Node 环境下若 `cliEntry` 缺失或指向 `.ts`/`.tsx` 开发入口则快速失败。仅当 `--config` 或 `QWEN_PERSONAL_WORKER_CONFIG` 不同于 `~/.qwen/personal-worker.json` 时附加 `--config <resolvedPath>`，凭据始终只保存在 `0o600` 的 `personal-worker.json` 中。
   - **子命令集合**：
     - `qwen worker service install [--config <path>]`（安装前先校验配置文件有效）
-    - `qwen worker service uninstall`（macOS 仅在 `bootout` 成功或 `launchctl print` 明确返回状态 `113` / `Could not find service` 时删除 plist；Linux 仅在 `disable --now` 成功或 `systemctl --user show --property=LoadState,ActiveState` 明确确认 `not-found`/`inactive`/`failed` 时删除 unit 并校验 `daemon-reload`；保留 `personal-worker.json`）
+    - `qwen worker service uninstall`（macOS 执行 `bootout` 后轮询 `launchctl print`（最长 3 秒）确认任务真正离开 launchd 域——因为 `bootout` 先于异步卸载返回——再删除 plist，超时则保留 plist 并明确报错；Linux 仅在 `disable --now` 成功或 `systemctl --user show --property=LoadState,ActiveState` 明确确认 `not-found`/`inactive`/`failed` 时删除 unit 并校验 `daemon-reload`；保留 `personal-worker.json`）
     - `qwen worker service status [--config <path>]`（输出结构化 JSON，完整保留含空格的 launchd 状态、PID、日志路径或命令以及不含凭据的 Worker 配置摘要）
     - `qwen worker service restart`（macOS 使用 `launchctl kickstart -k` 并在未加载时回退 `bootstrap`；Linux 使用 `systemctl --user restart`）
     - `qwen worker service logs [--lines|-n <count>] [--follow|-f]`（macOS 读取 `~/.qwen/logs/personal-worker.{out,err}.log` 尾部有界 2 MiB 窗口或以 `tail -n <N> -f -- ...` 跟踪；Linux 调用 `journalctl --user` 并设置 32 MiB `maxBuffer`，覆盖最大 10,000 行参数范围）

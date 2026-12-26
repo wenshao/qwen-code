@@ -554,12 +554,26 @@ export async function uninstallPersonalWorkerService(options?: {
   if (target.platform === 'darwin') {
     const ref = `gui/${target.uid}/${target.serviceName}`;
     const bootout = runLaunchctl(serviceEnv, ['bootout', ref]);
-    if (
-      bootout.error ||
-      (bootout.status !== 0 &&
-        !isLaunchdNotFound(runLaunchctl(serviceEnv, ['print', ref])))
-    ) {
-      ensureOk(bootout, 'launchctl bootout failed');
+    if (bootout.error) ensureOk(bootout, 'launchctl bootout failed');
+    if (bootout.status !== 0) {
+      if (!isLaunchdNotFound(runLaunchctl(serviceEnv, ['print', ref]))) {
+        ensureOk(bootout, 'launchctl bootout failed');
+      }
+    } else {
+      const sleep = serviceEnv.sleep ?? defaultSleep;
+      let unloaded = false;
+      for (let i = 0; i < BOOTOUT_POLL_ATTEMPTS; i++) {
+        if (runLaunchctl(serviceEnv, ['print', ref]).status !== 0) {
+          unloaded = true;
+          break;
+        }
+        await sleep(BOOTOUT_POLL_MS);
+      }
+      if (!unloaded) {
+        throw new Error(
+          `Timed out waiting for launchd to unload ${ref} after bootout.`,
+        );
+      }
     }
     if (existed) await fs.rm(target.servicePath, { force: true });
     return {

@@ -24,7 +24,9 @@ import {
   SYSTEMD_UNIT_NAME,
   getPersonalWorkerServiceTarget,
   installPersonalWorkerService,
+  isPersonalWorkerServiceInstalled,
   readPersonalWorkerServiceLogs,
+  uninstallPersonalWorkerService,
   type PersonalWorkerServiceEnv,
 } from './personal-worker-service.js';
 import { savePersonalWorkerConfig } from './personal-worker-policy.js';
@@ -188,5 +190,53 @@ describe('personal worker service rollback and log buffer', () => {
       ['--user', 'daemon-reload'],
       ['--user', 'restart', SYSTEMD_UNIT_NAME],
     ]);
+  });
+
+  it('waits for async launchd bootout unload before removing plist on uninstall', async () => {
+    const { configPath } = await makeHomeAndConfig('pw-launchd-un-');
+    const home = path.dirname(configPath);
+    const env: PersonalWorkerServiceEnv = {
+      platform: 'darwin',
+      homedir: home,
+      uid: 501,
+      env: {},
+      sleep: async () => {},
+    };
+    const target = getPersonalWorkerServiceTarget(env);
+    await fs.mkdir(path.dirname(target.servicePath), { recursive: true });
+    await fs.writeFile(target.servicePath, '<plist/>', 'utf8');
+
+    let printCalls = 0;
+    const res = await uninstallPersonalWorkerService({
+      env: {
+        ...env,
+        runCommand: (_cmd, args) => {
+          if (args[0] === 'bootout') {
+            return { status: 0, stdout: '', stderr: '' };
+          }
+          printCalls += 1;
+          return printCalls < 3
+            ? { status: 0, stdout: 'state = running', stderr: '' }
+            : { status: 113, stdout: '', stderr: 'Could not find service' };
+        },
+      },
+    });
+    expect(res.removed).toBe(true);
+    expect(printCalls).toBe(3);
+    expect(isPersonalWorkerServiceInstalled(env)).toBe(false);
+
+    await fs.writeFile(target.servicePath, '<plist/>', 'utf8');
+    await expect(
+      uninstallPersonalWorkerService({
+        env: {
+          ...env,
+          runCommand: (_cmd, args) =>
+            args[0] === 'bootout'
+              ? { status: 0, stdout: '', stderr: '' }
+              : { status: 0, stdout: 'state = running', stderr: '' },
+        },
+      }),
+    ).rejects.toThrow(/Timed out waiting for launchd to unload/);
+    expect(isPersonalWorkerServiceInstalled(env)).toBe(true);
   });
 });
