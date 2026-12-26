@@ -109,12 +109,24 @@ it('accepts an optional model pool with canonical reasoning effort', () => {
     ...valid,
     modelPools,
   });
+  const pool = modelPools[0];
   expect(
-    inboxAgentSettingsSchema.parse({
-      ...valid,
-      modelPools,
-    }),
-  ).toEqual({ ...valid, modelPools });
+    inboxAgentSettingsSchema.safeParse({ ...valid, modelPools: [pool, pool] })
+      .success,
+  ).toBe(false);
+  const members = [
+    { modelServiceId: 'm', reasoningEffort: 'max', enabled: false },
+    { modelServiceId: 'm', enabled: true },
+    { modelServiceId: 'm', reasoningEffort: 'low', enabled: true },
+  ];
+  const ordered = {
+    ...defaults,
+    modelPools: [
+      { ...pool, members },
+      { ...pool, id: 'other', members },
+    ],
+  };
+  expect(inboxAgentSettingsSchema.parse(ordered)).toEqual(ordered);
 });
 
 it('rejects an empty model pool list in settings', () => {
@@ -128,10 +140,14 @@ it.each([
   {
     members: [{ modelServiceId: 'm', reasoningEffort: 'ultra', enabled: true }],
   },
+  { members: [{ modelServiceId: 'm', enabled: false }] },
+  {
+    members: [{ modelServiceId: 'm', enabled: true }, { modelServiceId: 'x' }],
+  },
   {
     members: [
-      { modelServiceId: 'm', enabled: false },
-      { modelServiceId: 'm', enabled: false },
+      { modelServiceId: 'm', reasoningEffort: 'low', enabled: true },
+      { modelServiceId: 'm', reasoningEffort: 'low', enabled: false },
     ],
   },
   {

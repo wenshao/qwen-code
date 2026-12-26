@@ -76,24 +76,22 @@ export function createInboxAgentSettingsService(
         writing ? undefined : revision,
       );
     }
+    const models = new Set(modelServiceIds);
     if (writing) {
-      const models = new Set(modelServiceIds);
-      const configuredModelServiceIds = [
-        settings.modelServiceId,
-        settings.executionModelServiceId,
-        ...(settings.modelPools?.flatMap((pool) =>
-          pool.members.map((member) => member.modelServiceId),
-        ) ?? []),
-      ];
-      for (const id of configuredModelServiceIds) {
+      const checkModel = (id: string | undefined) => {
         if (id !== undefined && !models.has(id)) {
           throw new InboxAgentSettingsError(400, 'Model service unavailable');
         }
+      };
+      checkModel(settings.modelServiceId);
+      checkModel(settings.executionModelServiceId);
+      for (const pool of settings.modelPools ?? []) {
+        for (const member of pool.members) checkModel(member.modelServiceId);
       }
     }
     return {
       workspaceIds: [...workspaces],
-      modelServiceIds: [...new Set(modelServiceIds)],
+      modelServiceIds: [...models],
     };
   }
 

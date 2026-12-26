@@ -70,14 +70,11 @@ function createValidators() {
     minAgreementRate: (v): v is number =>
       typeof v === 'number' && Number.isFinite(v) && v >= 0.5 && v <= 1,
   });
-  const modelPoolMemberShape = object({
+  const modelPoolMember = object({
     modelServiceId: id,
     reasoningEffort: optional(reasoningEffort),
     enabled: flag,
   });
-  const modelPoolMember = (
-    v: unknown,
-  ): v is Value<typeof modelPoolMemberShape> => modelPoolMemberShape(v);
   const modelPoolShape = object({
     id,
     name: id,
@@ -144,7 +141,21 @@ function createValidators() {
     workspaceIds: ids,
     modelServiceIds: ids,
   });
-  const view = parse(viewCheck);
+  const isView = (v: unknown): v is Value<typeof viewCheck> => {
+    if (!viewCheck(v)) return false;
+    const allowed = new Set(v.modelServiceIds);
+    const { modelServiceId, executionModelServiceId, modelPools } = v.settings;
+    return (
+      (modelServiceId === undefined || allowed.has(modelServiceId)) &&
+      (executionModelServiceId === undefined ||
+        allowed.has(executionModelServiceId)) &&
+      (!modelPools ||
+        modelPools.every((pool) =>
+          pool.members.every((member) => allowed.has(member.modelServiceId)),
+        ))
+    );
+  };
+  const view = parse(isView);
   const status = parse(
     object({
       mode,
@@ -198,7 +209,7 @@ function createValidators() {
   );
   return {
     view,
-    isView: viewCheck,
+    isView,
     isPolicy: policy,
     status,
     page,

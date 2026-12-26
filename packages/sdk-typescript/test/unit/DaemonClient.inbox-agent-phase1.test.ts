@@ -32,7 +32,8 @@ const modelPools = [
         reasoningEffort: 'medium' as const,
         enabled: true,
       },
-      { modelServiceId: 'm2', enabled: true },
+      { modelServiceId: 'm2', enabled: false },
+      { modelServiceId: 'm', reasoningEffort: 'low' as const, enabled: true },
     ],
   },
 ];
@@ -134,7 +135,22 @@ const routes: Array<{
       { knowledge: [{ workspaceId: 'other', text: 'a' }] },
       { knowledge: [{ workspaceId: 'w', text: 'a', path: 'b' }] },
       { knowledge: [{ workspaceId: 'w' }] },
+      { modelServiceId: undefined },
+      { modelServiceId: 'M' },
+      { executionModelServiceId: 'm ' },
       { modelPools: [] },
+      { modelPools: [modelPools[0], modelPools[0]] },
+      ...[
+        { modelServiceId: 'm' },
+        { modelServiceId: 'm', enabled: 'false' },
+        { modelServiceId: 'M', enabled: true },
+        { modelServiceId: 'm2 ', enabled: false },
+        { modelServiceId: 'm', reasoningEffort: 'medium', enabled: false },
+      ].map((member) => ({
+        modelPools: [
+          { ...modelPools[0], members: [...modelPools[0]!.members, member] },
+        ],
+      })),
       {
         modelPools: [
           {

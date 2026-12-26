@@ -5,7 +5,6 @@
  */
 
 import { REASONING_EFFORT_TIERS } from '@qwen-code/qwen-code-core/core/reasoning-effort.js';
-import type { ReasoningEffort } from '@qwen-code/qwen-code-core/core/reasoning-effort.js';
 import { z } from 'zod';
 import { isInboxHttpModelId } from '@qwen-code/qwen-code-core/utils/inbox-http-model-id.js';
 import type { SettingDefinition } from './settingsSchema.js';
@@ -74,10 +73,7 @@ export const INBOX_AGENT_SESSION_STRATEGIES = [
 export const INBOX_AGENT_ARCHIVE_MODES = ['never', 'on_completion'] as const;
 export const INBOX_AGENT_MODEL_POOL_COST_TIERS = ['flash', 'high'] as const;
 
-const inboxAgentReasoningEffortSchema = z.enum([...REASONING_EFFORT_TIERS] as [
-  ReasoningEffort,
-  ...ReasoningEffort[],
-]);
+const inboxAgentReasoningEffortSchema = z.enum(REASONING_EFFORT_TIERS);
 
 const id = z
   .string()

@@ -149,21 +149,37 @@ it('preserves legacy JSONC and publishes only one of two competing edits', async
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
 });
 
-it('round trips model pools and rejects an unauthorized pool member', async () => {
-  const { service, patch } = fixture();
+it('preserves pair order and checks even disabled pool-only IDs on read and write', async () => {
+  const { service, patch, get, scope } = fixture();
+  scope.modelServiceIds.push('pool-only', 'm');
   const { revision } = service.current();
-  expect((await patch(revision, enabled).expect(200)).body.settings).toEqual(
-    enabled,
-  );
-  await patch(revision + 1, {
+  const settings = {
     ...enabled,
     modelPools: [
       {
         ...modelPools[0],
-        members: [{ modelServiceId: 'bad', enabled: true }],
+        members: [
+          { modelServiceId: 'm', reasoningEffort: 'max', enabled: true },
+          { modelServiceId: 'pool-only', enabled: false },
+          { modelServiceId: 'm', reasoningEffort: 'low', enabled: true },
+        ],
       },
     ],
-  }).expect(400);
+  };
+  const saved = (await patch(revision, settings).expect(200)).body;
+  expect(saved.settings).toEqual(settings);
+  expect(saved.modelServiceIds).toEqual(['m', 'x', 'pool-only']);
+  expect((await get().expect(200)).body).toEqual(saved);
+  const before = fs.readFileSync(file, 'utf8');
+  for (const alias of ['Pool-only', 'pool-only ']) {
+    scope.modelServiceIds = ['m', 'x', alias];
+    await get().expect(503);
+    await patch(saved.revision, {
+      ...settings,
+      instructions: 'changed',
+    }).expect(400);
+    expect(fs.readFileSync(file, 'utf8')).toBe(before);
+  }
 });
 
 it('rejects partial replacements, extra keys, missing and unregistered models and hidden workspaces', async () => {
@@ -179,6 +195,15 @@ it('rejects partial replacements, extra keys, missing and unregistered models an
     { ...defaults, mode: 'observe' },
     { ...enabled, modelServiceId: 'bad' },
     { ...enabled, executionModelServiceId: 'bad' },
+    {
+      ...enabled,
+      modelPools: [
+        {
+          ...modelPools[0],
+          members: [{ modelServiceId: 'bad', enabled: true }],
+        },
+      ],
+    },
   ]) {
     await patch(revision, settings).expect(400);
   }
