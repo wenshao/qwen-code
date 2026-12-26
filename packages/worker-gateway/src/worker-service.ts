@@ -151,7 +151,7 @@ export class WorkerService {
   readonly #syncedNodeShellCapability = new Map<string, boolean>();
   readonly #activeNodeCapabilitySync = new Map<
     string,
-    { readonly token: symbol; readonly promise: Promise<void> }
+    { token: symbol; readonly promise: Promise<void>; desired: boolean }
   >();
   readonly #dirtyNodeCapabilitySync = new Set<string>();
 
@@ -739,15 +739,6 @@ export class WorkerService {
     }
     const key = `${tenantId}\0${nodeId}`;
     const force = options?.force === true;
-    if (force) {
-      this.#syncedNodeShellCapability.delete(key);
-    }
-    const active = this.#activeNodeCapabilitySync.get(key);
-    if (active) {
-      this.#dirtyNodeCapabilitySync.add(key);
-      return active.promise;
-    }
-
     let initialDesired: boolean;
     try {
       const current = this.#store.findNodeById(tenantId, nodeId);
@@ -763,6 +754,15 @@ export class WorkerService {
       return Promise.resolve();
     }
 
+    const active = this.#activeNodeCapabilitySync.get(key);
+    if (active) {
+      if (force || active.desired !== initialDesired) {
+        active.desired = initialDesired;
+        this.#dirtyNodeCapabilitySync.add(key);
+      }
+      return active.promise;
+    }
+
     if (!force && this.#syncedNodeShellCapability.get(key) === initialDesired) {
       return Promise.resolve();
     }
@@ -772,7 +772,11 @@ export class WorkerService {
     const promise = Promise.resolve().then(() =>
       this.#runNodeShellCapabilitySync(key, tenantId, nodeId, updater, token),
     );
-    this.#activeNodeCapabilitySync.set(key, { token, promise });
+    this.#activeNodeCapabilitySync.set(key, {
+      token,
+      promise,
+      desired: initialDesired,
+    });
     return promise;
   }
 
@@ -796,6 +800,10 @@ export class WorkerService {
             break;
           }
           const desired = latest.capabilities.includes('fg-shell/1');
+          const activeEntry = this.#activeNodeCapabilitySync.get(key);
+          if (activeEntry) {
+            activeEntry.desired = desired;
+          }
           if (this.#syncedNodeShellCapability.get(key) === desired) {
             continue;
           }
@@ -830,7 +838,7 @@ export class WorkerService {
             allSynced = false;
           }
         }
-        if (allSynced && !this.#dirtyNodeCapabilitySync.has(key)) {
+        if (allSynced) {
           this.#syncedNodeShellCapability.set(key, desired);
         } else {
           this.#syncedNodeShellCapability.delete(key);
@@ -1153,11 +1161,10 @@ export class WorkerService {
       canonicalRoot,
     );
     if (existing) {
-      await this.#scheduleNodeShellCapabilitySync(
+      void this.#scheduleNodeShellCapabilitySync(
         params.tenantId,
         node.nodeId,
-        { force: true },
-      );
+      ).catch(() => {});
       return existing;
     }
 
@@ -1182,12 +1189,7 @@ export class WorkerService {
         ? params.idempotencyKey.trim()
         : `pw-reg-${workspaceId}`;
 
-    let registeredForegroundShellSupported: boolean | undefined;
     if (this.#javaClient) {
-      const latestNode =
-        this.#store.findNodeById(node.tenantId, node.nodeId) ?? node;
-      registeredForegroundShellSupported =
-        latestNode.capabilities.includes('fg-shell/1');
       await this.#javaClient.registerExternalStorage({
         tenantId: params.tenantId,
         providerId: this.#providerId,
@@ -1199,10 +1201,23 @@ export class WorkerService {
         isolationClass,
         privateOwnerActorId: params.actorId,
         ownerSelfRecovery: true,
-        foregroundShellSupported: registeredForegroundShellSupported,
         idempotencyKey: `${idempotencyKey}:storage`,
         requestId: newRequestId(),
       });
+
+      const latestNode =
+        this.#store.findNodeById(node.tenantId, node.nodeId) ?? node;
+      const shellSupportedAtRegister =
+        latestNode.capabilities.includes('fg-shell/1');
+      if (this.#javaClient.updateExternalStorageCapabilities) {
+        await this.#javaClient.updateExternalStorageCapabilities({
+          tenantId: params.tenantId,
+          providerId: this.#providerId,
+          tenantWorkspaceId: workspaceId,
+          foregroundShellSupported: shellSupportedAtRegister,
+          requestId: newRequestId(),
+        });
+      }
 
       await this.#javaClient.materializeExternalWorkspace({
         tenantId: params.tenantId,
@@ -1212,6 +1227,26 @@ export class WorkerService {
         idempotencyKey: `${idempotencyKey}:workspace`,
         requestId: newRequestId(),
       });
+
+      const postBindNode =
+        this.#store.findNodeById(params.tenantId, node.nodeId) ?? latestNode;
+      const postBindShellSupported =
+        postBindNode.capabilities.includes('fg-shell/1');
+      if (
+        this.#javaClient.updateExternalStorageCapabilities &&
+        postBindShellSupported !== shellSupportedAtRegister
+      ) {
+        await this.#javaClient.updateExternalStorageCapabilities({
+          tenantId: params.tenantId,
+          providerId: this.#providerId,
+          tenantWorkspaceId: workspaceId,
+          foregroundShellSupported: postBindShellSupported,
+          requestId: newRequestId(),
+        });
+      }
+      this.#syncedNodeShellCapability.delete(
+        `${params.tenantId}\0${node.nodeId}`,
+      );
     }
 
     const now = this.#now();
@@ -1234,27 +1269,6 @@ export class WorkerService {
       updatedAt: now,
     };
     this.#store.upsertWorkspace(record);
-
-    if (this.#javaClient?.updateExternalStorageCapabilities) {
-      const key = `${params.tenantId}\0${node.nodeId}`;
-      this.#syncedNodeShellCapability.delete(key);
-      const postBindNode = this.#store.findNodeById(
-        params.tenantId,
-        node.nodeId,
-      );
-      const postBindShellSupported =
-        postBindNode?.capabilities.includes('fg-shell/1');
-      if (
-        postBindShellSupported !== undefined &&
-        postBindShellSupported !== registeredForegroundShellSupported
-      ) {
-        await this.#scheduleNodeShellCapabilitySync(
-          params.tenantId,
-          node.nodeId,
-          { force: true },
-        );
-      }
-    }
     return record;
   }
 

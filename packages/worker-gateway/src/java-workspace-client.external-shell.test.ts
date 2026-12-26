@@ -163,7 +163,7 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
     expect(noShellAlias['foregroundShellSupported']).toBe(false);
   });
 
-  it('registers foregroundShellSupported=false for --no-shell nodes and omits it for fg-shell/1 nodes', async () => {
+  it('sets initial foregroundShellSupported via update-capabilities and keeps registration bodies stable', async () => {
     const javaServer = await startMockJavaWorkspaceServer(
       'X-Qwen-Operator-Token',
       'java-op-secret',
@@ -248,6 +248,8 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
     );
     expect([200, 201]).toContain(wsShell.status);
 
+    const wsNoShellWorkspaceId = String(wsNoShell.json['workspaceId']);
+    const wsShellWorkspaceId = String(wsShell.json['workspaceId']);
     const storageRegistrations = javaServer.requests.filter((r) =>
       r.path.includes('storage:register-external'),
     );
@@ -258,8 +260,24 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
     const secondAlias = (
       storageRegistrations[1]!.body as { alias: Record<string, unknown> }
     ).alias;
-    expect(firstAlias['foregroundShellSupported']).toBe(false);
+    expect('foregroundShellSupported' in firstAlias).toBe(false);
     expect('foregroundShellSupported' in secondAlias).toBe(false);
+    expect('foregroundShellSupported' in secondAlias).toBe(false);
+    const capabilityUpdates = javaServer.requests
+      .filter((r) => r.path.includes('storage:update-capabilities'))
+      .map((r) => r.body as Record<string, unknown>);
+    expect(capabilityUpdates).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          tenantWorkspaceId: wsNoShellWorkspaceId,
+          foregroundShellSupported: false,
+        }),
+        expect.objectContaining({
+          tenantWorkspaceId: wsShellWorkspaceId,
+          foregroundShellSupported: true,
+        }),
+      ]),
+    );
   });
 
   it('reconciles foregroundShellSupported in Java when a node reconnects toggling --no-shell and fails closed on EXTERNAL_SHELL /provision', async () => {
@@ -320,6 +338,9 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
     const workspaceId = String(created.json['workspaceId']);
     const physicalKey = String(created.json['physicalKey']);
     const virtualMountRoot = String(created.json['virtualMountRoot']);
+    const initialUpdateCount = javaServer.requests.filter((r) =>
+      r.path.includes('storage:update-capabilities'),
+    ).length;
 
     // 2. Disconnect and reconnect with --no-shell (capabilities: ['files/1']).
     await new Promise<void>((resolve) => {
@@ -338,8 +359,10 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
     const updatesAfterDisable = javaServer.requests.filter((r) =>
       r.path.includes('storage:update-capabilities'),
     );
-    expect(updatesAfterDisable).toHaveLength(1);
-    expect(updatesAfterDisable[0]!.body).toMatchObject({
+    expect(updatesAfterDisable).toHaveLength(initialUpdateCount + 1);
+    expect(
+      updatesAfterDisable[updatesAfterDisable.length - 1]!.body,
+    ).toMatchObject({
       providerId: 'worker-gateway',
       tenantWorkspaceId: workspaceId,
       foregroundShellSupported: false,
@@ -389,8 +412,10 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
     const updatesAfterReenable = javaServer.requests.filter((r) =>
       r.path.includes('storage:update-capabilities'),
     );
-    expect(updatesAfterReenable).toHaveLength(2);
-    expect(updatesAfterReenable[1]!.body).toMatchObject({
+    expect(updatesAfterReenable).toHaveLength(updatesAfterDisable.length + 1);
+    expect(
+      updatesAfterReenable[updatesAfterReenable.length - 1]!.body,
+    ).toMatchObject({
       providerId: 'worker-gateway',
       tenantWorkspaceId: workspaceId,
       foregroundShellSupported: true,
@@ -423,6 +448,7 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
       unblockFirst = resolve;
     });
     const updates: UpdateExternalStorageCapabilitiesInput[] = [];
+    let blockOnFirstSyncUpdate = false;
     const javaClient: JavaWorkspaceRegistrationClient = {
       registerExternalStorage: async () => ({}),
       materializeExternalWorkspace: async () => ({}),
@@ -431,7 +457,7 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
         inFlight += 1;
         maxInFlight = Math.max(maxInFlight, inFlight);
         try {
-          if (updates.length === 1) {
+          if (blockOnFirstSyncUpdate && updates.length === 1) {
             releaseFirst();
             await firstGate;
           }
@@ -473,6 +499,8 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
       displayName: 'Burst Repo',
       isolationClass: 'session',
     });
+    updates.length = 0;
+    blockOnFirstSyncUpdate = true;
 
     // Trigger initial slow sync, then send 15 burst heartbeats toggling capabilities, ending on --no-shell.
     service.recordHeartbeat(auth, {
@@ -501,9 +529,9 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
 
     await service.syncNodeShellCapabilities('tenant-1', enrolled.nodeId);
     expect(maxInFlight).toBe(1);
-    // Initial pass + 1 coalesced rerun (never 16 separate calls).
-    expect(updates).toHaveLength(2);
-    expect(updates[1]!.foregroundShellSupported).toBe(false);
+    // Final capability matches initial pass, so coalesced burst needs no redundant HTTP pass.
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.foregroundShellSupported).toBe(false);
   });
 
   it('handles store.close() during in-flight capability sync without unhandled promise rejections', async () => {
@@ -528,12 +556,15 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
     const gate = new Promise<void>((resolve) => {
       unblock = resolve;
     });
+    let holdGate = false;
     const javaClient: JavaWorkspaceRegistrationClient = {
       registerExternalStorage: async () => ({}),
       materializeExternalWorkspace: async () => ({}),
       updateExternalStorageCapabilities: async () => {
-        entered();
-        await gate;
+        if (holdGate) {
+          entered();
+          await gate;
+        }
         return { updated: true };
       },
     };
@@ -569,6 +600,7 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
       displayName: 'Shutdown Repo',
       isolationClass: 'session',
     });
+    holdGate = true;
 
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => {
@@ -598,7 +630,7 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
     }
   });
 
-  it('reconciles concurrent --no-shell reconnect during new bind and serializes re-bind with single-flight sync', async () => {
+  it('reconciles concurrent --no-shell reconnect during new bind and reconciles re-bind directly', async () => {
     const store = new SqliteGatewayStore(':memory:');
     cleanups.push(() => store.close());
     const relay = {
@@ -713,6 +745,7 @@ describe('worker-gateway foregroundShellSupported storage registration', () => {
     await new Promise((resolve) => setTimeout(resolve, 15));
     releaseSlowUpdate?.();
     const rebound = await rebindPromise;
+    await service.syncNodeShellCapabilities('tenant-1', enrolled.nodeId);
     expect(rebound.workspaceId).toBe(bound.workspaceId);
     expect(maxInFlightUpdates).toBe(1);
     expect(updates[updates.length - 1]!.foregroundShellSupported).toBe(true);

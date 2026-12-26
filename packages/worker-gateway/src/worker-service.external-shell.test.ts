@@ -1,0 +1,280 @@
+/**
+ * @license
+ * Copyright 2026 Qwen Team
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { afterEach, describe, expect, it } from 'vitest';
+import { sha256Hex } from './crypto-utils.js';
+import { GatewayError } from './errors.js';
+import type { JavaWorkspaceRegistrationClient } from './java-workspace-client.js';
+import type { RelayCoordinator } from './relay-coordinator.js';
+import { SqliteGatewayStore } from './store.js';
+import { WorkerService } from './worker-service.js';
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) {
+    await cleanup();
+  }
+});
+
+describe('WorkerService external shell sync and idempotent bind regressions', () => {
+  it('settles sync under continuous unchanged heartbeats and stops after bounded failures', async () => {
+    const store = new SqliteGatewayStore(':memory:');
+    cleanups.push(() => store.close());
+    const relay = {
+      send: async (
+        _tenantId: string,
+        _nodeId: string,
+        req: { body: string },
+      ) => ({
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          allowed: true,
+          canonicalRoot: String(JSON.parse(req.body)['path']),
+          markerId: 'm-live',
+        }),
+      }),
+    } as unknown as RelayCoordinator;
+
+    let updaterDelayMs = 0;
+    let failUpdates = false;
+    let updateCalls = 0;
+    const javaClient: JavaWorkspaceRegistrationClient = {
+      registerExternalStorage: async () => ({}),
+      materializeExternalWorkspace: async () => ({}),
+      updateExternalStorageCapabilities: async () => {
+        updateCalls += 1;
+        if (updaterDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, updaterDelayMs));
+        }
+        if (failUpdates) {
+          throw new Error('java storage lock contention');
+        }
+        return { updated: true };
+      },
+    };
+
+    const service = new WorkerService({
+      store,
+      relay,
+      hasActiveStream: () => true,
+      javaClient,
+      providerId: 'worker-gateway',
+    });
+    const token = service.createEnrollmentToken(
+      'tenant-1',
+      'actor-alice',
+      'Livelock Node',
+    );
+    const enrolled = service.enrollWithToken({
+      enrollmentToken: token.enrollmentToken,
+      platform: 'darwin',
+    });
+    const auth = service.authenticateBearerToken(enrolled.deviceToken)!;
+    service.recordHeartbeat(auth, {
+      connectionId: 'c0',
+      capabilities: ['files/1', 'fg-shell/1'],
+      allowedRoots: ['/Users/alice/projects'],
+    });
+
+    for (let i = 0; i < 3; i += 1) {
+      await service.registerWorkspace({
+        tenantId: 'tenant-1',
+        actorId: 'actor-alice',
+        nodeId: enrolled.nodeId,
+        path: `/Users/alice/projects/repo-${i}`,
+        displayName: `Repo ${i}`,
+        isolationClass: 'session',
+      });
+    }
+    await service.syncNodeShellCapabilities('tenant-1', enrolled.nodeId);
+
+    // Slow pass (~180ms over 3 workspaces) with unchanged heartbeats every 20ms.
+    updaterDelayMs = 60;
+    const hbTimer = setInterval(() => {
+      try {
+        service.recordHeartbeat(auth, {
+          connectionId: `hb-${Date.now()}`,
+          capabilities: ['files/1', 'fg-shell/1'],
+          allowedRoots: ['/Users/alice/projects'],
+        });
+      } catch {
+        // ignore after test cleanup
+      }
+    }, 20);
+    try {
+      const before = updateCalls;
+      await Promise.race([
+        service.syncNodeShellCapabilities('tenant-1', enrolled.nodeId),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('sync livelock timeout')), 2000),
+        ),
+      ]);
+      await new Promise((r) => setTimeout(r, 120));
+      const settledCount = updateCalls;
+      expect(settledCount - before).toBeLessThanOrEqual(6);
+      await new Promise((r) => setTimeout(r, 150));
+      expect(updateCalls).toBe(settledCount);
+
+      // Java failing updates: unchanged heartbeats must not keep loop spinning.
+      failUpdates = true;
+      service.recordHeartbeat(auth, {
+        connectionId: 'hb-force',
+        capabilities: ['files/1'],
+        allowedRoots: ['/Users/alice/projects'],
+      });
+      // Restore fg-shell/1 via heartbeat path without force flag by clearing synced via disconnect/reconnect heartbeat toggle:
+      service.recordHeartbeat(auth, {
+        connectionId: 'hb-fail',
+        capabilities: ['files/1', 'fg-shell/1'],
+        allowedRoots: ['/Users/alice/projects'],
+      });
+      await new Promise((r) => setTimeout(r, 400));
+      const failSettled = updateCalls;
+      await new Promise((r) => setTimeout(r, 200));
+      expect(updateCalls - failSettled).toBeLessThanOrEqual(3);
+    } finally {
+      clearInterval(hbTimer);
+    }
+  });
+
+  it('retries partial Java registration after node shell toggle without idempotency digest conflict', async () => {
+    const store = new SqliteGatewayStore(':memory:');
+    cleanups.push(() => store.close());
+    const relay = {
+      send: async () => ({
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          allowed: true,
+          canonicalRoot: '/Users/alice/projects/repo',
+          markerId: 'm-digest',
+        }),
+      }),
+    } as unknown as RelayCoordinator;
+
+    const receipts = new Map<string, string>();
+    const registerBodies: Record<string, unknown>[] = [];
+    const capUpdates: Array<{
+      tenantWorkspaceId: string;
+      foregroundShellSupported: boolean;
+    }> = [];
+    let materializeCalls = 0;
+    const digestOf = (input: Record<string, unknown>) => {
+      const copy = { ...input };
+      delete copy['requestId'];
+      return sha256Hex(JSON.stringify(copy));
+    };
+    const javaClient: JavaWorkspaceRegistrationClient = {
+      registerExternalStorage: async (input) => {
+        const raw = input as unknown as Record<string, unknown>;
+        registerBodies.push(JSON.parse(JSON.stringify(raw)));
+        const key = input.idempotencyKey ?? '';
+        const digest = digestOf(raw);
+        const existing = receipts.get(key);
+        if (existing !== undefined) {
+          if (existing !== digest) {
+            throw new GatewayError(
+              409,
+              'idempotency_conflict',
+              'idempotency key reused with different request digest',
+            );
+          }
+          return { replayed: true };
+        }
+        receipts.set(key, digest);
+        return {};
+      },
+      materializeExternalWorkspace: async () => {
+        materializeCalls += 1;
+        if (materializeCalls === 1) {
+          throw new Error('simulated Java materialize timeout');
+        }
+        return {};
+      },
+      updateExternalStorageCapabilities: async (input) => {
+        capUpdates.push({
+          tenantWorkspaceId: input.tenantWorkspaceId,
+          foregroundShellSupported: input.foregroundShellSupported,
+        });
+        return { updated: true };
+      },
+    };
+
+    const service = new WorkerService({
+      store,
+      relay,
+      hasActiveStream: () => true,
+      javaClient,
+      providerId: 'worker-gateway',
+    });
+    const token = service.createEnrollmentToken(
+      'tenant-1',
+      'actor-alice',
+      'Retry Node',
+    );
+    const enrolled = service.enrollWithToken({
+      enrollmentToken: token.enrollmentToken,
+      platform: 'darwin',
+    });
+    const auth = service.authenticateBearerToken(enrolled.deviceToken)!;
+    service.recordHeartbeat(auth, {
+      connectionId: 'c-shell-off',
+      capabilities: ['files/1'],
+      allowedRoots: ['/Users/alice/projects'],
+    });
+
+    await expect(
+      service.registerWorkspace({
+        tenantId: 'tenant-1',
+        actorId: 'actor-alice',
+        nodeId: enrolled.nodeId,
+        path: '/Users/alice/projects/repo',
+        displayName: 'Retry Repo',
+        isolationClass: 'session',
+      }),
+    ).rejects.toThrow('simulated Java materialize timeout');
+    expect(
+      store.findWorkspaceByCanonicalRoot(
+        'tenant-1',
+        'actor-alice',
+        enrolled.nodeId,
+        '/Users/alice/projects/repo',
+      ),
+    ).toBeNull();
+    expect(receipts.size).toBe(1);
+
+    // Node reconnects with fg-shell/1 restored before user retries bind.
+    service.recordHeartbeat(auth, {
+      connectionId: 'c-shell-on',
+      capabilities: ['files/1', 'fg-shell/1'],
+      allowedRoots: ['/Users/alice/projects'],
+    });
+    const bound = await service.registerWorkspace({
+      tenantId: 'tenant-1',
+      actorId: 'actor-alice',
+      nodeId: enrolled.nodeId,
+      path: '/Users/alice/projects/repo',
+      displayName: 'Retry Repo',
+      isolationClass: 'session',
+    });
+    expect(bound.workspaceId).toBeTruthy();
+    expect(registerBodies).toHaveLength(2);
+    const stripRequestId = (body: Record<string, unknown>) => {
+      const { requestId: _ignored, ...rest } = body;
+      return rest;
+    };
+    expect(stripRequestId(registerBodies[0]!)).toEqual(
+      stripRequestId(registerBodies[1]!),
+    );
+    expect('foregroundShellSupported' in registerBodies[0]!).toBe(false);
+    const lastCapForWs = [...capUpdates]
+      .reverse()
+      .find((u) => u.tenantWorkspaceId === bound.workspaceId);
+    expect(lastCapForWs?.foregroundShellSupported).toBe(true);
+  });
+});
