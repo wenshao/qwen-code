@@ -25,7 +25,7 @@
 - **启用条件与同源边界**：
   - 统一 Web Shell（`App.tsx` 经 `AppPersonalWorkerBridge.tsx`）：仅在存在 `managedAgentProvider` 且页面具备 `<meta name="qwen-managed-app" content="true">`（`hasManagedAppMarker()`）时启用。请求严格绑定到托管本机页面源（`window.location.origin`）及对应本机令牌，切换至远端 fan-out 守护进程工作区时绝不把管理请求或令牌发往远端主机。
   - 独立托管模式（`ManagedStandaloneApp.tsx` -> `ManagedAgentWebShell.tsx`）：在 `/managed/boot` 返回 `localOpsAvailable === true` 时启用，复用 `localOpsRequest`。
-  - 外层禁用态 Provider（`enabled={false}`）不会屏蔽内层启用态 Provider；`request` 通过 ref 稳定引用防止未 memo 回调触发死循环；`scopeKey` 或 `enabled` 变更时会重置缓存的节点/工作区状态并中止在途请求。Catalog 上下文暴露 `scopeKey`，消费者据此清理挂起的绑定对话框并重置 `executionTarget`，防止在身份 A 下选中的节点被提交到身份 B 的请求器；`ManagedAgentWebShell` 另以 WeakMap 为 `personalWorkerRequester` 生成稳定身份标识并入 `scopeKey`，使宿主更换请求器时也能重新拉取目录。
+  - 外层禁用态 Provider（`enabled={false}`）不会屏蔽内层启用态 Provider；`request` 通过 ref 稳定引用防止未 memo 回调触发死循环；`scopeKey` 或 `enabled` 变更时会重置缓存的节点/工作区状态并中止在途请求。Catalog 上下文暴露 `scopeKey`，消费者据此清理挂起的绑定对话框并重置 `executionTarget`，防止在身份 A 下选中的节点被提交到身份 B 的请求器；Catalog 的 `requestRef` 始终委托给最新 `request` prop，未 memo 的回调不会引起 scope 抖动或循环重载。
   - 未包裹启用态 Provider 时，`usePersonalWorkerCatalog()` 返回零网络请求的默认上下文。
 - **元数据解析（`personal-worker-workspace-meta.ts`）**：
   - 将 `/v1/personal-workers/workspaces`（`PersonalWorkspaceRecord`）与 `/v1/personal-workers/nodes?includeRevoked=true`（`WorkerGatewayNode`）关联，解析 `nodeId`、`nodeDisplayName`、`nodeState`（`ONLINE | DRAINING | OFFLINE | REVOKED`）与 `canonicalRoot`。纳入已吊销节点使这些节点上的工作区仍显示节点名称、本地化「已吊销」标签与红色状态圆点，而不是原始 nodeId 配健康蓝点；已吊销节点在目标选择器中仍禁用不可选。仅当请求源自页面所在 daemon（`isPageOriginDaemon`）时才用 `notifyWorkspaceBound` 更新 App 级 catalog，避免聚焦的扇出主机污染本机目录。
@@ -47,7 +47,7 @@
   - 点击 **在 \<节点\> 上绑定目录** 后无缝移交至既有的 `WorkerWorkspaceBindDialog`，移交期间保持输入区 `dialogOpen` 防止焦点被背景抢走，并在创建视图失活时自动清理残留的绑定节点状态。
   - 若所有已配对节点均离线/排空，展示明确提示、禁用继续按钮，并提供「刷新节点」操作。
   - 节点查询临时失败或首次失败（`catalog.error`）时，即使 `nodes` 为空或 `supported` 仍为 `null` 也会渲染 `WorkspaceExecutionTargetSection`，展示非阻塞状态提示与内联「刷新/重试」按钮，本机工作区仍可正常提交创建且保留当前 `executionTarget`。弹窗打开边沿的自动 `refresh()` 不再因先前 `supported === false` 被永久跳过，避免一次瞬时 404 永久关闭自动刷新。
-  - 移交生命周期与焦点：`WorkerWorkspaceBindDialog` 在关闭、切换节点或卸载时中止在途 `createWorkspace` 请求，中止后不再触发迟到的 `onWorkspaceCreated` 回调。App 级 `AppPersonalWorkerBindDialog` 在 `lockedWorkspaceCwd` 变为 true 时清空 `pendingBindWorkerNode`，避免程序化关闭后对话框死灰复燃。由 `WorkspaceBindingCreator` 打开子绑定对话框时，通过 `returnFocusRef` 在子对话框关闭后将键盘焦点还给「新建工作区」触发按钮。
+  - 移交生命周期与焦点：`WorkerWorkspaceBindDialog` 在关闭、切换节点或卸载时中止在途 `createWorkspace` 请求，中止后不再触发迟到的 `onWorkspaceCreated` 回调。App 级 `AppPersonalWorkerBindDialog` 在 `lockedWorkspaceCwd` 变为 true 时清空 `pendingBindWorkerNode`，避免程序化关闭后对话框死灰复燃。由 `WorkspaceBindingCreator` 打开子绑定对话框时，通过 `returnFocusRef` 在子对话框关闭后将键盘焦点还给可用控件（若首选触发按钮正处于刷新禁用态，则回退到邻近的可用按钮，绝不在禁用按钮上空 focus 后把焦点留在 `body`）。
   - 宿主 `Source` 与执行目标互斥：在 `AddWorkspaceDialog` 中，当 `Source` 位置选择器选中远程计算机源（`location.remote`）时隐藏「本机 vs 远程 Worker」目标选择器，并在每次 `selectedLocation` 变化时将 `executionTarget` 重置为 `local`，杜绝显示「This machine」却提交到远程计算机的误标。
 
 ### 3. 本地与远程 Worker 身份标识

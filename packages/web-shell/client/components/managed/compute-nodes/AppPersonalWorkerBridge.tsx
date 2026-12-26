@@ -102,9 +102,10 @@ export function useAppPersonalWorkerBridge({
   const [pendingBindWorkerNode, setPendingBindWorkerNode] =
     useState<WorkerGatewayNode | null>(null);
 
+  const clientAvailable = Boolean(catalog.client);
   useEffect(() => {
     setPendingBindWorkerNode(null);
-  }, [catalog.scopeKey]);
+  }, [catalog.scopeKey, clientAvailable]);
 
   const workerCopy = getWorkerWorkspaceMessages(selectedLanguage);
   const hasAnyPersonalWorkerContext =
@@ -256,6 +257,22 @@ export function AppPersonalWorkerBindDialog({
     if (lockedWorkspaceCwd) closeBindDialog();
   }, [lockedWorkspaceCwd, closeBindDialog]);
 
+  const returnFocusRef = useMemo(
+    () => ({
+      get current(): HTMLElement | null {
+        if (typeof document === 'undefined') return null;
+        const candidates = document.querySelectorAll<HTMLElement>(
+          'button[aria-label="Add workspace"], button[title="Add workspace"]',
+        );
+        for (const el of candidates) {
+          if (el.isConnected) return el;
+        }
+        return null;
+      },
+    }),
+    [],
+  );
+
   if (
     lockedWorkspaceCwd ||
     !bridge.pendingBindWorkerNode ||
@@ -270,6 +287,7 @@ export function AppPersonalWorkerBindDialog({
       }}
       node={bridge.pendingBindWorkerNode}
       client={bridge.catalog.client}
+      returnFocusRef={returnFocusRef}
       onWorkspaceCreated={(boundWorkspace) => {
         bridge.catalog.notifyWorkspaceBound(boundWorkspace);
         bridge.closeBindDialog();

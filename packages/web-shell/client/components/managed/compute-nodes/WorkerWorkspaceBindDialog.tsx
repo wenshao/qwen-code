@@ -192,6 +192,11 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
     createAbortRef.current?.abort();
     const controller = new AbortController();
     createAbortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 30_000);
     try {
       const workspace = await client.createWorkspace(
         {
@@ -211,15 +216,24 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
         setCreatedWorkspace(workspace);
       }
     } catch (failure) {
-      if (controller.signal.aborted) return;
-      if (
-        currentNodeIdRef.current === requestNodeId &&
-        currentPathRef.current === inputPathAtSubmit
-      ) {
-        setError(formatWorkerGatewayError(failure, copy));
+      if (timedOut) {
+        setError(
+          formatWorkerGatewayError(
+            new Error('Workspace binding request timed out after 30s.'),
+            copy,
+          ),
+        );
+      } else if (!controller.signal.aborted) {
+        if (
+          currentNodeIdRef.current === requestNodeId &&
+          currentPathRef.current === inputPathAtSubmit
+        ) {
+          setError(formatWorkerGatewayError(failure, copy));
+        }
       }
     } finally {
-      if (!controller.signal.aborted) {
+      window.clearTimeout(timeoutId);
+      if (!controller.signal.aborted || timedOut) {
         setCreateBusy(false);
         if (createAbortRef.current === controller) {
           createAbortRef.current = null;
@@ -243,7 +257,11 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
         : 'local_policy_denied');
 
   const handleOpenChange = (next: boolean) => {
-    if (!next && createBusy) return;
+    if (!next) {
+      createAbortRef.current?.abort();
+      createAbortRef.current = null;
+      setCreateBusy(false);
+    }
     onOpenChange(next);
   };
 
@@ -254,10 +272,32 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
         data-testid="worker-workspace-bind-dialog"
         className="sm:max-w-lg"
         onCloseAutoFocus={(event) => {
-          const target = returnFocusRef?.current;
-          if (target && target.isConnected) {
+          if (!returnFocusRef) return;
+          const usable = (
+            el: HTMLElement | null | undefined,
+          ): el is HTMLElement =>
+            Boolean(
+              el &&
+                el.isConnected &&
+                !el.hasAttribute('disabled') &&
+                el.getAttribute('aria-disabled') !== 'true',
+            );
+          const preferred = returnFocusRef.current;
+          let chosen: HTMLElement | null = usable(preferred) ? preferred : null;
+          if (!chosen && preferred) {
+            chosen =
+              preferred.parentElement?.querySelector<HTMLElement>(
+                'button:not([disabled]):not([aria-disabled="true"])',
+              ) ?? null;
+          }
+          if (!chosen) {
+            chosen = document.querySelector<HTMLElement>(
+              'button[aria-label="Add workspace"]:not([disabled]), button[title="Add workspace"]:not([disabled])',
+            );
+          }
+          if (chosen) {
             event.preventDefault();
-            target.focus();
+            chosen.focus();
           }
         }}
       >
@@ -413,8 +453,7 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
             <Button
               type="button"
               variant="outline"
-              disabled={createBusy}
-              onClick={() => onOpenChange(false)}
+              onClick={() => handleOpenChange(false)}
             >
               {copy.close}
             </Button>

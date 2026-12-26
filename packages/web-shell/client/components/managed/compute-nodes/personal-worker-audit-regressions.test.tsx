@@ -488,11 +488,120 @@ describe('Personal Worker UX audit regressions', () => {
       await new Promise((r) => setTimeout(r, 80));
     });
     await flushMicrotasks();
-    expect(document.activeElement).toBe(trigger);
+    await vi.waitFor(() => expect(document.activeElement).toBe(trigger), {
+      timeout: 2000,
+      interval: 25,
+    });
 
     expect(isPageOriginDaemon('https://fanout-remote.example:4170')).toBe(
       false,
     );
     expect(isPageOriginDaemon(window.location.origin)).toBe(true);
+  });
+
+  it('allows closing and aborting an in-flight create via enabled Cancel button', async () => {
+    const node = makeWorkerNode();
+    let capturedSignal: AbortSignal | undefined;
+    const createWorkspace = vi.fn(
+      (_body: unknown, signal?: AbortSignal) =>
+        new Promise<PersonalWorkspaceRecord>(() => {
+          capturedSignal = signal;
+        }),
+    );
+    const client = { createWorkspace } as unknown as WorkerGatewayClient;
+    const onOpenChange = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <WorkerWorkspaceBindDialog
+              open
+              onOpenChange={onOpenChange}
+              node={node}
+              client={client}
+            />
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    const dialog = document.querySelector(
+      '[data-testid="worker-workspace-bind-dialog"]',
+    )!;
+    const form = dialog.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true }),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    const footerButtons = Array.from(
+      dialog.querySelectorAll('button[type="button"]'),
+    ) as HTMLButtonElement[];
+    const footerCancel = footerButtons[footerButtons.length - 1]!;
+    expect(footerCancel.disabled).toBe(false);
+    await act(async () => {
+      footerCancel.click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(capturedSignal?.aborted).toBe(true);
+  });
+
+  it('falls back to an enabled sibling control when preferred returnFocus target is disabled at close', async () => {
+    const wrap = document.createElement('div');
+    const preferred = document.createElement('button');
+    preferred.textContent = 'Preferred disabled trigger';
+    const sibling = document.createElement('button');
+    sibling.textContent = 'Enabled sibling';
+    wrap.appendChild(preferred);
+    wrap.appendChild(sibling);
+    document.body.appendChild(wrap);
+    const node = makeWorkerNode();
+    const client = {
+      createWorkspace: vi.fn(),
+    } as unknown as WorkerGatewayClient;
+    const returnFocusRef = { current: preferred as HTMLElement };
+
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <WorkerWorkspaceBindDialog
+              open
+              onOpenChange={() => {}}
+              node={node}
+              client={client}
+              returnFocusRef={returnFocusRef}
+            />
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    preferred.disabled = true;
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <WorkerWorkspaceBindDialog
+              open={false}
+              onOpenChange={() => {}}
+              node={node}
+              client={client}
+              returnFocusRef={returnFocusRef}
+            />
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    await flushMicrotasks();
+    await vi.waitFor(() => expect(document.activeElement).toBe(sibling), {
+      timeout: 2000,
+      interval: 25,
+    });
+    expect(document.activeElement).not.toBe(document.body);
   });
 });
