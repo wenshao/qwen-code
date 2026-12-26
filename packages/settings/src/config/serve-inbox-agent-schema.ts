@@ -80,7 +80,7 @@ const id = z
   .min(1)
   .refine((s) => s.trim().length > 0 && !/\p{Cc}/u.test(s));
 export const inboxAgentModelPoolMemberSchema = z.strictObject({
-  modelServiceId: id,
+  modelServiceId: id.refine((value) => !isInboxHttpModelId(value)),
   reasoningEffort: inboxAgentReasoningEffortSchema.optional(),
   enabled: z.boolean(),
 });

@@ -71,8 +71,10 @@ function createValidators() {
     minAgreementRate: (v): v is number =>
       typeof v === 'number' && Number.isFinite(v) && v >= 0.5 && v <= 1,
   });
+  const sessionModelId = (v: unknown): v is string =>
+    id(v) && !v.trim().startsWith('inbox-http:');
   const modelPoolMember = object({
-    modelServiceId: id,
+    modelServiceId: sessionModelId,
     reasoningEffort: optional(reasoningEffort),
     enabled: flag,
   });
@@ -104,7 +106,7 @@ function createValidators() {
   const settings = object({
     mode,
     modelServiceId: optional(id),
-    executionModelServiceId: optional(id),
+    executionModelServiceId: optional(sessionModelId),
     modelPools: optional(modelPools),
     workspaceIds: ids,
     instructions: text,
@@ -145,15 +147,11 @@ function createValidators() {
   const isView = (v: unknown): v is Value<typeof viewCheck> => {
     if (!viewCheck(v)) return false;
     const allowed = new Set(v.modelServiceIds);
-    const { modelServiceId, executionModelServiceId, modelPools } = v.settings;
+    const { modelServiceId, executionModelServiceId } = v.settings;
     return (
       (modelServiceId === undefined || allowed.has(modelServiceId)) &&
       (executionModelServiceId === undefined ||
-        allowed.has(executionModelServiceId)) &&
-      (!modelPools ||
-        modelPools.every((pool) =>
-          pool.members.every((member) => allowed.has(member.modelServiceId)),
-        ))
+        allowed.has(executionModelServiceId))
     );
   };
   const view = parse(isView);

@@ -10,7 +10,7 @@ The settings contract accepts optional `modelPools`, but Web Shell only edits th
 
 Reuse the revision-bound draft, preview and save paths. Offer `maintenance` and `development` while preserving existing custom purposes. Cost labels are `flash` and `high`. Removing the last pool omits the field; never initialize it on legacy saves.
 
-Require unique pool IDs, nonblank IDs and names without control characters, and at least one enabled member per pool. Only offer `view.modelServiceIds`; even disabled members must be authorized. Move entire rows to preserve order, enabled state and effort. Reject duplicate model/effort pairs within a pool. Default omits `reasoningEffort`; `low`, `medium`, `high`, `xhigh` and `max` are requests, not verified model capabilities. Block invalid previews and saves rather than replacing stale IDs.
+Require unique pool IDs, nonblank IDs, names and purposes without control characters, valid `flash`/`high` cost tiers, and at least one enabled member per pool. Only offer non-`inbox-http:` session models from `view.modelServiceIds`; even disabled members must be authorized. Move entire rows to preserve order, enabled state and effort. Reject duplicate model/effort pairs within a pool. Default omits `reasoningEffort`; `low`, `medium`, `high`, `xhigh` and `max` are requests, not verified model capabilities. Block invalid previews and saves rather than replacing stale IDs.
 
 ## Acceptance
 

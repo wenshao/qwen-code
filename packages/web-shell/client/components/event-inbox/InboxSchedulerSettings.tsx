@@ -230,7 +230,7 @@ function Editor({
         [id, name, purpose].every((s) => s.trim() && !/\p{Cc}/u.test(s)) &&
         (costTier === 'flash' || costTier === 'high') &&
         members.some((m) => m.enabled) &&
-        members.every((m) => view.modelServiceIds.includes(m.modelServiceId)) &&
+        members.every((m) => sessionModels.includes(m.modelServiceId)) &&
         new Set(
           members.map((m) =>
             JSON.stringify([m.modelServiceId, m.reasoningEffort]),
@@ -374,7 +374,7 @@ function Editor({
                         {select(
                           'memberModel',
                           member.modelServiceId,
-                          ['', ...view.modelServiceIds],
+                          ['', ...sessionModels],
                           (modelServiceId) =>
                             update({ ...member, modelServiceId }),
                           (v) => v || label('choose'),
@@ -445,7 +445,7 @@ function Editor({
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={!view.modelServiceIds.length}
+                    disabled={!sessionModels.length}
                     onClick={() =>
                       change({
                         members: [
@@ -475,7 +475,7 @@ function Editor({
             type="button"
             size="sm"
             variant="outline"
-            disabled={!view.modelServiceIds.length}
+            disabled={!sessionModels.length}
             onClick={() =>
               edit({
                 modelPools: [
@@ -493,7 +493,7 @@ function Editor({
           >
             {label('addPool')}
           </Button>
-          {!view.modelServiceIds.length && <p>{label('noModels')}</p>}
+          {!sessionModels.length && <p>{label('noModels')}</p>}
         </div>
       </details>
       {multi('workspaceIds', view.workspaceIds, workspaceIds, (workspaceIds) =>

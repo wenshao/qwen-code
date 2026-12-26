@@ -162,6 +162,17 @@ it('accepts multiline knowledge text and rejects malformed model pool fields', (
       modelPools: [{ ...pool, extra: true }],
     }).success,
   ).toBe(false);
+  expect(
+    inboxAgentSettingsSchema.safeParse({
+      ...valid,
+      modelPools: [
+        {
+          ...pool,
+          members: [{ modelServiceId: 'inbox-http:demo', enabled: true }],
+        },
+      ],
+    }).success,
+  ).toBe(false);
   const withoutMembers: Record<string, unknown> = { ...pool };
   delete withoutMembers['members'];
   expect(

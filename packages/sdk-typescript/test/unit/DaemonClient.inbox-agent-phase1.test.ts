@@ -152,13 +152,13 @@ const routes: Array<{
       { modelServiceId: undefined },
       { modelServiceId: 'M' },
       { executionModelServiceId: 'm ' },
+      { executionModelServiceId: 'inbox-http:demo' },
       { modelPools: [] },
       { modelPools: [modelPools[0], modelPools[0]] },
       ...[
         { modelServiceId: 'm' },
         { modelServiceId: 'm', enabled: 'false' },
-        { modelServiceId: 'M', enabled: true },
-        { modelServiceId: 'm2 ', enabled: false },
+        { modelServiceId: 'inbox-http:demo', enabled: true },
         { modelServiceId: 'm', reasoningEffort: 'medium', enabled: false },
       ].map((member) => ({
         modelPools: [
@@ -502,4 +502,31 @@ it('preserves public TypeScript signatures for all inbox methods on DaemonClient
       signal?: AbortSignal,
     ) => Promise<Sdk.DaemonInboxAutopilotResult>
   >();
+});
+
+it('accepts GET settings views with temporarily unavailable pool members for UI repair', async () => {
+  const staleView = {
+    ...view,
+    settings: {
+      ...settings,
+      modelPools: [
+        {
+          ...modelPools[0],
+          members: [{ modelServiceId: 'removed-model', enabled: true }],
+        },
+      ],
+    },
+  };
+  const fetch = vi
+    .fn<
+      Parameters<typeof globalThis.fetch>,
+      ReturnType<typeof globalThis.fetch>
+    >()
+    .mockResolvedValueOnce(Response.json(staleView));
+  const client = new DaemonClient({ baseUrl, fetch });
+  try {
+    await expect(client.getInboxAgentSettings()).resolves.toEqual(staleView);
+  } finally {
+    client.dispose();
+  }
 });

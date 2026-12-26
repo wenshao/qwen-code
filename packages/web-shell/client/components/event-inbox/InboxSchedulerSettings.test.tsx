@@ -110,6 +110,14 @@ describe('InboxSchedulerSettings', () => {
       'Inherit',
       'model1',
     ]);
+    fireEvent.click(screen.getByText(/Model pools/));
+    click('Add pool');
+    const member = within(screen.getByLabelText('Member model'));
+    expect(member.getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'Not selected',
+      'model1',
+    ]);
+    click('Remove pool');
     click('Save settings');
     expect(onSave).toHaveBeenCalledWith({
       ...view.settings,
@@ -157,6 +165,8 @@ describe('InboxSchedulerSettings', () => {
       expect(hint).not.toContain('الاسترجاع المحلي');
       expect(hint).not.toMatch(/https?:\/\//i);
     }
+  });
+
   it('keeps decision grants separate and sends ordered, independent efforts to preview and save', () => {
     const { onSave, onPreview } = setup();
     click('Save settings');

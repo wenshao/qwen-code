@@ -149,7 +149,7 @@ it('preserves legacy JSONC and publishes only one of two competing edits', async
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
 });
 
-it('preserves pair order and checks even disabled pool-only IDs on read and write', async () => {
+it('preserves pair order, keeps stale pool members readable for repair, and rejects unauthorized writes', async () => {
   const { service, patch, get, scope } = fixture();
   scope.modelServiceIds.push('pool-only', 'm');
   const { revision } = service.current();
@@ -173,8 +173,10 @@ it('preserves pair order and checks even disabled pool-only IDs on read and writ
   const before = fs.readFileSync(file, 'utf8');
   for (const alias of ['Pool-only', 'pool-only ']) {
     scope.modelServiceIds = ['m', 'x', alias];
-    await get().expect(503);
-    await patch(saved.revision, {
+    const read = (await get().expect(200)).body;
+    expect(read.settings).toEqual(settings);
+    expect(read.modelServiceIds).toEqual(['m', 'x', alias]);
+    await patch(read.revision, {
       ...settings,
       instructions: 'changed',
     }).expect(400);
@@ -201,6 +203,15 @@ it('rejects partial replacements, extra keys, missing and unregistered models an
         {
           ...modelPools[0],
           members: [{ modelServiceId: 'bad', enabled: true }],
+        },
+      ],
+    },
+    {
+      ...enabled,
+      modelPools: [
+        {
+          ...modelPools[0],
+          members: [{ modelServiceId: 'inbox-http:demo', enabled: true }],
         },
       ],
     },
