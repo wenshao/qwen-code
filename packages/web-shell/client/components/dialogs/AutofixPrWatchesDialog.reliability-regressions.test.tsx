@@ -561,7 +561,7 @@ describe('AutofixPrWatchesDialog reliability regressions', () => {
     ).toBeNull();
   });
 
-  it('keeps unresolved-host verify tasks off another host card using the full pre-filter card set', async () => {
+  it('keeps unresolved-host verify tasks off another host card when the search needle hides the other host', async () => {
     const publicWatch = makeWatch({ session: 'sess-public' });
     const corpWatch = makeWatch({
       host: 'ghe.corp',

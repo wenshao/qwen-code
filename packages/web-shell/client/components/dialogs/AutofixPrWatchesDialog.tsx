@@ -998,6 +998,17 @@ export function AutofixPrWatchesDialog({
     },
     [lists, operable, sharedWatches, watchStateReadyFor],
   );
+  const blockedBatchWatches = useMemo(() => {
+    const watches = new Set<Row['watch']>();
+    const prKeys = new Set<string>();
+    for (const row of rows) {
+      if (!row.ownerUnknown && !row.ownerPending) continue;
+      watches.add(row.watch);
+      const key = watchPrUrlKey(row.watch);
+      if (key) prKeys.add(canonicalKey(key));
+    }
+    return { watches, prKeys };
+  }, [rows]);
   const batchTargets = useMemo(
     () =>
       selectBatchWatchTargets(classifiedFleet).filter((item) => {
@@ -1005,9 +1016,22 @@ export function AutofixPrWatchesDialog({
         // index and the visible row need not pick the same independent clone.
         if ((cloneCounts.get(canonicalKey(item.prKey)) ?? 0) > 1) return false;
         if (locallyStartedPrKeys.has(canonicalKey(item.prKey))) return false;
+        if (
+          item.watchEntry &&
+          (blockedBatchWatches.watches.has(item.watchEntry.watch) ||
+            blockedBatchWatches.prKeys.has(canonicalKey(item.prKey)))
+        ) {
+          return false;
+        }
         return hasReadableWatchState(item);
       }),
-    [classifiedFleet, cloneCounts, hasReadableWatchState, locallyStartedPrKeys],
+    [
+      blockedBatchWatches,
+      classifiedFleet,
+      cloneCounts,
+      hasReadableWatchState,
+      locallyStartedPrKeys,
+    ],
   );
 
   useEffect(() => {

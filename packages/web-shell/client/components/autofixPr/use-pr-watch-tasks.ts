@@ -45,12 +45,15 @@ function cloneSharesTaskKey(
 ): boolean {
   if (keys.size === 0) return false;
   if (keys.has(workspaceKey)) return true;
-  if (!cloneRoot) return false;
   for (const id of workspaceIds) {
     const candidateKey = autofixPrWatchesKey(id);
     if (!keys.has(candidateKey)) continue;
-    const candidateList = lists.get(candidateKey);
-    if (candidateList === undefined || candidateList.root === cloneRoot) {
+    const candidateRoot = lists.get(candidateKey)?.root;
+    if (
+      cloneRoot === undefined ||
+      candidateRoot === undefined ||
+      candidateRoot === cloneRoot
+    ) {
       return true;
     }
   }
@@ -62,16 +65,6 @@ export function usePrWatchTasks(
   workspaceIds: ReadonlyArray<string | undefined>,
   lists: ReadonlyMap<string, DaemonAutofixPrWatchList>,
 ): PrWatchTasksState {
-  const [state, setState] = useState<{
-    actions: TaskActions;
-    workspaceIdsKey: string;
-    slots: ReadonlyMap<string, TaskSlot>;
-  }>(() => ({
-    actions,
-    workspaceIdsKey: '',
-    slots: new Map(),
-  }));
-  const [reloadTick, setReloadTick] = useState(0);
   const workspaceIdsKey = useMemo(
     () => JSON.stringify(workspaceIds.map(autofixPrWatchesKey)),
     [workspaceIds],
@@ -80,6 +73,25 @@ export function usePrWatchTasks(
     () => JSON.parse(workspaceIdsKey) as string[],
     [workspaceIdsKey],
   );
+  const workspaceEpochRef = useRef(0);
+  const lastWorkspaceKeyRef = useRef(workspaceIdsKey);
+  if (lastWorkspaceKeyRef.current !== workspaceIdsKey) {
+    lastWorkspaceKeyRef.current = workspaceIdsKey;
+    workspaceEpochRef.current += 1;
+  }
+  const workspaceEpoch = workspaceEpochRef.current;
+  const [state, setState] = useState<{
+    actions: TaskActions;
+    workspaceIdsKey: string;
+    workspaceEpoch: number;
+    slots: ReadonlyMap<string, TaskSlot>;
+  }>(() => ({
+    actions,
+    workspaceIdsKey,
+    workspaceEpoch,
+    slots: new Map(),
+  }));
+  const [reloadTick, setReloadTick] = useState(0);
   const inFlightRef = useRef(new Map<string, InFlightTaskRead>());
   const mountedRef = useRef(true);
   const lastReloadTickRef = useRef(reloadTick);
@@ -120,7 +132,9 @@ export function usePrWatchTasks(
       if (inFlight.get(key) !== entry) return;
       setState((prev) => {
         const sameContext =
-          prev.actions === actions && prev.workspaceIdsKey === workspaceIdsKey;
+          prev.actions === actions &&
+          prev.workspaceIdsKey === workspaceIdsKey &&
+          prev.workspaceEpoch === workspaceEpoch;
         const slots = new Map(sameContext ? prev.slots : undefined);
         const prior = slots.get(key);
         if (outcome.ok) {
@@ -136,7 +150,7 @@ export function usePrWatchTasks(
             settled: true,
           });
         }
-        return { actions, workspaceIdsKey, slots };
+        return { actions, workspaceIdsKey, workspaceEpoch, slots };
       });
     };
     const startRead = (key: string) => {
@@ -177,11 +191,13 @@ export function usePrWatchTasks(
       }
       startRead(key);
     }
-  }, [actions, ids, lists, reloadTick, workspaceIdsKey]);
+  }, [actions, ids, lists, reloadTick, workspaceEpoch, workspaceIdsKey]);
 
   return useMemo(() => {
     const current =
-      state.actions === actions && state.workspaceIdsKey === workspaceIdsKey
+      state.actions === actions &&
+      state.workspaceIdsKey === workspaceIdsKey &&
+      state.workspaceEpoch === workspaceEpoch
         ? state
         : undefined;
     const tasks = new Map<string, DaemonScheduledTask[]>();
@@ -198,7 +214,7 @@ export function usePrWatchTasks(
       if (!slot.settled) pendingKeys.add(key);
     }
     return { tasks, failedKeys, pendingKeys, reloadTasks };
-  }, [actions, ids, reloadTasks, state, workspaceIdsKey]);
+  }, [actions, ids, reloadTasks, state, workspaceEpoch, workspaceIdsKey]);
 }
 
 export function isCloneTasksFailed(
