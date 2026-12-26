@@ -420,6 +420,7 @@ import {
   registerWorkspaceGitRoutes,
   registerWorkspaceQualifiedGitRoutes,
 } from './routes/workspace-git.js';
+import { registerWorkspaceQualifiedGitConflictPreflightRoutes } from './routes/workspace-git-conflict-preflight.js';
 import {
   registerWorkspaceGitDiffRoutes,
   registerWorkspaceQualifiedGitDiffRoutes,
@@ -3643,6 +3644,10 @@ export function createServeApp(
     gitState: workspaceGitState,
     sendBridgeError,
     daemonEnv: daemonEnvAtBoot,
+  });
+  registerWorkspaceQualifiedGitConflictPreflightRoutes(app, {
+    workspaceRegistry,
+    sendBridgeError,
   });
   registerWorkspaceLocalOpenRoutes(app, {
     localFileOpenAvailable,
