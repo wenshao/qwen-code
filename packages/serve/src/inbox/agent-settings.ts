@@ -114,6 +114,7 @@ export function createInboxAgentSettingsService(
         !available.has(next.modelServiceId)
       ) {
         delete next.modelServiceId;
+        next.mode = 'off';
       }
       if (
         next.executionModelServiceId !== undefined &&

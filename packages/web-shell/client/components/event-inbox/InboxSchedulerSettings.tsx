@@ -229,8 +229,16 @@ function Editor({
       ({ id, name, purpose, costTier, members }) =>
         [id, name, purpose].every((s) => s.trim() && !/\p{Cc}/u.test(s)) &&
         (costTier === 'flash' || costTier === 'high') &&
-        members.some((m) => m.enabled) &&
-        members.every((m) => sessionModels.includes(m.modelServiceId)) &&
+        members.some((m) => m.enabled === true) &&
+        members.every(
+          (m) =>
+            typeof m.enabled === 'boolean' &&
+            (m.reasoningEffort === undefined ||
+              ['low', 'medium', 'high', 'xhigh', 'max'].includes(
+                m.reasoningEffort,
+              )) &&
+            sessionModels.includes(m.modelServiceId),
+        ) &&
         new Set(
           members.map((m) =>
             JSON.stringify([m.modelServiceId, m.reasoningEffort]),

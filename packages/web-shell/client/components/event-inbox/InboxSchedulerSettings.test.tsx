@@ -272,6 +272,14 @@ describe('InboxSchedulerSettings', () => {
       { ...pool, purpose: ' ' },
       { ...pool, purpose: 'bad\u0007' },
       { ...pool, costTier: 'medium' as unknown as 'flash' },
+      {
+        ...pool,
+        members: [{ ...pool.members[0], reasoningEffort: 'ultra' as never }],
+      },
+      {
+        ...pool,
+        members: [{ ...pool.members[0], enabled: 'yes' as unknown as boolean }],
+      },
     ]) {
       const { onSave } = setup({
         view: {

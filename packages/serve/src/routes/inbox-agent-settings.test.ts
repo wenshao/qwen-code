@@ -222,6 +222,19 @@ it('rejects partial replacements, extra keys, missing and unregistered models an
   expect(fs.existsSync(file)).toBe(false);
 });
 
+it('falls back to off when the authorized decision model is revoked', async () => {
+  const { patch, get, scope, service } = fixture();
+  const { revision } = service.current();
+  const saved = (await patch(revision, enabled).expect(200)).body;
+  expect(saved.settings.modelServiceId).toBe('m');
+  scope.modelServiceIds = ['x'];
+  const read = (await get().expect(200)).body;
+  expect(read.settings.mode).toBe('off');
+  expect(read.settings).not.toHaveProperty('modelServiceId');
+  expect(read.settings.executionModelServiceId).toBe('x');
+  await patch(read.revision, enabled).expect(400);
+});
+
 it('reloads external edits before CAS and checks visibility on every read and write', async () => {
   const { get, patch, service, scope } = fixture();
   const { revision } = service.current();
