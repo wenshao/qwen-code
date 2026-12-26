@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { inboxRoutes } from './conversation-model.js';
 import {
   resolveInboxModelPoolCandidate,
   type InboxModelPoolModelState,
@@ -69,6 +70,91 @@ describe('resolveInboxModelPoolCandidate', () => {
       reasoningEffort: 'low',
       candidateIndex: 1,
       fallbackReason: 'quota',
+    });
+  });
+
+  it.each(['quota', 'rate-limit'] as const)(
+    'isolates %s by route across efforts and restores configured order after recovery',
+    (failure) => {
+      const [primary, backup] = inboxRoutes({
+        modelProviders: {
+          openai: ['a', 'b'].map((host) => ({
+            id: 'shared',
+            name: 'shared',
+            baseUrl: `https://${host}.example/v1`,
+            envKey: 'TEST_KEY',
+          })),
+        },
+        env: { TEST_KEY: 'fixture' },
+      });
+      const pool: InboxAgentModelPool = {
+        ...flashPool,
+        members: [
+          {
+            modelServiceId: primary.id,
+            reasoningEffort: 'medium',
+            enabled: true,
+          },
+          { modelServiceId: primary.id, reasoningEffort: 'low', enabled: true },
+          { modelServiceId: backup.id, reasoningEffort: 'low', enabled: true },
+        ],
+      };
+      const select = (state: InboxModelPoolModelState) =>
+        resolveInboxModelPoolCandidate([pool], {
+          taskCategory: pool.purpose,
+          authorizedPoolId: pool.id,
+          authorizedModelServiceIds: [primary.id, backup.id],
+          allowFallback: true,
+          modelStates: new Map([[primary.id, state]]),
+        });
+
+      expect(select({ failure, health: 'healthy' })).toMatchObject({
+        outcome: 'selected',
+        modelServiceId: backup.id,
+        candidateIndex: 2,
+        fallbackReason: failure,
+        skipped: [
+          {
+            modelServiceId: primary.id,
+            reasoningEffort: 'medium',
+            reason: failure,
+          },
+          {
+            modelServiceId: primary.id,
+            reasoningEffort: 'low',
+            reason: failure,
+          },
+        ],
+      });
+      expect(select({ health: 'unhealthy' })).toMatchObject({
+        outcome: 'selected',
+        modelServiceId: backup.id,
+        fallbackReason: 'service-unavailable',
+      });
+      expect(select({ health: 'healthy' })).toMatchObject({
+        outcome: 'selected',
+        modelServiceId: primary.id,
+        reasoningEffort: 'medium',
+        candidateIndex: 0,
+        skipped: [],
+      });
+    },
+  );
+
+  it('pauses when the only backup is unauthorized during throttling', () => {
+    const [primary, backup] = flashPool.members;
+    expect(
+      resolve(
+        { authorizedModelServiceIds: [primary.modelServiceId] },
+        new Map([[primary.modelServiceId, { failure: 'rate-limit' }]]),
+      ),
+    ).toMatchObject({
+      outcome: 'pause',
+      reason: 'no-available-candidate',
+      skipped: [
+        { modelServiceId: primary.modelServiceId, reason: 'rate-limit' },
+        { modelServiceId: backup.modelServiceId, reason: 'config-invalid' },
+      ],
     });
   });
 
