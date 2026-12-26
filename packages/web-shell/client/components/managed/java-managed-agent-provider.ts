@@ -853,7 +853,9 @@ export function createJavaManagedAgentProvider(
                 const response = await requester(url, {
                   method: 'GET',
                   headers,
-                  credentials: options.credentials ?? 'include',
+                  ...(options.credentials
+                    ? { credentials: options.credentials }
+                    : {}),
                   signal: request.signal,
                 });
                 if (!response.ok) return undefined;

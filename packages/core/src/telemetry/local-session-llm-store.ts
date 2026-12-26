@@ -191,6 +191,27 @@ export async function readLocalSessionLlmRecords(
   return { records, truncated: loaded.truncated };
 }
 
+// ECMAScript WhiteSpace + LineTerminator set stripped by String.prototype.trim().
+function isTrimWhitespace(code: number): boolean {
+  return (
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0x0d ||
+    code === 0x20 ||
+    code === 0xa0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000 ||
+    code === 0xfeff
+  );
+}
+
 export async function countLocalSessionLlmRecordLines(
   dir: string,
   sessionId: string,
@@ -210,8 +231,7 @@ export async function countLocalSessionLlmRecordLines(
     const end = newline === -1 ? loaded.text.length : newline;
     let hasContent = false;
     for (let i = start; i < end; i++) {
-      const code = loaded.text.charCodeAt(i);
-      if (code !== 32 && code !== 9 && code !== 13) {
+      if (!isTrimWhitespace(loaded.text.charCodeAt(i))) {
         hasContent = true;
         break;
       }
