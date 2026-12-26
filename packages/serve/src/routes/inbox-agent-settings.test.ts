@@ -17,11 +17,28 @@ import { tagListener } from '../local-control/listener-identity.js';
 import { registerInboxAgentSettingsRoutes } from './inbox-agent-settings.js';
 
 const url = '/daemon/inbox/agent/settings';
+const modelPools = [
+  {
+    id: 'flash',
+    name: 'Flash maintenance',
+    purpose: 'pr-review',
+    costTier: 'flash' as const,
+    members: [
+      {
+        modelServiceId: 'm',
+        reasoningEffort: 'medium' as const,
+        enabled: true,
+      },
+      { modelServiceId: 'x', enabled: true },
+    ],
+  },
+];
 const enabled = {
   ...defaults,
   mode: 'assist' as const,
   modelServiceId: 'm',
   executionModelServiceId: 'x',
+  modelPools,
   workspaceIds: ['a'],
   instructions: '$HOME',
 };
@@ -130,6 +147,23 @@ it('preserves legacy JSONC and publishes only one of two competing edits', async
   expect(content).not.toContain('ModelServiceId');
   if (process.platform !== 'win32')
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+});
+
+it('round trips model pools and rejects an unauthorized pool member', async () => {
+  const { service, patch } = fixture();
+  const { revision } = service.current();
+  expect((await patch(revision, enabled).expect(200)).body.settings).toEqual(
+    enabled,
+  );
+  await patch(revision + 1, {
+    ...enabled,
+    modelPools: [
+      {
+        ...modelPools[0],
+        members: [{ modelServiceId: 'bad', enabled: true }],
+      },
+    ],
+  }).expect(400);
 });
 
 it('rejects partial replacements, extra keys, missing and unregistered models and hidden workspaces', async () => {

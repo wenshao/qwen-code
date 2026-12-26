@@ -11,6 +11,7 @@ import {
   DEFAULT_INBOX_AGENT_LEARNING,
   DEFAULT_INBOX_AGENT_SETTINGS as defaults,
   inboxAgentLearningSchema,
+  inboxAgentModelPoolSchema,
   inboxAgentSettingsSchema,
   resolveInboxAgentLearningSettings,
   type InboxAgentPolicy,
@@ -86,6 +87,71 @@ it('accepts a scoped policy and both knowledge forms', () => {
   expect(inboxAgentSettingsSchema.parse(settings)).toEqual(settings);
 });
 
+it('accepts an optional model pool with canonical reasoning effort', () => {
+  const modelPools = [
+    {
+      id: 'flash',
+      name: 'Flash maintenance',
+      purpose: 'pr-review',
+      costTier: 'flash',
+      members: [
+        { modelServiceId: 'deepseek-v4.1-flash-1214', enabled: true },
+        {
+          modelServiceId: 'kimi-k3.2-flash',
+          reasoningEffort: 'medium',
+          enabled: true,
+        },
+      ],
+    },
+  ] as const;
+  expect(inboxAgentModelPoolSchema.parse(modelPools[0])).toEqual(modelPools[0]);
+  expect(inboxAgentSettingsSchema.parse({ ...valid, modelPools })).toEqual({
+    ...valid,
+    modelPools,
+  });
+  expect(
+    inboxAgentSettingsSchema.parse({
+      ...valid,
+      modelPools,
+    }),
+  ).toEqual({ ...valid, modelPools });
+});
+
+it('rejects an empty model pool list in settings', () => {
+  expect(
+    inboxAgentSettingsSchema.safeParse({ ...valid, modelPools: [] }).success,
+  ).toBe(false);
+});
+
+it.each([
+  { members: [] },
+  {
+    members: [{ modelServiceId: 'm', reasoningEffort: 'ultra', enabled: true }],
+  },
+  {
+    members: [
+      { modelServiceId: 'm', enabled: false },
+      { modelServiceId: 'm', enabled: false },
+    ],
+  },
+  {
+    members: [
+      { modelServiceId: 'm', enabled: true },
+      { modelServiceId: 'm', enabled: true },
+    ],
+  },
+])('rejects invalid model pool %j', (change) => {
+  expect(
+    inboxAgentModelPoolSchema.safeParse({
+      id: 'flash',
+      name: 'Flash',
+      purpose: 'pr-review',
+      costTier: 'flash',
+      members: change.members,
+    }).success,
+  ).toBe(false);
+});
+
 it('accepts optional learning settings, resolves defaults when omitted, and enforces bounds', () => {
   expect(DEFAULT_INBOX_AGENT_LEARNING).toEqual({
     enabled: false,
@@ -145,6 +211,18 @@ it('accepts diagnose_pr_readonly in allowedPlaybooks and rejects unknown playboo
 it.each([
   { mode: 'auto' },
   { modelServiceId: undefined },
+  {
+    modelServiceId: undefined,
+    modelPools: [
+      {
+        id: 'flash',
+        name: 'Flash',
+        purpose: 'pr-review',
+        costTier: 'flash',
+        members: [{ modelServiceId: 'm', enabled: true }],
+      },
+    ],
+  },
   { executionModelServiceId: '' },
   { enabled: true },
   { workspaceIds: [] },

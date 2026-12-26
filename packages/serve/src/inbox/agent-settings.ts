@@ -78,10 +78,14 @@ export function createInboxAgentSettingsService(
     }
     if (writing) {
       const models = new Set(modelServiceIds);
-      for (const id of [
+      const configuredModelServiceIds = [
         settings.modelServiceId,
         settings.executionModelServiceId,
-      ]) {
+        ...(settings.modelPools?.flatMap((pool) =>
+          pool.members.map((member) => member.modelServiceId),
+        ) ?? []),
+      ];
+      for (const id of configuredModelServiceIds) {
         if (id !== undefined && !models.has(id)) {
           throw new InboxAgentSettingsError(400, 'Model service unavailable');
         }

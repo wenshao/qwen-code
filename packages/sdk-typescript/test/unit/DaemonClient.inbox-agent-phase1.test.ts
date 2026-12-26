@@ -20,9 +20,26 @@ const policy = {
   allowedActions: ['resume_session' as const],
   allowedPlaybooks: [],
 };
+const modelPools = [
+  {
+    id: 'flash',
+    name: 'Flash maintenance',
+    purpose: 'pr-review',
+    costTier: 'flash' as const,
+    members: [
+      {
+        modelServiceId: 'm',
+        reasoningEffort: 'medium' as const,
+        enabled: true,
+      },
+      { modelServiceId: 'm2', enabled: true },
+    ],
+  },
+];
 const settings = {
   mode: 'assist' as const,
   modelServiceId: 'm',
+  modelPools,
   workspaceIds: ['w'],
   instructions: '',
   session: {
@@ -47,7 +64,7 @@ const settings = {
   policies: [policy],
 };
 const update = { revision: 1, settings };
-const view = { ...update, workspaceIds: ['w'], modelServiceIds: ['m'] };
+const view = { ...update, workspaceIds: ['w'], modelServiceIds: ['m', 'm2'] };
 const status = {
   mode: 'assist',
   queued: 1,
@@ -117,6 +134,36 @@ const routes: Array<{
       { knowledge: [{ workspaceId: 'other', text: 'a' }] },
       { knowledge: [{ workspaceId: 'w', text: 'a', path: 'b' }] },
       { knowledge: [{ workspaceId: 'w' }] },
+      { modelPools: [] },
+      {
+        modelPools: [
+          {
+            ...modelPools[0],
+            members: [{ modelServiceId: 'm', enabled: false }],
+          },
+        ],
+      },
+      {
+        modelPools: [
+          {
+            ...modelPools[0],
+            members: [
+              { modelServiceId: 'm', enabled: true },
+              { modelServiceId: 'm', enabled: true },
+            ],
+          },
+        ],
+      },
+      {
+        modelPools: [
+          {
+            ...modelPools[0],
+            members: [
+              { modelServiceId: 'm', reasoningEffort: 'ultra', enabled: true },
+            ],
+          },
+        ],
+      },
       ...[0, -1, 1.5].map((maxAttemptsPerCase) => ({
         limits: { ...settings.limits, maxAttemptsPerCase },
       })),

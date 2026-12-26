@@ -14,9 +14,11 @@ import {
 } from './inbox-validators.js';
 function createValidators() {
   const text = (v: unknown): v is string => typeof v === 'string';
-  const id = (v: unknown): v is string => text(v) && v.length > 0;
+  const id = (v: unknown): v is string =>
+    text(v) && v.length > 0 && v.trim().length > 0 && !/\p{Cc}/u.test(v);
   const flag = (v: unknown): v is boolean => typeof v === 'boolean';
   const ids = array(id);
+  const reasoningEffort = choice('low', 'medium', 'high', 'xhigh', 'max');
   const nonempty = (v: unknown): v is string[] => ids(v) && v.length > 0;
   const count = (v: unknown): v is number =>
     typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
@@ -68,10 +70,44 @@ function createValidators() {
     minAgreementRate: (v): v is number =>
       typeof v === 'number' && Number.isFinite(v) && v >= 0.5 && v <= 1,
   });
+  const modelPoolMemberShape = object({
+    modelServiceId: id,
+    reasoningEffort: optional(reasoningEffort),
+    enabled: flag,
+  });
+  const modelPoolMember = (
+    v: unknown,
+  ): v is Value<typeof modelPoolMemberShape> => modelPoolMemberShape(v);
+  const modelPoolShape = object({
+    id,
+    name: id,
+    purpose: id,
+    costTier: choice('flash', 'high'),
+    members: array(modelPoolMember),
+  });
+  const modelPool = (v: unknown): v is Value<typeof modelPoolShape> => {
+    if (!modelPoolShape(v) || v.members.length === 0) return false;
+    if (!v.members.some((member) => member.enabled)) return false;
+    return (
+      new Set(
+        v.members.map(
+          (member) =>
+            `${member.modelServiceId}\u0000${member.reasoningEffort ?? ''}`,
+        ),
+      ).size === v.members.length
+    );
+  };
+  const modelPools = (v: unknown): v is Array<Value<typeof modelPoolShape>> => {
+    if (!Array.isArray(v) || v.length === 0 || !v.every(modelPool)) {
+      return false;
+    }
+    return new Set(v.map((pool) => pool.id)).size === v.length;
+  };
   const settings = object({
     mode,
     modelServiceId: optional(id),
     executionModelServiceId: optional(id),
+    modelPools: optional(modelPools),
     workspaceIds: ids,
     instructions: text,
     session: object({
