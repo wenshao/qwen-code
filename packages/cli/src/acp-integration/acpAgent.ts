@@ -441,6 +441,7 @@ import { registerDesktopProjectTool } from './session/desktop-project-tool.js';
 import { acpModRowSites } from './session/acp-mod-session.js';
 import * as toolCeiling from './session/tool-ceiling.js';
 import {
+  getSessionModelRouteIdentity,
   restoredSessionModelMatches,
   restoreSessionModelThenAuthenticate,
 } from './session-model-persistence.js';
@@ -17159,6 +17160,7 @@ class QwenAgent implements Agent {
               return;
             }
             const authType = config.getAuthType();
+            const previousRoute = getSessionModelRouteIdentity(config);
 
             const sessionProvidersChanged =
               JSON.stringify(config.getModelProvidersConfig()) !==
@@ -17203,7 +17205,7 @@ class QwenAgent implements Agent {
             if (reloadSwitch) {
               try {
                 await applyHotReloadModelSwitch(config, reloadSwitch);
-                session.reloadReasoningSelection();
+                await session.reloadReasoningForModelChange(previousRoute);
                 session.notifyModelUpdated?.();
               } catch (err) {
                 debugLogger.warn(

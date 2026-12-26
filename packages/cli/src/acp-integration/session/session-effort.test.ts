@@ -346,4 +346,93 @@ describe('daemon session effort', () => {
       expect.not.objectContaining({ reasoningEffort: 'max' }),
     );
   });
+
+  it('clears the previous selection when a hot-reloaded model route changes', async () => {
+    vi.stubEnv('QWEN_CODE_SERVE', '1');
+    setTestModel('model-a');
+    const live: {
+      model: string;
+      authType: AuthType;
+      reasoning: { effort: string } | false;
+    } = {
+      model: 'model-a',
+      authType: AuthType.USE_OPENAI,
+      reasoning: { effort: 'max' },
+    };
+    Object.assign(mockConfig, {
+      getContentGeneratorConfig: () => live,
+      usesWorkspaceModelPreferences: vi.fn().mockReturnValue(true),
+      getModelPreferenceKey: vi.fn(() => `openai/${live.model}`),
+    });
+    mockSettings.merged.model = {};
+    await session.setSessionReasoningSelection('max');
+    mockChatRecordingService.recordSessionModel.mockClear();
+    setTestModel('model-b');
+    live.model = 'model-b';
+    live.reasoning = { effort: 'low' };
+
+    await session.reloadReasoningForModelChange('openai/model-a');
+
+    expect(session.getSessionReasoningSelection()).toBeUndefined();
+    expect(live.reasoning).toEqual({ effort: 'low' });
+    expect(mockChatRecordingService.recordSessionModel).toHaveBeenCalledWith(
+      expect.not.objectContaining({ reasoningEffort: 'max' }),
+    );
+  });
+
+  it('records max, clears on default, and restores without changing shared defaults', async () => {
+    vi.stubEnv('QWEN_CODE_SERVE', '1');
+    const model = 'deepseek-v4-pro';
+    setTestModel(model);
+    const live = {
+      model,
+      authType: AuthType.USE_OPENAI,
+      reasoning: { effort: 'low' as const },
+    };
+    const rebuildable = { ...live };
+    Object.assign(mockConfig, {
+      getContentGeneratorConfig: () => live,
+      getModelsConfig: () => ({ getGenerationConfig: () => rebuildable }),
+    });
+    mockSettings.merged.model = { reasoningEffort: 'low' };
+    const record = mockChatRecordingService.recordSessionModel;
+    await session.setSessionReasoningSelection('max');
+    expect(record.mock.calls[0]?.[0]).toMatchObject({
+      modelId: model,
+      reasoningEffort: 'max',
+    });
+    await session.setSessionReasoningSelection('default');
+    expect(record.mock.calls.at(-1)?.[0]).not.toHaveProperty('reasoningEffort');
+    session.restoreSessionReasoningSelection('max');
+    expect(session.getSessionReasoningSelection()).toBe('max');
+    expect(live.reasoning).toEqual({ effort: 'max' });
+    expect(rebuildable.reasoning).toEqual(live.reasoning);
+    expect(mockSettings.merged.model.reasoningEffort).toBe('low');
+    expect(record).toHaveBeenCalledTimes(2);
+  });
+
+  it('records and restores an explicit none daemon effort', async () => {
+    vi.stubEnv('QWEN_CODE_SERVE', '1');
+    const model = 'deepseek-v4-pro';
+    setTestModel(model);
+    const live = {
+      model,
+      authType: AuthType.USE_OPENAI,
+      reasoning: { effort: 'low' as const },
+    };
+    const rebuildable = { ...live };
+    Object.assign(mockConfig, {
+      getContentGeneratorConfig: () => live,
+      getModelsConfig: () => ({ getGenerationConfig: () => rebuildable }),
+    });
+    mockSettings.merged.model = { reasoningEffort: 'low' };
+    const record = mockChatRecordingService.recordSessionModel;
+    await session.setSessionReasoningSelection('none');
+    expect(record.mock.calls[0]?.[0]).toMatchObject({
+      reasoningEffort: 'none',
+    });
+    session.restoreSessionReasoningSelection('none');
+    expect(session.getSessionReasoningSelection()).toBe('none');
+    expect(live.reasoning).toBe(false);
+  });
 });

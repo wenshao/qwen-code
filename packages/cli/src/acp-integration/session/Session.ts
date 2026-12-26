@@ -12941,6 +12941,16 @@ export class Session implements SessionContext {
     });
   }
 
+  async reloadReasoningForModelChange(previousRoute: string): Promise<void> {
+    this.settings.reloadScopeFromDisk(SettingScope.User);
+    this.settings.reloadScopeFromDisk(SettingScope.Workspace);
+    await this.effortPersistence.recordModelChange(previousRoute, {
+      persist: this.canBestEffortPersistReasoning(),
+      forceReconcile: true,
+      recordOnlyOnRouteChange: true,
+    });
+  }
+
   notifyModelUpdated(): void {
     const authType = this.config.getAuthType();
     if (!authType) return;

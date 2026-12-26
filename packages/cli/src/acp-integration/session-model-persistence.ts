@@ -204,6 +204,17 @@ export async function applyRestoredSessionModel(
   }
 }
 
+export function getSessionModelRouteIdentity(config: Config): string {
+  return (
+    config.getModelPreferenceKey?.({ includeInactive: true }) ??
+    [
+      config.getAuthType?.(),
+      config.getModel(),
+      config.getCurrentModelRegistryBaseUrl?.() ?? '',
+    ].join('|')
+  );
+}
+
 export function restoredSessionModelMatches(
   config: Config,
   recorded: SessionModelRecordPayload | undefined,
@@ -233,9 +244,7 @@ export function restoredSessionModelMatches(
     authType,
     targetModel,
   );
-  return (
-    baseUrlMatches && (recorded.isRuntime ? runtimeMatches : !runtimeMatches)
-  );
+  return baseUrlMatches && (recorded.isRuntime || !runtimeMatches);
 }
 
 export async function restoreSessionModelThenAuthenticate(

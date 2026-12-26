@@ -32,7 +32,10 @@ import {
   type ModelReasoningConfiguration,
   type ReasoningSelection,
 } from '../model-configuration.js';
-import { recordDaemonSessionModelFromConfig } from '../session-model-persistence.js';
+import {
+  getSessionModelRouteIdentity,
+  recordDaemonSessionModelFromConfig,
+} from '../session-model-persistence.js';
 
 export interface SessionReasoningPolicy {
   supports: (value: ReasoningSelection | undefined) => boolean;
@@ -126,10 +129,13 @@ export class SessionEffortPersistence {
     const gptCapabilities = getGptReasoningCapabilities(requestModel);
     const configuredReasoning = parseModelReasoningCapabilities(modelReasoning);
     const gptModel = gptCapabilities !== undefined && !configuredReasoning;
+    const canDisable =
+      generation?.thinkingMandatory !== true &&
+      modelReasoning?.canDisable !== false;
     return {
       systemDisabled,
       systemEnabled,
-      keepOff: thinkingOff || systemDisabled,
+      keepOff: (thinkingOff || systemDisabled) && canDisable,
       gptCapabilities,
       configuredReasoning,
       supports: (value) =>
@@ -201,38 +207,41 @@ export class SessionEffortPersistence {
     }
   }
 
-  private modelRouteIdentity(): string {
-    return (
-      this.config.getModelPreferenceKey?.({ includeInactive: true }) ??
-      [
-        this.config.getAuthType?.(),
-        this.config.getModel(),
-        this.config.getCurrentModelRegistryBaseUrl?.() ?? '',
-      ].join('|')
-    );
-  }
-
   modelChangeHooks(): { recordModelChange?: () => Promise<void> } {
     if (!this.records) return {};
-    const previousRoute = this.modelRouteIdentity();
+    const previousRoute = getSessionModelRouteIdentity(this.config);
     return {
       recordModelChange: () => this.recordModelChange(previousRoute),
     };
   }
 
-  async recordModelChange(previousRoute?: string): Promise<void> {
-    if (
-      previousRoute !== undefined &&
-      previousRoute !== this.modelRouteIdentity() &&
-      this.config.usesWorkspaceModelPreferences?.()
-    ) {
-      this.selection = undefined;
-    }
-    if (this.selection !== undefined) {
-      this.reconcile(this.config.getModel(), { persist: false });
-    }
+  async recordCurrentModel(): Promise<void> {
     if (this.records) {
       await recordDaemonSessionModelFromConfig(this.config, this.recorded);
+    }
+  }
+
+  async recordModelChange(
+    previousRoute?: string,
+    options: {
+      persist?: boolean;
+      forceReconcile?: boolean;
+      recordOnlyOnRouteChange?: boolean;
+    } = {},
+  ): Promise<void> {
+    const routeChanged =
+      previousRoute !== undefined &&
+      previousRoute !== getSessionModelRouteIdentity(this.config);
+    if (routeChanged && this.config.usesWorkspaceModelPreferences?.()) {
+      this.selection = undefined;
+    }
+    if (this.selection !== undefined || options.forceReconcile) {
+      this.reconcile(this.config.getModel(), {
+        persist: options.persist ?? false,
+      });
+    }
+    if (!options.recordOnlyOnRouteChange || routeChanged) {
+      await this.recordCurrentModel();
     }
   }
 }

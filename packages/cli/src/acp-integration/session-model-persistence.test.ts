@@ -14,6 +14,7 @@ import {
   applyRestoredSessionModel,
   recordDaemonSessionModel,
   recordDaemonSessionModelFromConfig,
+  restoredSessionModelMatches,
   restoreSessionModelThenAuthenticate,
 } from './session-model-persistence.js';
 
@@ -1348,5 +1349,21 @@ describe('session-model-persistence', () => {
         authMethods: [{ id: AuthType.USE_OPENAI, type: 'terminal' }],
       },
     });
+  });
+
+  it('matches runtime-recorded models when no runtime snapshot is active', () => {
+    const config = {
+      getModel: () => 'api-model',
+      getAuthType: () => AuthType.USE_OPENAI,
+      getCurrentModelRegistryBaseUrl: () => undefined,
+      getActiveRuntimeModelSnapshot: () => undefined,
+    } as unknown as Config;
+    expect(
+      restoredSessionModelMatches(config, {
+        modelId: 'api-model',
+        authType: AuthType.USE_OPENAI,
+        isRuntime: true,
+      }),
+    ).toBe(true);
   });
 });
