@@ -1335,6 +1335,11 @@ describe('daemon log redaction escape boundaries', () => {
         'headers="Cookie: a=1 session=quotedDenseCookieSecret" status=200',
       ),
     ).toBe('headers="Cookie: [REDACTED]" status=200');
+    expect(
+      redactDaemonLogText(
+        'headers="Cookie: a=1 session = spaceBeforeEqualsSecret" status=200',
+      ),
+    ).toBe('headers="Cookie: [REDACTED]" status=200');
     expect(redactDaemonLogText('Cookie: a=1 status=200')).toBe(
       'Cookie: [REDACTED] status=200',
     );
