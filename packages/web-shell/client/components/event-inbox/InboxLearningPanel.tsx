@@ -141,19 +141,11 @@ function experienceEditableSnapshot(
   };
 }
 
-function SkillDraft({
-  entry,
-  preview,
-  download,
-}: {
-  entry: DaemonInboxExperienceEntry;
-  preview: string;
-  download: string;
-}) {
+function legacySkillDraft(entry: DaemonInboxExperienceEntry): string {
   const scope =
     entry.eventKinds.join(', ') +
     (entry.prSignals?.length ? ` (${entry.prSignals.join(', ')})` : '');
-  const draft = `---
+  return `---
 name: inbox-${entry.eventKinds[0].replaceAll('_', '-')}
 description: Review Inbox events matching ${scope} in the designated workspace.
 ---
@@ -166,17 +158,39 @@ description: Review Inbox events matching ${scope} in the designated workspace.
 3. Check current policy and existing work. Defer on conflict or unclear ownership; do not duplicate an active task.
 4. Verify the outcome against fresh evidence. Dispatch alone is not success.
 `;
+}
+
+function SkillDraft({
+  preview,
+  download,
+  draft,
+  loading,
+  onOpen,
+}: {
+  preview: string;
+  download: string;
+  draft?: string;
+  loading: boolean;
+  onOpen: () => void;
+}) {
   return (
     <details>
-      <summary className="cursor-pointer">{preview}</summary>
-      <pre className="my-2 whitespace-pre-wrap break-all">{draft}</pre>
-      <a
-        className="underline"
-        download="SKILL.md"
-        href={`data:text/markdown;charset=utf-8,${encodeURIComponent(draft)}`}
-      >
-        {download}
-      </a>
+      <summary className="cursor-pointer" onClick={onOpen}>
+        {preview}
+      </summary>
+      {loading && <p className="my-2 text-muted-foreground">{preview}…</p>}
+      {draft && (
+        <>
+          <pre className="my-2 whitespace-pre-wrap break-all">{draft}</pre>
+          <a
+            className="underline"
+            download="SKILL.md"
+            href={`data:text/markdown;charset=utf-8,${encodeURIComponent(draft)}`}
+          >
+            {download}
+          </a>
+        </>
+      )}
     </details>
   );
 }
@@ -201,7 +215,10 @@ export function InboxLearningPanel({
   refreshToken?: number;
 }) {
   const { t } = useI18n();
-  const label = (key: string) => t(`eventInbox.learning.${key}`);
+  const label = useCallback(
+    (key: string) => t(`eventInbox.learning.${key}`),
+    [t],
+  );
   const learning = useMemo(() => createInboxLearningClient(client), [client]);
   const authorizedWorkspaces = view.settings.workspaceIds;
 
@@ -216,6 +233,10 @@ export function InboxLearningPanel({
   const [experiences, setExperiences] = useState<DaemonInboxExperienceEntry[]>(
     [],
   );
+  const [skillDrafts, setSkillDrafts] = useState<Record<string, string>>({});
+  const [skillDraftLoading, setSkillDraftLoading] = useState<
+    Record<string, boolean>
+  >({});
   const [episodePage, setEpisodePage] = useState<DaemonInboxEpisodePage>({
     items: [],
   });
@@ -516,6 +537,37 @@ export function InboxLearningPanel({
   );
 
   const learningEnabled = view.settings.learning?.enabled === true;
+
+  const loadSkillDraft = useCallback(
+    async (entry: DaemonInboxExperienceEntry) => {
+      if (skillDrafts[entry.id] !== undefined || skillDraftLoading[entry.id]) {
+        return;
+      }
+      setSkillDraftLoading((current) => ({ ...current, [entry.id]: true }));
+      try {
+        const draft = await learning.getInboxExperienceSkill(entry.id);
+        setSkillDrafts((current) => ({
+          ...current,
+          [entry.id]: draft.content,
+        }));
+      } catch (error) {
+        if (errorStatus(error) === 404) {
+          setSkillDrafts((current) => ({
+            ...current,
+            [entry.id]: legacySkillDraft(entry),
+          }));
+        } else {
+          setNotice({ kind: 'alert', text: label('failed') });
+        }
+      } finally {
+        setSkillDraftLoading((current) => ({
+          ...current,
+          [entry.id]: false,
+        }));
+      }
+    },
+    [label, learning, skillDraftLoading, skillDrafts],
+  );
 
   return (
     <div
@@ -1395,9 +1447,11 @@ export function InboxLearningPanel({
                 !editingEntry &&
                 confirmingDeleteId !== entry.id && (
                   <SkillDraft
-                    entry={entry}
                     preview={label('skillDraft')}
                     download={label('downloadSkill')}
+                    draft={skillDrafts[entry.id]}
+                    loading={skillDraftLoading[entry.id] === true}
+                    onOpen={() => void loadSkillDraft(entry)}
                   />
                 )}
               <div className={row}>

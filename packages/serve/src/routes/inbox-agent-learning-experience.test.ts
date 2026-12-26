@@ -90,6 +90,76 @@ describe('registerInboxAgentLearningExperienceRoutes', () => {
       .expect('Cache-Control', 'no-store');
   });
 
+  it('serves only active authorized experience skill drafts without exposing evidence', async () => {
+    const { http, authorized } = setup();
+    const created = (
+      await http
+        .post(base)
+        .set(headers)
+        .send({
+          workspaceId: 'ws-a',
+          eventKinds: ['pr_attention'],
+          prSignals: ['failingCi'],
+          title: 'CI preference',
+          guidance: 'Wait for a fresh check.',
+          evidenceEpisodeIds: ['private-episode'],
+        })
+        .expect(200)
+    ).body;
+
+    const response = await http
+      .get(`${base}/${encodeURIComponent(created.id)}/skill`)
+      .set(headers)
+      .expect(200)
+      .expect('Cache-Control', 'no-store');
+    expect(response.body.filename).toBe('SKILL.md');
+    expect(response.body.content).toContain('Wait for a fresh check.');
+    expect(response.body.content).not.toContain('private-episode');
+    expect(response.body.content).not.toContain('evidenceEpisodeIds');
+
+    authorized.delete('ws-a');
+    await http
+      .get(`${base}/${encodeURIComponent(created.id)}/skill`)
+      .set(headers)
+      .expect(404);
+    authorized.add('ws-a');
+    await http
+      .get(`${base}/${encodeURIComponent(created.id)}/skill`)
+      .set(headers)
+      .expect(200);
+
+    await http
+      .post(base)
+      .set(headers)
+      .send({
+        id: created.id,
+        workspaceId: 'ws-a',
+        eventKinds: ['pr_attention'],
+        title: 'Disabled',
+        guidance: 'Not exportable.',
+        evidenceEpisodeIds: ['private-episode'],
+        status: 'disabled',
+      })
+      .expect(200);
+    await http.get(`${base}/${created.id}/skill`).set(headers).expect(400);
+    await http
+      .get(`${base}/missing/skill`)
+      .set(headers)
+      .expect(404)
+      .expect({ error: 'Inbox experience not found' });
+    await http
+      .get(`${base}/${encodeURIComponent(created.id)}/skill`)
+      .set('x-gate', 'wrong')
+      .expect(401)
+      .expect('Cache-Control', 'no-store');
+    await http
+      .get(`${base}/${encodeURIComponent(created.id)}/skill`)
+      .set('x-gate', 'ok')
+      .set('Authorization', 'Bearer wrong')
+      .expect(403)
+      .expect('Cache-Control', 'no-store');
+  });
+
   it('supports create, update, filter, delete, and strict validation', async () => {
     const { http } = setup();
 

@@ -16,6 +16,7 @@ import {
   type DaemonInboxEpisodePage,
   type DaemonInboxEpisodesQuery,
   type DaemonInboxExperienceDeleteResult,
+  type DaemonInboxSkillDraft,
   type DaemonInboxExperienceEntry,
   type DaemonInboxExperienceList,
   type DaemonInboxExperienceQuery,
@@ -149,6 +150,18 @@ export function makeInboxLearning(
         learningValidators().experienceDeleteResult,
         signal,
         'DELETE',
+      );
+    },
+
+    async getInboxExperienceSkill(
+      id: string,
+      signal?: AbortSignal,
+    ): Promise<DaemonInboxSkillDraft> {
+      return sendInboxLearning(
+        send,
+        `${learningItemPath('learning/experience', id, 'experience')}/skill`,
+        learningValidators().skillDraft,
+        signal,
       );
     },
 

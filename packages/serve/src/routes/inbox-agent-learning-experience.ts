@@ -7,12 +7,17 @@
 import type { IRouter, RequestHandler } from 'express';
 import { createPrimaryRuntimeCredentialGate } from '../auth.js';
 import {
+  createInboxSkillDraft,
+  InboxSkillDraftError,
+} from '../inbox/skill-draft.js';
+import {
   ExperienceStoreError,
   type InboxExperienceStore,
 } from '../inbox/experience-store.js';
 
 export const INBOX_AGENT_LEARNING_EXPERIENCE_ROUTE_BASE =
   '/daemon/inbox/agent/learning/experience';
+export const INBOX_AGENT_LEARNING_EXPERIENCE_SKILL_ROUTE = `${INBOX_AGENT_LEARNING_EXPERIENCE_ROUTE_BASE}/:id/skill`;
 
 export function registerInboxAgentLearningExperienceRoutes(
   app: IRouter,
@@ -43,7 +48,10 @@ export function registerInboxAgentLearningExperienceRoutes(
       try {
         res.json(run(req));
       } catch (error) {
-        if (error instanceof ExperienceStoreError) {
+        if (
+          error instanceof ExperienceStoreError ||
+          error instanceof InboxSkillDraftError
+        ) {
           res.status(error.status).json({ error: error.message });
         } else {
           res.status(503).json({ error: 'Inbox experience unavailable' });
@@ -51,6 +59,14 @@ export function registerInboxAgentLearningExperienceRoutes(
       }
     };
   }
+
+  app.get(
+    INBOX_AGENT_LEARNING_EXPERIENCE_SKILL_ROUTE,
+    ...gates,
+    handle((req) =>
+      createInboxSkillDraft(deps.store.get(String(req.params['id'] ?? ''))),
+    ),
+  );
 
   app.get(
     INBOX_AGENT_LEARNING_EXPERIENCE_ROUTE_BASE,

@@ -57,6 +57,7 @@ export type {
   DaemonInboxEpisodeSource,
   DaemonInboxEpisodesQuery,
   DaemonInboxExperienceDeleteResult,
+  DaemonInboxSkillDraft,
   DaemonInboxExperienceDraft,
   DaemonInboxExperienceEntry,
   DaemonInboxExperienceList,
