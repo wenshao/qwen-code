@@ -27,11 +27,7 @@ import { rebuildAutoMemoryIndexAtRoot } from '@qwen-code/qwen-code-core/memory/i
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import {
-  collectBackupFiles,
-  isSessionBackupPath,
-  streamBackupFiles,
-} from './sources.js';
+import { isSessionBackupPath, streamBackupFiles } from './sources.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const fs = await importOriginal<typeof import('node:fs/promises')>();
@@ -61,6 +57,24 @@ async function put(root: string, path: string, data = 'excluded') {
   await mkdir(dirname(target), { recursive: true });
   await writeFile(target, data);
   return target;
+}
+
+async function collectBackupFiles(
+  options: Parameters<typeof streamBackupFiles>[0],
+) {
+  const files: Array<{ path: string; source: string; data: Buffer }> = [];
+  for await (const { path, source, size, chunks } of streamBackupFiles(
+    options,
+  )) {
+    const data = Buffer.alloc(size);
+    let offset = 0;
+    for await (const chunk of chunks) {
+      data.set(chunk, offset);
+      offset += chunk.length;
+    }
+    files.push({ path, source, data });
+  }
+  return files;
 }
 
 function collect() {
@@ -302,7 +316,7 @@ it('includes only opted-in runtime transcripts and preserves archive paths', asy
     if (path.startsWith(chats)) await put(runtimeRoot, path);
   }
   const secret = await put(base, 'outside/secret');
-  await link(secret, join(runtimeRoot, chats, `${'b'.repeat(32)}.jsonl`));
+  await symlink(secret, join(runtimeRoot, chats, `${'b'.repeat(32)}.jsonl`));
   await symlink(secret, join(runtimeRoot, chats, `${'c'.repeat(32)}.jsonl`));
   await mkdir(join(runtimeRoot, 'projects/-alias'));
   await symlink(
@@ -340,7 +354,7 @@ it('cuts only the unterminated tail, even inside a UTF-8 character', async () =>
 
 it.each([
   '',
-  line.trimEnd(),
+  `${line.trimEnd().slice(0, -5)}`,
   `${line}{broken}\n${line}`,
   `${line}{}\n`,
   line.replace(sessionId, 'wrong'),
@@ -431,8 +445,8 @@ it.each(['truncate', 'rewrite', 'regrow', 'replace'])(
   },
 );
 
-it('skips symbolic links at each level and multiply linked files', async () => {
-  const secret = await put(base, 'outside/memory/secret.md');
+it('skips symbolic links at each level and collects hard-linked memory bodies', async () => {
+  const secret = await put(base, 'outside/memory/secret.md', 'hardlinked body');
   await put(runtimeRoot, 'memories/ok.md', 'ok');
   await mkdir(join(runtimeRoot, 'projects', '-real'), { recursive: true });
   await symlink(secret, join(qwenHome, 'QWEN.md'));
@@ -448,10 +462,14 @@ it('skips symbolic links at each level and multiply linked files', async () => {
     join(runtimeRoot, 'projects/-real/memory'),
     'dir',
   );
-  expect((await collect()).map((file) => file.path)).toEqual([
-    'memories/ok.md',
-  ]);
-  expect(open).toHaveBeenCalledTimes(1);
+  const files = await collect();
+  expect(files.map((file) => file.path).sort()).toEqual(
+    ['memories/hard.md', 'memories/ok.md'].sort(),
+  );
+  expect(
+    files.find((file) => file.path === 'memories/hard.md')?.data.toString(),
+  ).toBe('hardlinked body');
+  expect(open).toHaveBeenCalledTimes(2);
 });
 
 it('requires both real roots even when one contains data', async () => {
@@ -508,7 +526,7 @@ it('enforces the aggregate byte budget before allocating for a sparse file', asy
   await put(qwenHome, 'QWEN.md', 'x');
   await truncate(
     await put(runtimeRoot, 'memories/large.md'),
-    256 * 1024 * 1024,
+    1024 * 1024 * 1024 * 1024,
   );
   await expect(collect()).rejects.toThrow('snapshot limits');
   expect(open).toHaveBeenCalledTimes(1);
@@ -864,3 +882,85 @@ it('does not let excluded Managed transcripts consume the file-count budget', as
   expect(paths).toHaveLength(count);
   expect(paths).not.toContain(`projects/-demo/chats/${managedId}.jsonl`);
 }, 20000);
+
+it('never includes an unterminated final Managed record in a session file', async () => {
+  const managedRecord = JSON.stringify({
+    sessionId,
+    uuid: 'managed-tail',
+    parentUuid: null,
+    timestamp: '2026-01-01T00:00:00.000Z',
+    cwd: '/work',
+    version: '1',
+    type: 'system',
+    subtype: 'session_execution_engine',
+    systemPayload: { engine: 'managed' },
+  });
+  await put(runtimeRoot, 'memories/keep.md', 'memory');
+  await put(runtimeRoot, transcript, line + managedRecord);
+  let files = await withSessions();
+  expect(files.map((f) => [f.source, f.path])).toEqual([
+    ['user-memory', 'memories/keep.md'],
+    ['sessions', transcript],
+  ]);
+  expect(files[1].data).toEqual(Buffer.from(line));
+
+  await writeFile(join(runtimeRoot, transcript), managedRecord);
+  files = await withSessions();
+  expect(files.map((f) => f.path)).toEqual(['memories/keep.md']);
+});
+
+it('keeps a complete final record without newline and drops an unfinished one', async () => {
+  const first = line;
+  const second = line.replace('03333333', '07777777').trimEnd();
+  await put(runtimeRoot, transcript, first + second);
+  const withTail = await withSessions();
+  expect(withTail).toEqual([
+    { source: 'sessions', path: transcript, data: Buffer.from(first + second) },
+  ]);
+  await writeFile(join(runtimeRoot, transcript), first + second.slice(0, -15));
+  const partial = await withSessions();
+  expect(partial[0].data).toEqual(Buffer.from(first));
+  await writeFile(join(runtimeRoot, transcript), second);
+  const single = await withSessions();
+  expect(single[0].data).toEqual(Buffer.from(second));
+});
+
+it('collects every hard-linked body indexed by core with zero dangling links', async () => {
+  const general =
+    '---\ntype: user\nname: general\ndescription: g\n---\nshared body\n';
+  const generalPath = join(runtimeRoot, 'memories', 'general.md');
+  await mkdir(dirname(generalPath), { recursive: true });
+  await writeFile(generalPath, general);
+  await link(generalPath, join(runtimeRoot, 'memories', 'linked.md'));
+  const index = await rebuildAutoMemoryIndexAtRoot(
+    join(runtimeRoot, 'memories'),
+    'user',
+  );
+  expect(index).toContain('general.md');
+  expect(index).toContain('linked.md');
+  await put(qwenHome, 'QWEN.md', 'global');
+  const files = await collect();
+  const paths = files.map((f) => f.path).sort();
+  expect(paths).toEqual(
+    [
+      'QWEN.md',
+      'memories/MEMORY.md',
+      'memories/general.md',
+      'memories/linked.md',
+    ].sort(),
+  );
+  for (const name of ['memories/general.md', 'memories/linked.md']) {
+    expect(files.find((f) => f.path === name)?.data.toString()).toBe(general);
+  }
+  for (const m of index.matchAll(/\]\(([^)\s]+\.md)\)/g)) {
+    expect(paths).toContain(`memories/${decodeURIComponent(m[1])}`);
+  }
+});
+
+it('rejects a same-size write made through another hardlink name', async () => {
+  const other = join(base, 'outside-alias.jsonl');
+  await put(runtimeRoot, transcript, line);
+  await link(join(runtimeRoot, transcript), other);
+  await changeAfterRead(() => writeFile(other, line.replace('你', '他')));
+  await expect(withSessions()).rejects.toThrow('Backup source changed');
+});

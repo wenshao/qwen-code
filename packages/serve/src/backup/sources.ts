@@ -16,7 +16,7 @@ import {
 import { isAbsolute, join, parse, resolve } from 'node:path';
 import { isManagedFirstRecord } from '@qwen-code/qwen-code-core/utils/sessionStorageUtils.js';
 import { hasVerifiableInode } from '@qwen-code/qwen-code-core/utils/file-identity.js';
-import type { BackupFile, BackupStreamFile } from './engine.js';
+import type { BackupStreamFile } from './engine.js';
 import { isSessionBackupPath, sessionValidator } from './session-snapshot.js';
 
 export { isSessionBackupPath };
@@ -71,25 +71,6 @@ interface SourceOptions {
   includeSessions?: boolean;
 }
 
-export async function collectBackupFiles(
-  options: SourceOptions,
-): Promise<BackupFile[]> {
-  const files: BackupFile[] = [];
-  for await (const { path, source, size, chunks } of scan(
-    options,
-    256n * 1024n * 1024n,
-  )) {
-    const data = Buffer.alloc(size);
-    let offset = 0;
-    for await (const chunk of chunks) {
-      data.set(chunk, offset);
-      offset += chunk.length;
-    }
-    files.push({ path, source, data });
-  }
-  return files;
-}
-
 export function streamBackupFiles(
   options: SourceOptions,
 ): AsyncIterable<BackupStreamFile> {
@@ -139,7 +120,7 @@ async function* scan(
     initial?: BigIntStats,
   ): AsyncGenerator<BackupStreamFile> {
     const stat = initial ?? (await lstat(absolute, statOptions));
-    if (!stat.isFile() || stat.nlink !== 1n) return;
+    if (!stat.isFile()) return;
     for (const part of path.split('/')) {
       if (
         Buffer.byteLength(part) > 255 ||
@@ -230,6 +211,24 @@ async function* scan(
           if (managed) break;
         }
         if (managed) return;
+        if (!discarding && pendingLength > 0) {
+          try {
+            const tailLine =
+              parts.length === 1
+                ? parts[0]
+                : Buffer.concat(parts, pendingLength);
+            sessionValidator(path)(
+              Buffer.concat([tailLine, Buffer.from('\n')]),
+            );
+            if (isManagedFirstRecord(JSON.parse(tailLine.toString('utf8')))) {
+              if (!size) return;
+            } else {
+              size = length;
+            }
+          } catch {
+            // An unfinished final record without a newline is omitted.
+          }
+        }
         stable = await file.stat(statOptions);
         checkIdentity(opened, stable);
         if (!size) throw new Error('No complete session records');

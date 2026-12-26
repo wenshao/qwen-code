@@ -494,3 +494,66 @@ it('reports actual restored sources without claiming Managed exclusion on older 
     ),
   ).toBe(true);
 });
+
+it('round trips hard-linked indexed memories and a final record without newline', async () => {
+  const memories = path.join(runtime, 'memories');
+  const body =
+    '---\ntype: user\nname: linked\ndescription: test\n---\nhard body\n';
+  await fs.writeFile(path.join(memories, 'general.md'), body);
+  await fs.link(
+    path.join(memories, 'general.md'),
+    path.join(memories, 'linked.md'),
+  );
+  await rebuildAutoMemoryIndexAtRoot(memories, 'user');
+  const id = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+  const record =
+    JSON.stringify({
+      sessionId: id,
+      uuid: 'u-tail',
+      parentUuid: null,
+      timestamp: '2026-12-26T00:00:00Z',
+      cwd: '/demo',
+      version: '1',
+      type: 'user',
+    }) + '\n\n';
+  const withoutFinalNewline = record.slice(0, -2);
+  const transcriptRel = `projects/demo/chats/${id}.jsonl`;
+  await fs.mkdir(path.join(runtime, 'projects', 'demo', 'chats'), {
+    recursive: true,
+  });
+  await fs.writeFile(
+    path.join(runtime, transcriptRel),
+    record + withoutFinalNewline,
+  );
+  await run('init', '--to', target);
+  const created = await run('create', '--to', target, '--include-sessions');
+  expect(created.fileCount).toBe(6);
+  await fs.rm(home, { recursive: true });
+  await fs.rm(runtime, { recursive: true });
+  const to = path.join(root, 'restored-hardlink');
+  await run('restore', created.snapshotId, '--from', target, '--to', to);
+  expect(
+    await fs.readFile(path.join(to, 'memories', 'general.md'), 'utf8'),
+  ).toBe(body);
+  expect(
+    await fs.readFile(path.join(to, 'memories', 'linked.md'), 'utf8'),
+  ).toBe(body);
+  expect(
+    await fs.readFile(path.join(to, 'memories', 'MEMORY.md'), 'utf8'),
+  ).toContain('linked.md');
+  expect(await fs.readFile(path.join(to, transcriptRel), 'utf8')).toBe(
+    record + withoutFinalNewline,
+  );
+});
+
+it('includes the underlying cause message in failed-step errors', async () => {
+  const error = await run(
+    'list',
+    '--from',
+    path.join(root, 'nonexistent'),
+  ).then(
+    () => undefined,
+    (e: unknown) => e as Error,
+  );
+  expect(error?.message).toMatch(/^Backup failed to .+\..+\(.+\)/);
+});
