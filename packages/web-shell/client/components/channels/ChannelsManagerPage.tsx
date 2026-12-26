@@ -7,6 +7,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -157,6 +158,14 @@ function badgeVariant(
   return 'outline';
 }
 
+function deepActiveElement(): Element | null {
+  let active = document.activeElement;
+  while (active?.shadowRoot?.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  return active;
+}
+
 export function ChannelsManagerPage({
   channelSetupTypes,
   onClose,
@@ -242,6 +251,7 @@ export function ChannelsManagerPage({
   }>();
   const [methodPlatformType, setMethodPlatformType] = useState<string>();
   const methodTrigger = useRef<HTMLButtonElement | null>(null);
+  const platformSection = useRef<HTMLElement>(null);
   const platformHeading = useRef<HTMLHeadingElement>(null);
   const configuredHeading = useRef<HTMLHeadingElement>(null);
   const getPlatformName = (platform: { type: string; displayName: string }) => {
@@ -378,6 +388,51 @@ export function ChannelsManagerPage({
     }
     return [...groups.values()];
   }, [manageableTypes, channelSetupTypes]);
+  const platformHadFocus = useRef(false);
+  useEffect(() => {
+    const resolveEventTarget = (event: Event) => {
+      const path =
+        typeof event.composedPath === 'function' ? event.composedPath() : [];
+      return path[0] ?? event.target;
+    };
+    const trackPlatformFocus = (event: Event) => {
+      const target = resolveEventTarget(event);
+      platformHadFocus.current =
+        target instanceof Node &&
+        Boolean(platformSection.current?.contains(target));
+    };
+    const handlePointerDown = (event: Event) => {
+      const target = resolveEventTarget(event);
+      if (
+        !(target instanceof Node && platformSection.current?.contains(target))
+      ) {
+        platformHadFocus.current = false;
+      }
+    };
+    document.addEventListener('focusin', trackPlatformFocus);
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    return () => {
+      document.removeEventListener('focusin', trackPlatformFocus);
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (!platformHadFocus.current) return;
+    const active = deepActiveElement();
+    const focusInsidePlatforms =
+      active !== null &&
+      active !== document.body &&
+      platformSection.current?.contains(active) === true &&
+      !(active instanceof HTMLButtonElement && active.disabled);
+    if (focusInsidePlatforms) return;
+    if (platformSection.current) {
+      platformHeading.current?.focus();
+      platformHadFocus.current = Boolean(platformHeading.current);
+    } else {
+      configuredHeading.current?.focus();
+      platformHadFocus.current = false;
+    }
+  });
   const methodChoices =
     canManage && snapshot
       ? platformGroups.find((platform) => platform.type === methodPlatformType)
@@ -925,6 +980,7 @@ export function ChannelsManagerPage({
 
         {platformGroups.length > 0 ? (
           <section
+            ref={platformSection}
             className={`${styles.section} ${styles.platformSection}`}
             aria-labelledby="channel-platforms"
           >
@@ -942,7 +998,7 @@ export function ChannelsManagerPage({
               </p>
             </div>
             <ChannelPlatformPicker
-              key={activeWorkspaceCwd}
+              key={selectedManagementWorkspace?.cwd}
               platforms={platformGroups}
               disabled={!canManage || !snapshot}
               getPlatformName={getPlatformName}

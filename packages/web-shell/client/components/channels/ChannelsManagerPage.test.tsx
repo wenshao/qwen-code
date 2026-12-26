@@ -406,6 +406,117 @@ describe('ChannelsManagerPage', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
+  it('moves focus from the search input when the host hides the platform section', async () => {
+    await renderPage('en');
+    const input = container.querySelector<HTMLInputElement>(
+      'input[type="search"]',
+    )!;
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    await renderPage('en', { channelSetupTypes: [] });
+    expect(container.querySelector('input[type="search"]')).toBeNull();
+    await vi.waitFor(() => {
+      expect(document.activeElement).toBe(
+        container.querySelector('#configured-channels'),
+      );
+    });
+  });
+
+  it('preserves focus outside the platform section when the host hides it', async () => {
+    await renderPage('en');
+    const input = container.querySelector<HTMLInputElement>(
+      'input[type="search"]',
+    )!;
+    input.focus();
+    expect(document.activeElement).toBe(input);
+    const refresh = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button'),
+    ).find((button) => button.textContent?.trim() === 'Refresh')!;
+    refresh.focus();
+    expect(document.activeElement).toBe(refresh);
+    await renderPage('en', { channelSetupTypes: [] });
+    expect(container.querySelector('input[type="search"]')).toBeNull();
+    await vi.waitFor(() => {
+      expect(document.activeElement).toBe(refresh);
+    });
+  });
+
+  it('moves focus to the platform heading when filtering removes the focused platform', async () => {
+    await renderPage('en');
+    const card = container.querySelector<HTMLButtonElement>(
+      '[data-testid="channel-platform-dingtalk"]',
+    )!;
+    card.focus();
+    expect(document.activeElement).toBe(card);
+    await renderPage('en', { channelSetupTypes: ['feishu'] });
+    expect(
+      container.querySelector('[data-testid="channel-platform-dingtalk"]'),
+    ).toBeNull();
+    expect(
+      container.querySelector('[data-testid="channel-platform-feishu"]'),
+    ).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(document.activeElement).toBe(
+        container.querySelector('#channel-platforms'),
+      );
+    });
+  });
+
+  it('moves focus to the platform heading when the focused platform becomes disabled', async () => {
+    await renderPage('en');
+    const card = container.querySelector<HTMLButtonElement>(
+      '[data-testid="channel-platform-dingtalk"]',
+    )!;
+    card.focus();
+    expect(document.activeElement).toBe(card);
+    workspaceState.current.token = '';
+    await renderPage('en');
+    expect(card.disabled).toBe(true);
+    await vi.waitFor(() => {
+      expect(document.activeElement).toBe(
+        container.querySelector('#channel-platforms'),
+      );
+    });
+  });
+
+  it('moves focus from search when hiding the platform section inside a shadow root', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const shadow = host.attachShadow({ mode: 'open' });
+    const shadowContainer = document.createElement('div');
+    shadow.appendChild(shadowContainer);
+    const shadowRoot = createRoot(shadowContainer);
+    try {
+      await act(async () => {
+        shadowRoot.render(
+          <I18nProvider language="en">
+            <ChannelsManagerPage onClose={vi.fn()} />
+          </I18nProvider>,
+        );
+      });
+      const input = shadowContainer.querySelector<HTMLInputElement>(
+        'input[type="search"]',
+      )!;
+      input.focus();
+      expect(shadow.activeElement).toBe(input);
+      await act(async () => {
+        shadowRoot.render(
+          <I18nProvider language="en">
+            <ChannelsManagerPage onClose={vi.fn()} channelSetupTypes={[]} />
+          </I18nProvider>,
+        );
+      });
+      await vi.waitFor(() => {
+        expect(shadow.activeElement).toBe(
+          shadowContainer.querySelector('#configured-channels'),
+        );
+      });
+    } finally {
+      act(() => shadowRoot.unmount());
+      host.remove();
+    }
+  });
+
   it('returns focus to the triggering platform when the method dialog is dismissed', async () => {
     channelState.current.catalog.push(webhookType);
     await renderPage();
