@@ -25,14 +25,14 @@
 - **启用条件与同源边界**：
   - 统一 Web Shell（`App.tsx` 经 `AppPersonalWorkerBridge.tsx`）：仅在存在 `managedAgentProvider` 且页面具备 `<meta name="qwen-managed-app" content="true">`（`hasManagedAppMarker()`）时启用。请求严格绑定到托管本机页面源（`window.location.origin`）及对应本机令牌，切换至远端 fan-out 守护进程工作区时绝不把管理请求或令牌发往远端主机。
   - 独立托管模式（`ManagedStandaloneApp.tsx` -> `ManagedAgentWebShell.tsx`）：在 `/managed/boot` 返回 `localOpsAvailable === true` 时启用，复用 `localOpsRequest`。
-  - 外层禁用态 Provider（`enabled={false}`）不会屏蔽内层启用态 Provider；`request` 通过 ref 稳定引用防止未 memo 回调触发死循环；`scopeKey` 或 `enabled` 变更时会重置缓存的节点/工作区状态。
+  - 外层禁用态 Provider（`enabled={false}`）不会屏蔽内层启用态 Provider；`request` 通过 ref 稳定引用防止未 memo 回调触发死循环；`scopeKey` 或 `enabled` 变更时会重置缓存的节点/工作区状态并中止在途请求。Catalog 上下文暴露 `scopeKey`，消费者据此清理挂起的绑定对话框并重置 `executionTarget`，防止在身份 A 下选中的节点被提交到身份 B 的请求器；`ManagedAgentWebShell` 另以 WeakMap 为 `personalWorkerRequester` 生成稳定身份标识并入 `scopeKey`，使宿主更换请求器时也能重新拉取目录。
   - 未包裹启用态 Provider 时，`usePersonalWorkerCatalog()` 返回零网络请求的默认上下文。
 - **元数据解析（`personal-worker-workspace-meta.ts`）**：
-  - 将 `/v1/personal-workers/workspaces`（`PersonalWorkspaceRecord`）与 `/v1/personal-workers/nodes`（`WorkerGatewayNode`）关联，解析 `nodeId`、`nodeDisplayName`、`nodeState`（`ONLINE | DRAINING | OFFLINE | REVOKED`）与 `canonicalRoot`。
+  - 将 `/v1/personal-workers/workspaces`（`PersonalWorkspaceRecord`）与 `/v1/personal-workers/nodes?includeRevoked=true`（`WorkerGatewayNode`）关联，解析 `nodeId`、`nodeDisplayName`、`nodeState`（`ONLINE | DRAINING | OFFLINE | REVOKED`）与 `canonicalRoot`。纳入已吊销节点使这些节点上的工作区仍显示节点名称、本地化「已吊销」标签与红色状态圆点，而不是原始 nodeId 配健康蓝点；已吊销节点在目标选择器中仍禁用不可选。仅当请求源自页面所在 daemon（`isPageOriginDaemon`）时才用 `notifyWorkspaceBound` 更新 App 级 catalog，避免聚焦的扇出主机污染本机目录。
   - **`pw_` 前缀兜底降级**：Personal Worker 工作区 ID 严格匹配 `/^pw_[a-f0-9]{16}$/`。即使网关元数据尚未返回或暂时报错（HTTP 503 / 网络异常），符合该格式的 `pw_` 工作区仍会被识别为远程 Worker 工作区、不会伪装成本机工作区，同时任意非 16 位十六进制的 `pw_*` ID 也不会被误标。
 - **跨界面实时同步**：
   - `notifyWorkspaceBound(workspace)` 会立即乐观写入新绑定的 `PersonalWorkspaceRecord`（首帧即可显示节点名与远端路径），触发 `notifyManagedWorkspaceRefresh(provider.storageKey)` 刷新 `ManagedWorkspaceNavigation` 与 `WorkspaceBindingCreator`，并异步刷新节点/工作区目录。
-  - `DaemonStatusDialog` 将 `RemoteComputeNodesCard` 的 `onWorkspaceCreated` 接入 `notifyWorkspaceBound`，同时 `RemoteComputeNodesCard` 内的节点变更操作（配对、排空/恢复、探测、移除）会调用 `notifyPersonalWorkerCatalogRefresh()`，确保在「状态与连接」中的操作立即同步到侧边栏与创建弹窗。
+  - `DaemonStatusDialog` 仅在卡片请求来源为页面所在 daemon（`isPageOriginDaemon(workspace.baseUrl)`）时将 `RemoteComputeNodesCard` 的 `onWorkspaceCreated` 接入 `notifyWorkspaceBound`，同时 `RemoteComputeNodesCard` 内的节点变更操作（配对、排空/恢复、探测、移除）会调用 `notifyPersonalWorkerCatalogRefresh()`，确保在「状态与连接」中的操作立即同步到侧边栏与创建弹窗。
 
 ### 2. 统一工作区创建入口（`WorkspaceExecutionTargetSection`）
 
@@ -46,7 +46,9 @@
   - 切换到 **远程 Worker 节点** 时隐藏本机路径表单，按状态排序展示节点（`ONLINE` -> `DRAINING` -> `OFFLINE` -> `REVOKED`），自动预选首个在线节点，预览节点 `allowedRoots`，并对离线/排空/已吊销节点禁用选择并显示明确状态徽标。
   - 点击 **在 \<节点\> 上绑定目录** 后无缝移交至既有的 `WorkerWorkspaceBindDialog`，移交期间保持输入区 `dialogOpen` 防止焦点被背景抢走，并在创建视图失活时自动清理残留的绑定节点状态。
   - 若所有已配对节点均离线/排空，展示明确提示、禁用继续按钮，并提供「刷新节点」操作。
-  - 节点查询临时失败时仅展示非阻塞状态提示，本机工作区仍可正常提交创建。
+  - 节点查询临时失败或首次失败（`catalog.error`）时，即使 `nodes` 为空或 `supported` 仍为 `null` 也会渲染 `WorkspaceExecutionTargetSection`，展示非阻塞状态提示与内联「刷新/重试」按钮，本机工作区仍可正常提交创建且保留当前 `executionTarget`。弹窗打开边沿的自动 `refresh()` 不再因先前 `supported === false` 被永久跳过，避免一次瞬时 404 永久关闭自动刷新。
+  - 移交生命周期与焦点：`WorkerWorkspaceBindDialog` 在关闭、切换节点或卸载时中止在途 `createWorkspace` 请求，中止后不再触发迟到的 `onWorkspaceCreated` 回调。App 级 `AppPersonalWorkerBindDialog` 在 `lockedWorkspaceCwd` 变为 true 时清空 `pendingBindWorkerNode`，避免程序化关闭后对话框死灰复燃。由 `WorkspaceBindingCreator` 打开子绑定对话框时，通过 `returnFocusRef` 在子对话框关闭后将键盘焦点还给「新建工作区」触发按钮。
+  - 宿主 `Source` 与执行目标互斥：在 `AddWorkspaceDialog` 中，当 `Source` 位置选择器选中远程计算机源（`location.remote`）时隐藏「本机 vs 远程 Worker」目标选择器，并在每次 `selectedLocation` 变化时将 `executionTarget` 重置为 `local`，杜绝显示「This machine」却提交到远程计算机的误标。
 
 ### 3. 本地与远程 Worker 身份标识
 

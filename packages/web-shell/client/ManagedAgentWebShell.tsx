@@ -113,6 +113,26 @@ function HostNavigationSlot({
 }
 
 /** Change productScope with tenant/actor identity so saved selections and output caches are discarded. */
+
+const personalWorkerRequesterIds = new WeakMap<object, number>();
+let nextPersonalWorkerRequesterId = 0;
+
+function personalWorkerRequesterScopePart(requester: unknown): string {
+  if (
+    !requester ||
+    (typeof requester !== 'function' && typeof requester !== 'object')
+  ) {
+    return '';
+  }
+  const key = requester as object;
+  let id = personalWorkerRequesterIds.get(key);
+  if (!id) {
+    id = ++nextPersonalWorkerRequesterId;
+    personalWorkerRequesterIds.set(key, id);
+  }
+  return `:req${id}`;
+}
+
 export interface ManagedAgentWebShellProps
   extends Omit<JavaManagedAgentProviderOptions, 'baseUrl'>,
     ManagedSessionsNavigationProps {
@@ -563,7 +583,7 @@ function ManagedAgentWebShellRoot(props: ManagedAgentWebShellProps) {
                             <PersonalWorkerCatalogProvider
                               enabled={Boolean(props.personalWorkerRequester)}
                               request={props.personalWorkerRequester}
-                              scopeKey={provider.storageKey}
+                              scopeKey={`${provider.storageKey}${personalWorkerRequesterScopePart(props.personalWorkerRequester)}`}
                               managedProviderStorageKey={provider.storageKey}
                             >
                               <ManagedSessionsPage

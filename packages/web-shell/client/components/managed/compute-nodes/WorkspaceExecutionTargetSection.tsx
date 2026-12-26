@@ -245,9 +245,28 @@ export const WorkspaceExecutionTargetSection = React.forwardRef<
       </Field>
 
       {error && (
-        <p role="status" className="text-xs text-muted-foreground">
-          {copy.nodeLookupFailed}
-        </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <p role="status" className="min-w-0 flex-1">
+            {copy.nodeLookupFailed}
+          </p>
+          {onRefreshNodes && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="shrink-0"
+              disabled={disabled || loading}
+              onClick={onRefreshNodes}
+              data-testid="workspace-remote-error-refresh"
+            >
+              <RefreshCwIcon
+                className={cn('me-1.5 size-3.5', loading && 'animate-spin')}
+                aria-hidden="true"
+              />
+              {loading ? copy.refreshingNodes : copy.refreshNodes}
+            </Button>
+          )}
+        </div>
       )}
 
       {target === 'remote-worker' && (

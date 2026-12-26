@@ -46,6 +46,7 @@ export interface PersonalWorkerCatalogValue {
     workspaceId: string | undefined,
   ) => PersonalWorkerWorkspaceMeta | undefined;
   readonly client: WorkerGatewayClient | null;
+  readonly scopeKey?: string;
   readonly refresh: () => void;
   readonly notifyWorkspaceBound: (workspace: PersonalWorkspaceRecord) => void;
 }
@@ -96,7 +97,6 @@ export function usePersonalWorkerCatalogController({
   const hasActiveParent = outerCatalog.active;
   const effectiveEnabled = enabled && !hasActiveParent;
 
-  // Keep request in a ref so unmemoized callers do not trigger reload loops.
   const requestRef = useRef(request);
   requestRef.current = request;
 
@@ -157,7 +157,10 @@ export function usePersonalWorkerCatalogController({
     setError(null);
 
     try {
-      const nodeResult = await client.listNodes({ signal: controller.signal });
+      const nodeResult = await client.listNodes({
+        signal: controller.signal,
+        includeRevoked: true,
+      });
       if (controller.signal.aborted) return;
       if (!nodeResult.supported) {
         setSupported(false);
@@ -251,6 +254,7 @@ export function usePersonalWorkerCatalogController({
       hasPersonalWorkerContext,
       getWorkspaceMeta,
       client,
+      scopeKey,
       refresh,
       notifyWorkspaceBound,
     };
@@ -264,6 +268,7 @@ export function usePersonalWorkerCatalogController({
     hasPersonalWorkerContext,
     getWorkspaceMeta,
     client,
+    scopeKey,
     refresh,
     notifyWorkspaceBound,
   ]);

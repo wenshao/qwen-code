@@ -29279,13 +29279,12 @@ export function App({
                 )}
               />
             ))}
-          {!lockedWorkspaceCwd && (
-            <AppPersonalWorkerBindDialog
-              bridge={personalWorkerBridge}
-              showAddWorkspaceDialog={showAddWorkspaceDialog}
-              onSelectManagedWorkspace={handleSelectManagedWorkspace}
-            />
-          )}
+          <AppPersonalWorkerBindDialog
+            bridge={personalWorkerBridge}
+            showAddWorkspaceDialog={showAddWorkspaceDialog}
+            onSelectManagedWorkspace={handleSelectManagedWorkspace}
+            lockedWorkspaceCwd={Boolean(lockedWorkspaceCwd)}
+          />
           {scratchOutcomeUnknown !== 'clear' && (
             <DialogShell
               title={t('sidebar.scratchOutcomeUnknownTitle')}

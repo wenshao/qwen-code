@@ -1,0 +1,498 @@
+/** @vitest-environment jsdom */
+/**
+ * @license
+ * Copyright 2026 Qwen Team
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { act, useState } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { I18nProvider } from '../../../i18n';
+import { WebShellPortalRootContext } from '../../../portalRoot';
+import { isPageOriginDaemon } from '../../../config/daemon';
+import { AddWorkspaceDialog } from '../../dialogs/AddWorkspaceDialog';
+import {
+  PersonalWorkerCatalogProvider,
+  usePersonalWorkerCatalog,
+} from './PersonalWorkerCatalogProvider';
+import {
+  AppPersonalWorkerBindDialog,
+  type AppPersonalWorkerBridge,
+} from './AppPersonalWorkerBridge';
+import { formatPersonalWorkerBadgeText } from './personal-worker-workspace-meta';
+import { getWorkerWorkspaceMessages } from './worker-workspace-messages';
+import { useWorkspaceBindingWorkerSupport } from '../WorkspaceBindingWorkerSupport';
+import { WorkerWorkspaceBindDialog } from './WorkerWorkspaceBindDialog';
+import {
+  flushMicrotasks,
+  jsonResponse,
+  makePersonalWorkspace,
+  makeWorkerNode,
+} from './personal-worker-test-fixtures';
+import type {
+  PersonalWorkspaceRecord,
+  WorkerGatewayClient,
+  WorkerGatewayRequester,
+} from './worker-gateway-client';
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+function SupportHarness({
+  creationInteractive = true,
+}: {
+  readonly creationInteractive?: boolean;
+}) {
+  const catalog = usePersonalWorkerCatalog();
+  const support = useWorkspaceBindingWorkerSupport({
+    providerStorageKey: 'provider:audit-regression',
+    items: [],
+    workspaceDialogOpen: true,
+    directoryPickerOpen: false,
+    creationInteractive,
+    hasPendingWorkspace: false,
+    busy: false,
+    managedModeLabel: 'Managed',
+    onRefreshRevision: () => {},
+    onCloseDirectoryPicker: () => {},
+    onCloseWorkspaceDialog: () => {},
+    onBoundWorkspace: () => {},
+  });
+  return (
+    <div>
+      <div data-testid="catalog-error">{catalog.error ?? ''}</div>
+      <div data-testid="catalog-node-count">{catalog.nodes.length}</div>
+      <div data-testid="support-bind-open">
+        {String(support.bindDialogOpen)}
+      </div>
+      {support.targetSectionNode}
+      {support.bindDialogNode}
+    </div>
+  );
+}
+
+describe('Personal Worker UX audit regressions', () => {
+  let host: HTMLDivElement;
+  let portal: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    host = document.createElement('div');
+    portal = document.createElement('div');
+    document.body.appendChild(host);
+    document.body.appendChild(portal);
+    root = createRoot(host);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+      await new Promise((r) => setTimeout(r, 60));
+    });
+    host.remove();
+    portal.remove();
+    document.body.innerHTML = '';
+  });
+
+  it('shows a non-blocking retry notice when initial node lookup fails and recovers on retry', async () => {
+    let failNodes = true;
+    const onlineNode = makeWorkerNode();
+    const request = vi.fn<WorkerGatewayRequester>(async (path) => {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
+        return failNodes
+          ? jsonResponse({ error: { message: 'gateway down' } }, 503)
+          : jsonResponse({ nodes: [onlineNode] });
+      }
+      return jsonResponse({ workspaces: [] });
+    });
+
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <PersonalWorkerCatalogProvider
+              enabled
+              request={request}
+              scopeKey="err-a"
+            >
+              <SupportHarness />
+            </PersonalWorkerCatalogProvider>
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await flushMicrotasks();
+
+    expect(
+      document.querySelector('[data-testid="catalog-error"]')?.textContent,
+    ).toBeTruthy();
+    expect(
+      document.querySelector('[data-testid="workspace-execution-target"]'),
+    ).not.toBeNull();
+    const retry = document.querySelector(
+      '[data-testid="workspace-remote-error-refresh"]',
+    ) as HTMLButtonElement | null;
+    expect(retry).not.toBeNull();
+
+    failNodes = false;
+    await act(async () => {
+      retry!.click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    await flushMicrotasks();
+    expect(
+      document.querySelector('[data-testid="catalog-error"]')?.textContent,
+    ).toBe('');
+    expect(
+      document.querySelector('[data-testid="catalog-node-count"]')?.textContent,
+    ).toBe('1');
+  });
+
+  it('clears an open child bind dialog when catalog scopeKey changes', async () => {
+    const onlineNode = makeWorkerNode({
+      capabilities: ['files/1', 'fg-shell/1'],
+    });
+    const request = vi.fn<WorkerGatewayRequester>(async (path) => {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
+        return jsonResponse({ nodes: [onlineNode] });
+      }
+      return jsonResponse({ workspaces: [] });
+    });
+
+    const renderTree = (scopeKey: string) => (
+      <WebShellPortalRootContext.Provider value={portal}>
+        <I18nProvider language="en">
+          <PersonalWorkerCatalogProvider
+            enabled
+            request={request}
+            scopeKey={scopeKey}
+          >
+            <SupportHarness />
+          </PersonalWorkerCatalogProvider>
+        </I18nProvider>
+      </WebShellPortalRootContext.Provider>
+    );
+
+    await act(async () => {
+      root.render(renderTree('scope-a'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await flushMicrotasks();
+
+    await act(async () => {
+      (
+        document.querySelector(
+          '[data-testid="workspace-target-remote-worker"]',
+        ) as HTMLButtonElement
+      ).click();
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    const continueBtn = document.querySelector(
+      '[data-testid="workspace-remote-continue-bind"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      continueBtn.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(
+      document.querySelector('[data-testid="worker-workspace-bind-dialog"]'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      root.render(renderTree('scope-b'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await flushMicrotasks();
+    expect(
+      document.querySelector('[data-testid="worker-workspace-bind-dialog"]'),
+    ).toBeNull();
+  });
+
+  it('requests includeRevoked=true and renders revoked node display name and revoked state on badges', async () => {
+    const revokedNode = makeWorkerNode({
+      nodeId: 'wn_revoked_99',
+      displayName: 'Revoked Mac',
+      status: 'REVOKED',
+      online: false,
+      onlineState: 'OFFLINE',
+    });
+    const record = makePersonalWorkspace({ nodeId: 'wn_revoked_99' });
+    let sawIncludeRevoked = false;
+    const request = vi.fn<WorkerGatewayRequester>(async (path) => {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
+        if (path.includes('includeRevoked=true')) sawIncludeRevoked = true;
+        return jsonResponse({ nodes: [revokedNode] });
+      }
+      if (path === '/v1/personal-workers/workspaces') {
+        return jsonResponse({ workspaces: [record] });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    function MetaProbe() {
+      const catalog = usePersonalWorkerCatalog();
+      const meta = catalog.getWorkspaceMeta(record.workspaceId);
+      const text = meta
+        ? formatPersonalWorkerBadgeText(meta, getWorkerWorkspaceMessages('en'))
+        : '';
+      return <div data-testid="meta-out">{JSON.stringify({ meta, text })}</div>;
+    }
+
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <PersonalWorkerCatalogProvider
+              enabled
+              request={request}
+              scopeKey="rev"
+            >
+              <MetaProbe />
+            </PersonalWorkerCatalogProvider>
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await flushMicrotasks();
+
+    expect(sawIncludeRevoked).toBe(true);
+    const parsed = JSON.parse(
+      document.querySelector('[data-testid="meta-out"]')?.textContent ?? '{}',
+    );
+    expect(parsed.meta.nodeState).toBe('REVOKED');
+    expect(parsed.meta.nodeDisplayName).toBe('Revoked Mac');
+    expect(parsed.text).toContain('Revoked Mac');
+    expect(parsed.text.length).toBeGreaterThan('Revoked Mac'.length);
+  });
+
+  it('aborts in-flight createWorkspace on programmatic close and blocks stale callback', async () => {
+    const node = makeWorkerNode();
+    let capturedSignal: AbortSignal | undefined;
+    let resolveCreate: ((value: PersonalWorkspaceRecord) => void) | undefined;
+    const createWorkspace = vi.fn(
+      (_body: unknown, signal?: AbortSignal) =>
+        new Promise<PersonalWorkspaceRecord>((resolve) => {
+          capturedSignal = signal;
+          resolveCreate = resolve;
+        }),
+    );
+    const client = { createWorkspace } as unknown as WorkerGatewayClient;
+    const onCreated = vi.fn();
+
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <WorkerWorkspaceBindDialog
+              open
+              onOpenChange={() => {}}
+              node={node}
+              client={client}
+              onWorkspaceCreated={onCreated}
+            />
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const dialog = document.querySelector(
+      '[data-testid="worker-workspace-bind-dialog"]',
+    )!;
+    const form = dialog.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(
+        new Event('submit', { bubbles: true, cancelable: true }),
+      );
+      await new Promise((r) => setTimeout(r, 10));
+    });
+    expect(createWorkspace).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <WorkerWorkspaceBindDialog
+              open={false}
+              onOpenChange={() => {}}
+              node={node}
+              client={client}
+              onWorkspaceCreated={onCreated}
+            />
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(capturedSignal?.aborted).toBe(true);
+
+    await act(async () => {
+      resolveCreate?.(makePersonalWorkspace());
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(onCreated).not.toHaveBeenCalled();
+  });
+
+  it('AppPersonalWorkerBindDialog clears pending node on lockedWorkspaceCwd so it does not resurrect', async () => {
+    const node = makeWorkerNode();
+    const client = {
+      createWorkspace: vi.fn(),
+    } as unknown as WorkerGatewayClient;
+    function Harness({ locked }: { readonly locked: boolean }) {
+      const [pendingNode, setPendingNode] = useState(node);
+      const bridge = {
+        pendingBindWorkerNode: pendingNode,
+        catalog: {
+          client,
+          supported: true,
+          refresh: () => {},
+          notifyWorkspaceBound: () => {},
+        },
+        closeBindDialog: () => setPendingNode(null),
+      } as unknown as AppPersonalWorkerBridge;
+      return (
+        <AppPersonalWorkerBindDialog
+          bridge={bridge}
+          showAddWorkspaceDialog={false}
+          onSelectManagedWorkspace={() => {}}
+          lockedWorkspaceCwd={locked}
+        />
+      );
+    }
+
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <Harness locked={false} />
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(
+      document.querySelector('[data-testid="worker-workspace-bind-dialog"]'),
+    ).not.toBeNull();
+
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <Harness locked={true} />
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <Harness locked={false} />
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(
+      document.querySelector('[data-testid="worker-workspace-bind-dialog"]'),
+    ).toBeNull();
+  });
+
+  it('hides Local radio when AddWorkspaceDialog Source is a remote computer and restores on local switch', async () => {
+    const node = makeWorkerNode();
+    const locations = [
+      { origin: window.location.origin, label: 'This machine', remote: false },
+      {
+        origin: 'https://remote-pc.example:4170',
+        label: 'Remote PC B',
+        remote: true,
+      },
+    ];
+    const remoteWorkerTarget = { nodes: [node], onSelectRemoteNode: () => {} };
+    const renderDialog = (selectedLocation: string) => (
+      <I18nProvider language="en">
+        <AddWorkspaceDialog
+          onClose={() => {}}
+          onAdd={async () => {}}
+          browseDirectories
+          initialPath="/"
+          locations={locations}
+          selectedLocation={selectedLocation}
+          onLocationChange={() => {}}
+          remoteWorkerTarget={remoteWorkerTarget}
+        />
+      </I18nProvider>
+    );
+
+    await act(async () => {
+      root.render(renderDialog('https://remote-pc.example:4170'));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(
+      document.querySelector('[data-testid="workspace-target-local"]'),
+    ).toBeNull();
+
+    await act(async () => {
+      root.render(renderDialog(window.location.origin));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(
+      document.querySelector('[data-testid="workspace-target-local"]'),
+    ).not.toBeNull();
+  });
+
+  it('restores focus to returnFocusRef on close and uses isPageOriginDaemon for catalog writes', async () => {
+    const trigger = document.createElement('button');
+    trigger.textContent = 'New workspace trigger';
+    document.body.appendChild(trigger);
+    trigger.focus();
+    const node = makeWorkerNode();
+    const client = {
+      createWorkspace: vi.fn(),
+    } as unknown as WorkerGatewayClient;
+    const returnFocusRef = { current: trigger as HTMLElement };
+
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <WorkerWorkspaceBindDialog
+              open
+              onOpenChange={() => {}}
+              node={node}
+              client={client}
+              returnFocusRef={returnFocusRef}
+            />
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await act(async () => {
+      root.render(
+        <WebShellPortalRootContext.Provider value={portal}>
+          <I18nProvider language="en">
+            <WorkerWorkspaceBindDialog
+              open={false}
+              onOpenChange={() => {}}
+              node={node}
+              client={client}
+              returnFocusRef={returnFocusRef}
+            />
+          </I18nProvider>
+        </WebShellPortalRootContext.Provider>,
+      );
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    await flushMicrotasks();
+    expect(document.activeElement).toBe(trigger);
+
+    expect(isPageOriginDaemon('https://fanout-remote.example:4170')).toBe(
+      false,
+    );
+    expect(isPageOriginDaemon(window.location.origin)).toBe(true);
+  });
+});

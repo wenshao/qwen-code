@@ -38,13 +38,22 @@ export interface WorkerWorkspaceBindDialogProps {
   readonly fromWizard?: boolean;
   readonly client: WorkerGatewayClient;
   readonly onWorkspaceCreated?: (workspace: PersonalWorkspaceRecord) => void;
+  readonly returnFocusRef?: React.RefObject<HTMLElement | null>;
 }
 
 export const WorkerWorkspaceBindDialog = React.forwardRef<
   HTMLDivElement,
   WorkerWorkspaceBindDialogProps
 >(function WorkerWorkspaceBindDialog(
-  { open, onOpenChange, node, client, onWorkspaceCreated, fromWizard },
+  {
+    open,
+    onOpenChange,
+    node,
+    client,
+    onWorkspaceCreated,
+    fromWizard,
+    returnFocusRef,
+  },
   ref,
 ) {
   const copy = useComputeNodesMessages();
@@ -72,6 +81,7 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
   currentNodeIdRef.current = nodeId;
   const probeSeqRef = useRef(0);
   const probeAbortRef = useRef<AbortController | null>(null);
+  const createAbortRef = useRef<AbortController | null>(null);
 
   const cancelInFlightProbe = useCallback(() => {
     probeSeqRef.current += 1;
@@ -85,6 +95,9 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
     probeSeqRef.current += 1;
     probeAbortRef.current?.abort();
     probeAbortRef.current = null;
+    createAbortRef.current?.abort();
+    createAbortRef.current = null;
+    setCreateBusy(false);
     setProbeBusy(false);
     setProbeState(null);
     if (!open || !nodeId) return;
@@ -99,6 +112,7 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
     () => () => {
       probeSeqRef.current += 1;
       probeAbortRef.current?.abort();
+      createAbortRef.current?.abort();
     },
     [],
   );
@@ -175,13 +189,20 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
     const requestPath = activeProbe?.canonicalPath ?? inputPathAtSubmit;
     setCreateBusy(true);
     setError(null);
+    createAbortRef.current?.abort();
+    const controller = new AbortController();
+    createAbortRef.current = controller;
     try {
-      const workspace = await client.createWorkspace({
-        nodeId: requestNodeId,
-        path: requestPath,
-        ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
-        isolationClass,
-      });
+      const workspace = await client.createWorkspace(
+        {
+          nodeId: requestNodeId,
+          path: requestPath,
+          ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
+          isolationClass,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
       onWorkspaceCreated?.(workspace);
       if (
         currentNodeIdRef.current === requestNodeId &&
@@ -190,6 +211,7 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
         setCreatedWorkspace(workspace);
       }
     } catch (failure) {
+      if (controller.signal.aborted) return;
       if (
         currentNodeIdRef.current === requestNodeId &&
         currentPathRef.current === inputPathAtSubmit
@@ -197,7 +219,12 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
         setError(formatWorkerGatewayError(failure, copy));
       }
     } finally {
-      setCreateBusy(false);
+      if (!controller.signal.aborted) {
+        setCreateBusy(false);
+        if (createAbortRef.current === controller) {
+          createAbortRef.current = null;
+        }
+      }
     }
   };
 
@@ -226,6 +253,13 @@ export const WorkerWorkspaceBindDialog = React.forwardRef<
         ref={ref}
         data-testid="worker-workspace-bind-dialog"
         className="sm:max-w-lg"
+        onCloseAutoFocus={(event) => {
+          const target = returnFocusRef?.current;
+          if (target && target.isConnected) {
+            event.preventDefault();
+            target.focus();
+          }
+        }}
       >
         <form
           className="min-w-0"

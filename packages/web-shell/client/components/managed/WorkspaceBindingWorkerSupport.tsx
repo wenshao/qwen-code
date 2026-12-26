@@ -4,7 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import type { WorkspaceSelectorOption } from '../WorkspaceSelector';
 import type { AddWorkspaceRemoteWorkerTarget } from '../dialogs/AddWorkspaceDialog';
 import { usePersonalWorkerCatalog } from './compute-nodes/PersonalWorkerCatalogProvider';
@@ -42,6 +49,7 @@ export interface WorkspaceBindingWorkerSupportOptions {
   readonly onCloseWorkspaceDialog: () => void;
   readonly onWorkspaceCreationOpenChange?: (open: boolean) => void;
   readonly onBoundWorkspace: (workspace: PersonalWorkspaceRecord) => void;
+  readonly returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 export function useWorkspaceBindingWorkerSupport({
@@ -58,6 +66,7 @@ export function useWorkspaceBindingWorkerSupport({
   onCloseWorkspaceDialog,
   onWorkspaceCreationOpenChange,
   onBoundWorkspace,
+  returnFocusRef,
 }: WorkspaceBindingWorkerSupportOptions) {
   const catalog = usePersonalWorkerCatalog();
   const workerCopy = useWorkerWorkspaceMessages();
@@ -79,6 +88,11 @@ export function useWorkspaceBindingWorkerSupport({
 
   // Clear stale bind dialog state when creation UI is deactivated or client disappears (C5, S2).
   useEffect(() => {
+    setBindWorkerNode(null);
+    setExecutionTarget('local');
+  }, [catalog.scopeKey]);
+
+  useEffect(() => {
     if (!creationInteractive || !catalog.client) {
       setBindWorkerNode(null);
     }
@@ -89,24 +103,27 @@ export function useWorkspaceBindingWorkerSupport({
   const prevOpenRef = useRef(isCreationSurfaceOpen);
   const refreshCatalogRef = useRef(catalog.refresh);
   refreshCatalogRef.current = catalog.refresh;
-  const supportedRef = useRef(catalog.supported);
-  supportedRef.current = catalog.supported;
   useEffect(() => {
     if (!workspaceDialogOpen) {
       setExecutionTarget('local');
     }
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = isCreationSurfaceOpen;
-    if (!wasOpen && isCreationSurfaceOpen && supportedRef.current !== false) {
+    if (!wasOpen && isCreationSurfaceOpen) {
       refreshCatalogRef.current();
     }
   }, [workspaceDialogOpen, isCreationSurfaceOpen]);
 
   useEffect(() => {
-    if (executionTarget === 'remote-worker' && catalog.nodes.length === 0) {
+    if (
+      executionTarget === 'remote-worker' &&
+      catalog.nodes.length === 0 &&
+      !catalog.error &&
+      catalog.supported === true
+    ) {
       setExecutionTarget('local');
     }
-  }, [executionTarget, catalog.nodes.length]);
+  }, [executionTarget, catalog.nodes.length, catalog.error, catalog.supported]);
 
   const hasWorkerContext =
     catalog.hasPersonalWorkerContext ||
@@ -180,7 +197,11 @@ export function useWorkspaceBindingWorkerSupport({
   const directoryPickerRemoteWorkerTarget = useMemo<
     AddWorkspaceRemoteWorkerTarget | undefined
   >(() => {
-    if (catalog.supported !== true || !catalog.client || hasPendingWorkspace) {
+    if (
+      (catalog.supported !== true && !catalog.error) ||
+      !catalog.client ||
+      hasPendingWorkspace
+    ) {
       return undefined;
     }
     return {
@@ -207,10 +228,10 @@ export function useWorkspaceBindingWorkerSupport({
   ]);
 
   const showTargetSelector =
-    catalog.supported === true &&
     Boolean(catalog.client) &&
-    catalog.nodes.length > 0 &&
-    !hasPendingWorkspace;
+    !hasPendingWorkspace &&
+    (catalog.nodes.length > 0 || Boolean(catalog.error)) &&
+    (catalog.supported === true || Boolean(catalog.error));
 
   const showGatewayHint =
     catalog.supported === true &&
@@ -253,6 +274,7 @@ export function useWorkspaceBindingWorkerSupport({
         }}
         node={bindWorkerNode}
         client={catalog.client}
+        returnFocusRef={returnFocusRef}
         onWorkspaceCreated={(workspace) => {
           catalog.notifyWorkspaceBound(workspace);
           setBindWorkerNode(null);

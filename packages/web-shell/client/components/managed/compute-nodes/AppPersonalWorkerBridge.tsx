@@ -103,10 +103,8 @@ export function useAppPersonalWorkerBridge({
     useState<WorkerGatewayNode | null>(null);
 
   useEffect(() => {
-    if (!catalog.client) {
-      setPendingBindWorkerNode(null);
-    }
-  }, [catalog.client]);
+    setPendingBindWorkerNode(null);
+  }, [catalog.scopeKey]);
 
   const workerCopy = getWorkerWorkspaceMessages(selectedLanguage);
   const hasAnyPersonalWorkerContext =
@@ -121,7 +119,8 @@ export function useAppPersonalWorkerBridge({
     (
       closeAddWorkspaceDialog: () => void,
     ): AddWorkspaceRemoteWorkerTarget | undefined => {
-      if (catalog.supported !== true || !catalog.client) return undefined;
+      if (!catalog.client || (catalog.supported !== true && !catalog.error))
+        return undefined;
       return {
         loading: catalog.loading,
         error: catalog.error,
@@ -234,26 +233,35 @@ export function AppPersonalWorkerBindDialog({
   bridge,
   showAddWorkspaceDialog,
   onSelectManagedWorkspace,
+  lockedWorkspaceCwd = false,
 }: {
   readonly bridge: AppPersonalWorkerBridge;
   readonly showAddWorkspaceDialog: boolean;
   readonly onSelectManagedWorkspace: (workspaceId: string) => void;
+  readonly lockedWorkspaceCwd?: boolean;
 }) {
-  // Edge-triggered refresh only on closed -> open transitions when gateway is not unsupported (S6).
   const prevOpenRef = useRef(showAddWorkspaceDialog);
   const refreshRef = useRef(bridge.catalog.refresh);
   refreshRef.current = bridge.catalog.refresh;
-  const supportedRef = useRef(bridge.catalog.supported);
-  supportedRef.current = bridge.catalog.supported;
+  const closeBindDialog = bridge.closeBindDialog;
   useEffect(() => {
     const wasOpen = prevOpenRef.current;
     prevOpenRef.current = showAddWorkspaceDialog;
-    if (!wasOpen && showAddWorkspaceDialog && supportedRef.current !== false) {
+    if (!wasOpen && showAddWorkspaceDialog) {
       refreshRef.current();
     }
   }, [showAddWorkspaceDialog]);
 
-  if (!bridge.pendingBindWorkerNode || !bridge.catalog.client) return null;
+  useEffect(() => {
+    if (lockedWorkspaceCwd) closeBindDialog();
+  }, [lockedWorkspaceCwd, closeBindDialog]);
+
+  if (
+    lockedWorkspaceCwd ||
+    !bridge.pendingBindWorkerNode ||
+    !bridge.catalog.client
+  )
+    return null;
   return (
     <WorkerWorkspaceBindDialog
       open

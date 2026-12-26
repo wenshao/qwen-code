@@ -155,7 +155,7 @@ describe('Unified Local vs Remote Worker Workspace UX', () => {
     const provider = makeProvider([localWs, remoteWs]);
 
     const request = vi.fn<WorkerGatewayRequester>(async (path) => {
-      if (path === '/v1/personal-workers/nodes') {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
         return jsonResponse({ nodes: [macNode] });
       }
       if (path === '/v1/personal-workers/workspaces') {
@@ -362,7 +362,7 @@ describe('Unified Local vs Remote Worker Workspace UX', () => {
     };
 
     const request = vi.fn<WorkerGatewayRequester>(async (path, init) => {
-      if (path === '/v1/personal-workers/nodes') {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
         return jsonResponse({ nodes: [macNode] });
       }
       if (
@@ -782,7 +782,7 @@ describe('Unified Local vs Remote Worker Workspace UX', () => {
     const macNode = makeWorkerNode();
     const drainedNode = makeWorkerNode({ draining: true });
     const cardRequest: WorkerGatewayRequester = async (path, init) => {
-      if (path === '/v1/personal-workers/nodes') {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
         return jsonResponse({ nodes: [macNode] });
       }
       if (path === '/v1/personal-workers/workspaces') {

@@ -63,6 +63,7 @@ import {
   getAllowedDaemonOrigin,
   getDaemonToken,
   isDaemonMixedContent,
+  isPageOriginDaemon,
   navigateToDaemon,
 } from '../../config/daemon';
 import {
@@ -2947,7 +2948,9 @@ function DaemonStatusDialogInner({
                   gatewayOrigin={workspace.baseUrl}
                   refreshKey={managedOpsRefreshKey}
                   onWorkspaceCreated={
-                    personalWorkerCatalog.notifyWorkspaceBound
+                    isPageOriginDaemon(workspace.baseUrl)
+                      ? personalWorkerCatalog.notifyWorkspaceBound
+                      : undefined
                   }
                 />
               </ErrorBoundary>

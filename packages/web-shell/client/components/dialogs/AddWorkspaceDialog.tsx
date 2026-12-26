@@ -202,13 +202,33 @@ export function AddWorkspaceDialog({
   const remoteNodeCount = remoteWorkerTarget?.nodes.length ?? 0;
 
   useEffect(() => {
-    if (executionTarget === 'remote-worker' && remoteNodeCount === 0) {
+    if (
+      executionTarget === 'remote-worker' &&
+      remoteNodeCount === 0 &&
+      !remoteWorkerTarget?.error
+    ) {
       setExecutionTarget('local');
     }
-  }, [executionTarget, remoteNodeCount]);
+  }, [executionTarget, remoteNodeCount, remoteWorkerTarget?.error]);
 
-  const showRemoteWorkerChoice = remoteTargetSupported && remoteNodeCount > 0;
-  const showRemoteWorkerHint = remoteTargetSupported && remoteNodeCount === 0;
+  const selectedLocationEntry = locations?.find(
+    (location) => location.origin === selectedLocation,
+  );
+  const isRemoteHostSource = Boolean(
+    selectedLocationEntry
+      ? selectedLocationEntry.remote
+      : selectedLocation && selectedLocation !== window.location.origin,
+  );
+  const hasRemoteTargetError = Boolean(remoteWorkerTarget?.error);
+  const showRemoteWorkerChoice =
+    remoteTargetSupported &&
+    !isRemoteHostSource &&
+    (remoteNodeCount > 0 || hasRemoteTargetError);
+  const showRemoteWorkerHint =
+    remoteTargetSupported &&
+    remoteNodeCount === 0 &&
+    !hasRemoteTargetError &&
+    !isRemoteHostSource;
   const [path, setPath] = useState(initialPath);
   const [displayName, setDisplayName] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -365,6 +385,7 @@ export function AddWorkspaceDialog({
   useEffect(() => {
     if (prevLocationRef.current === selectedLocation) return;
     prevLocationRef.current = selectedLocation;
+    setExecutionTarget('local');
     setPath(initialPath || '/');
     setError(null);
     setSuggestions([]);

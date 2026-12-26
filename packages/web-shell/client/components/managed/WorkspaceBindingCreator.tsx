@@ -560,6 +560,7 @@ export function WorkspaceBindingCreator({
     }
   }, [selectionKey, selected]);
 
+  const newWorkspaceTriggerRef = useRef<HTMLButtonElement | null>(null);
   const workerSupport = useWorkspaceBindingWorkerSupport({
     providerStorageKey: provider.storageKey,
     items,
@@ -573,6 +574,7 @@ export function WorkspaceBindingCreator({
     onCloseDirectoryPicker: () => setDirectoryPicker(undefined),
     onCloseWorkspaceDialog: () => setWorkspaceDialogOpen(false),
     onWorkspaceCreationOpenChange,
+    returnFocusRef: newWorkspaceTriggerRef,
     onBoundWorkspace: (workspace) => {
       setItems((current) => [
         ...current.filter((item) => item.workspaceId !== workspace.workspaceId),
@@ -1799,6 +1801,7 @@ export function WorkspaceBindingCreator({
           )}
           {workspaceCreationSupported && (
             <Button
+              ref={newWorkspaceTriggerRef}
               type="button"
               variant="outline"
               disabled={loading || busy || workspaceCreating}

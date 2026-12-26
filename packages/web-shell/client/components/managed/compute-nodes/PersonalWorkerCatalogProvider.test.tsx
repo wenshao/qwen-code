@@ -91,7 +91,7 @@ describe('PersonalWorkerCatalogProvider & AppPersonalWorkerBridge', () => {
     const request = vi.fn<WorkerGatewayRequester>(async (path) => {
       if (mode === '404') return jsonResponse({ error: 'Not Found' }, 404);
       if (mode === '503') return jsonResponse({ error: 'Restarting' }, 503);
-      if (path === '/v1/personal-workers/nodes') {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
         return jsonResponse({ nodes: [offlineNode, onlineNode] });
       }
       if (path === '/v1/personal-workers/workspaces') {
@@ -148,7 +148,7 @@ describe('PersonalWorkerCatalogProvider & AppPersonalWorkerBridge', () => {
     const node = makeWorkerNode();
     const makeInlineRequester = (): WorkerGatewayRequester => async (path) => {
       calls += 1;
-      if (path === '/v1/personal-workers/nodes') {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
         return jsonResponse({ nodes: [node] });
       }
       if (path === '/v1/personal-workers/workspaces') {
@@ -198,7 +198,7 @@ describe('PersonalWorkerCatalogProvider & AppPersonalWorkerBridge', () => {
     let innerCalls = 0;
     const innerRequest: WorkerGatewayRequester = async (path) => {
       innerCalls += 1;
-      if (path === '/v1/personal-workers/nodes') {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
         return jsonResponse({ nodes: [node] });
       }
       return jsonResponse({ workspaces: [] });
@@ -240,7 +240,7 @@ describe('PersonalWorkerCatalogProvider & AppPersonalWorkerBridge', () => {
       if (activeScope === 'scope-b') {
         await scopeBReady;
       }
-      if (path === '/v1/personal-workers/nodes') {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
         return jsonResponse({
           nodes: [activeScope === 'scope-a' ? scopeANode : scopeBNode],
         });
@@ -299,7 +299,7 @@ describe('PersonalWorkerCatalogProvider & AppPersonalWorkerBridge', () => {
       .spyOn(globalThis, 'fetch')
       .mockImplementation(async (input) => {
         const url = String(input);
-        if (url.endsWith('/v1/personal-workers/nodes')) {
+        if (url.split('?')[0].endsWith('/v1/personal-workers/nodes')) {
           return jsonResponse({ nodes: [scopeANode] });
         }
         return jsonResponse({ workspaces: [] });
@@ -375,7 +375,7 @@ describe('PersonalWorkerCatalogProvider & AppPersonalWorkerBridge', () => {
     });
 
     const request = vi.fn<WorkerGatewayRequester>(async (path) => {
-      if (path === '/v1/personal-workers/nodes') {
+      if (path.split('?')[0] === '/v1/personal-workers/nodes') {
         return jsonResponse({ nodes: [node] });
       }
       if (path === '/v1/personal-workers/workspaces') {
