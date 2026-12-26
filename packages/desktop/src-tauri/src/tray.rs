@@ -290,10 +290,14 @@ fn refresh_once(app: &AppHandle, controller: &TrayController) {
     let Ok((menu, targets)) = build_tray_menu(app, &snapshot) else {
         return;
     };
+    let previous_targets = {
+        let mut menu_targets = lock(&controller.menu_targets);
+        std::mem::replace(&mut *menu_targets, targets)
+    };
     if controller.tray.set_menu(Some(menu)).is_err() {
+        *lock(&controller.menu_targets) = previous_targets;
         return;
     }
-    *lock(&controller.menu_targets) = targets;
     let _ = controller.tray.set_tooltip(Some(format_tooltip(&snapshot)));
     #[cfg(target_os = "macos")]
     {

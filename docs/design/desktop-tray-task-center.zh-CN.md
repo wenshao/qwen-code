@@ -51,7 +51,7 @@ Desktop Rust 壳体复用现有本地回环地址与 Bearer Token（`Authorizati
 #### 轮询、去重与点击跳转
 
 - 后台轮询线程每 5 秒刷新一次，并在 daemon 状态变更或更新检查完成后通过条件变量即时唤醒刷新。已注册 daemon 的 health 探测无法读取时，托盘渲染空的 `RunningUnknown` 快照而不是冻结旧快照；最近一次活跃缓存仅保留至 TTL 过期，确保真正卡死的 daemon 仍能在退出/更新时 fail-open。
-- 每次刷新构建不可变 `TraySnapshot` 并做 `PartialEq` 比较，仅在内容确实变化时调用 `set_menu` / `set_tooltip` / `set_title`，避免无谓菜单重建与界面闪烁。仅在 `set_menu` 成功后提交 target 映射；会话菜单项 ID 内嵌会话 ID 而非列表下标，避免旧菜单事件在刷新后解析到错误会话。
+- 每次刷新构建不可变 `TraySnapshot` 并做 `PartialEq` 比较，仅在内容确实变化时调用 `set_menu` / `set_tooltip` / `set_title`，避免无谓菜单重建与界面闪烁。在 `set_menu` 前先切换 target 映射，避免新菜单已显示但映射仍过期；若 `set_menu` 失败则恢复旧映射。会话菜单项 ID 内嵌会话 ID 而非列表下标，避免旧菜单事件在刷新后解析到错误会话。
 - 点击任意会话项先聚焦主窗口：若主窗口已处于本地 daemon Web Shell 同源页面，则直接通过 `eval` 派发 `window.dispatchEvent(new CustomEvent('qwen:open-session', { detail: { sessionId, workspaceCwd } }))`（复用 `packages/web-shell/client/App.tsx` 既有监听器）实现无刷新跳转；若主窗口仍在 bootstrap 页面，则导航至 `/session/<encodedId>?workspace=<encodedWorkspaceId>#token=<token>`。
 - 点击 `New Session` 聚焦主窗口后，若已在 Web Shell 则派发 `window.dispatchEvent(new CustomEvent('qwen:new-session'))`（在 `App.tsx` 中新增最小监听调用 `createNewSession({ kind: 'inherit', leaveLive: true })`）；否则导航回 Web Shell 根路径。
 - 平台交互约定：macOS 左键直接展开菜单（`show_menu_on_left_click(true)`）；Windows 左键单击/双击拉起主窗口、右键展开菜单（`show_menu_on_left_click(false)`）；Linux 由系统托盘指示器托管菜单。

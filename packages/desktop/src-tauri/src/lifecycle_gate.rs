@@ -221,6 +221,26 @@ pub(crate) fn claim_commit(flag: &AtomicBool) -> bool {
     !flag.swap(true, Ordering::SeqCst)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpdateStopGuard {
+    Proceed,
+    Reject,
+    RollbackClaimAndReject,
+}
+
+pub(crate) fn update_stop_guard(
+    stop_unconfirmed: bool,
+    exit_confirmed_claimed: bool,
+) -> UpdateStopGuard {
+    if !stop_unconfirmed {
+        UpdateStopGuard::Proceed
+    } else if exit_confirmed_claimed {
+        UpdateStopGuard::RollbackClaimAndReject
+    } else {
+        UpdateStopGuard::Reject
+    }
+}
+
 pub(crate) fn update_commit_blocks_user_exit(
     exit_confirmed: bool,
     update_in_progress: bool,
@@ -897,13 +917,17 @@ pub(crate) async fn confirm_and_install_update(
         }
     }
 
-    if state.stop_unconfirmed.load(Ordering::SeqCst) {
+    if update_stop_guard(state.stop_unconfirmed.load(Ordering::SeqCst), false)
+        != UpdateStopGuard::Proceed
+    {
         return Err(STOP_UNCONFIRMED_START_ERROR.to_string());
     }
     if !claim_commit(&state.exit_confirmed) {
         return Ok(UpdateInstallOutcome::Cancelled);
     }
-    if state.stop_unconfirmed.load(Ordering::SeqCst) {
+    if update_stop_guard(state.stop_unconfirmed.load(Ordering::SeqCst), true)
+        == UpdateStopGuard::RollbackClaimAndReject
+    {
         state.exit_confirmed.store(false, Ordering::SeqCst);
         return Err(STOP_UNCONFIRMED_START_ERROR.to_string());
     }
@@ -967,8 +991,8 @@ mod tests {
         probe_active_work, probe_daemon_health, remaining_catalog_time,
         should_prevent_window_close, truncate_chars, try_begin_lifecycle_action_flag,
         update_commit_blocks_user_exit, update_confirmation_required, update_failure_recovery,
-        ActiveWorkSummary, CatalogSessionEntry, DaemonHealthSnapshot, ExitDecision, CANCEL_LABEL,
-        KEEP_RUNNING_IN_TRAY_LABEL, QUIT_ANYWAY_LABEL,
+        update_stop_guard, ActiveWorkSummary, CatalogSessionEntry, DaemonHealthSnapshot,
+        ExitDecision, UpdateStopGuard, CANCEL_LABEL, KEEP_RUNNING_IN_TRAY_LABEL, QUIT_ANYWAY_LABEL,
     };
     use std::io::{ErrorKind, Read, Write};
     use std::net::TcpListener;
@@ -1541,6 +1565,14 @@ mod tests {
         assert_eq!(
             update_failure_recovery(&AtomicBool::new(true), true, None),
             None
+        );
+
+        assert_eq!(update_stop_guard(false, false), UpdateStopGuard::Proceed);
+        assert_eq!(update_stop_guard(false, true), UpdateStopGuard::Proceed);
+        assert_eq!(update_stop_guard(true, false), UpdateStopGuard::Reject);
+        assert_eq!(
+            update_stop_guard(true, true),
+            UpdateStopGuard::RollbackClaimAndReject
         );
 
         assert!(update_commit_blocks_user_exit(true, true));
