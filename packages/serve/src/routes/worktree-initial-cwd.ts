@@ -105,6 +105,16 @@ export function readWorktreeCheckoutDecision(
   return result.checkoutDecision ?? 'eager:ineligible-request';
 }
 
+export function logLazyCheckout(
+  daemonLog: DaemonLogger,
+  decision: string | undefined,
+  sessionId: string,
+): void {
+  if (decision) {
+    daemonLog.info(`lazy-worktree: git=${decision}`, { sessionId });
+  }
+}
+
 interface ResetBarrierBridge {
   acquireSessionResetPending?(sessionId: string): () => void;
   setSessionResetPending?(sessionId: string): boolean;

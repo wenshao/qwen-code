@@ -3364,10 +3364,7 @@ export function registerSessionRoutes(
         );
       };
       if (daemonLog) {
-        if (checkoutDecision)
-          daemonLog.info(`lazy-worktree: git=${checkoutDecision}`, {
-            sessionId: session.sessionId,
-          });
+        wtInit.logLazyCheckout(daemonLog, checkoutDecision, session.sessionId);
         daemonLog.info(
           session.attached ? 'session attached' : 'session spawned',
           { sessionId: session.sessionId, clientId: session.clientId },
