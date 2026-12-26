@@ -184,12 +184,98 @@ describe('personal worker service rollback and log buffer', () => {
       '# old-unit',
     );
     expect(calls).toEqual([
+      [
+        '--user',
+        'show',
+        SYSTEMD_UNIT_NAME,
+        '--property=ActiveState,UnitFileState',
+      ],
       ['--user', 'daemon-reload'],
       ['--user', 'enable', SYSTEMD_UNIT_NAME],
       ['--user', 'restart', SYSTEMD_UNIT_NAME],
       ['--user', 'daemon-reload'],
       ['--user', 'restart', SYSTEMD_UNIT_NAME],
     ]);
+  });
+
+  it('restores prior stopped and disabled systemd state when reinstall fails', async () => {
+    const { home, configPath } = await makeHomeAndConfig('pw-systemd-stopped-');
+    const env: PersonalWorkerServiceEnv = {
+      platform: 'linux',
+      homedir: home,
+      env: {},
+    };
+    const target = getPersonalWorkerServiceTarget(env);
+    await fs.mkdir(path.dirname(target.servicePath), { recursive: true });
+    await fs.writeFile(target.servicePath, '# old-stopped\n', 'utf8');
+
+    const calls: string[][] = [];
+    await expect(
+      installPersonalWorkerService({
+        configPath,
+        env: {
+          ...env,
+          runCommand: (_cmd, args) => {
+            calls.push([...args]);
+            if (args[1] === 'show') {
+              return {
+                status: 0,
+                stdout: 'ActiveState=inactive\nUnitFileState=disabled\n',
+                stderr: '',
+              };
+            }
+            if (args[1] === 'restart') {
+              return { status: 1, stdout: '', stderr: 'new unit failed' };
+            }
+            return { status: 0, stdout: '', stderr: '' };
+          },
+        },
+      }),
+    ).rejects.toThrow(/systemctl --user restart failed/);
+    expect(await fs.readFile(target.servicePath, 'utf8')).toBe(
+      '# old-stopped\n',
+    );
+    expect(calls.slice(1)).toEqual([
+      ['--user', 'daemon-reload'],
+      ['--user', 'enable', SYSTEMD_UNIT_NAME],
+      ['--user', 'restart', SYSTEMD_UNIT_NAME],
+      ['--user', 'daemon-reload'],
+      ['--user', 'disable', SYSTEMD_UNIT_NAME],
+      ['--user', 'stop', SYSTEMD_UNIT_NAME],
+    ]);
+  });
+
+  it('ignores transient launchctl print errors until not-found is confirmed on uninstall', async () => {
+    const { configPath } = await makeHomeAndConfig('pw-launchd-transient-');
+    const home = path.dirname(configPath);
+    const env: PersonalWorkerServiceEnv = {
+      platform: 'darwin',
+      homedir: home,
+      uid: 501,
+      env: {},
+      sleep: async () => {},
+    };
+    const target = getPersonalWorkerServiceTarget(env);
+    await fs.mkdir(path.dirname(target.servicePath), { recursive: true });
+    await fs.writeFile(target.servicePath, '<plist/>', 'utf8');
+
+    let printCalls = 0;
+    const res = await uninstallPersonalWorkerService({
+      env: {
+        ...env,
+        runCommand: (_cmd, args) => {
+          if (args[0] === 'bootout')
+            return { status: 0, stdout: '', stderr: '' };
+          printCalls += 1;
+          if (printCalls === 1)
+            return { status: 1, stdout: '', stderr: 'Input/output error' };
+          if (printCalls === 2) return { status: null, stdout: '', stderr: '' };
+          return { status: 113, stdout: '', stderr: 'Could not find service' };
+        },
+      },
+    });
+    expect(res.removed).toBe(true);
+    expect(printCalls).toBe(3);
   });
 
   it('waits for async launchd bootout unload before removing plist on uninstall', async () => {

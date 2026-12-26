@@ -508,6 +508,25 @@ export async function installPersonalWorkerService(options?: {
     };
   }
 
+  let priorEnabled = true;
+  let priorActive = true;
+  if (previous !== null) {
+    const probe = runSystemctl(serviceEnv, [
+      'show',
+      target.serviceName,
+      '--property=ActiveState,UnitFileState',
+    ]);
+    const activeMatch = /^ActiveState=(.+)$/m.exec(probe.stdout);
+    const enabledMatch = /^UnitFileState=(.+)$/m.exec(probe.stdout);
+    if (activeMatch) {
+      priorActive = /^(active|activating|reloading)$/.test(
+        activeMatch[1].trim(),
+      );
+    }
+    if (enabledMatch) {
+      priorEnabled = /^(enabled|enabled-runtime)$/.test(enabledMatch[1].trim());
+    }
+  }
   await writeFileAtomic(
     target.servicePath,
     buildSystemdUserUnit({ programArguments, pathEnv }),
@@ -525,16 +544,27 @@ export async function installPersonalWorkerService(options?: {
         runSystemctl(serviceEnv, ['disable', '--now', target.serviceName]);
       }
       await restoreOrRemove(target.servicePath, previous);
-      runSystemctl(serviceEnv, ['daemon-reload']);
+      const reloadPrevious = runSystemctl(serviceEnv, ['daemon-reload']);
+      if (reloadPrevious.status !== 0 || reloadPrevious.error) {
+        throw new Error(
+          `systemctl --user ${args[0]} failed (${formatFailure(result)}); reloading restored unit failed: ${formatFailure(reloadPrevious)}`,
+        );
+      }
       if (previous !== null) {
-        const restartPrevious = runSystemctl(serviceEnv, [
-          'restart',
-          target.serviceName,
-        ]);
-        if (restartPrevious.status !== 0 || restartPrevious.error) {
-          throw new Error(
-            `systemctl --user ${args[0]} failed (${formatFailure(result)}); restoring previous systemd service also failed: ${formatFailure(restartPrevious)}`,
-          );
+        const restoreSteps: string[][] = [];
+        if (!priorEnabled) restoreSteps.push(['disable', target.serviceName]);
+        restoreSteps.push(
+          priorActive
+            ? ['restart', target.serviceName]
+            : ['stop', target.serviceName],
+        );
+        for (const step of restoreSteps) {
+          const restoreStep = runSystemctl(serviceEnv, step);
+          if (restoreStep.status !== 0 || restoreStep.error) {
+            throw new Error(
+              `systemctl --user ${args[0]} failed (${formatFailure(result)}); restoring previous systemd service also failed: ${formatFailure(restoreStep)}`,
+            );
+          }
         }
       }
       ensureOk(result, `systemctl --user ${args[0]} failed`);
@@ -563,7 +593,8 @@ export async function uninstallPersonalWorkerService(options?: {
       const sleep = serviceEnv.sleep ?? defaultSleep;
       let unloaded = false;
       for (let i = 0; i < BOOTOUT_POLL_ATTEMPTS; i++) {
-        if (runLaunchctl(serviceEnv, ['print', ref]).status !== 0) {
+        const probe = runLaunchctl(serviceEnv, ['print', ref]);
+        if (!probe.error && probe.status !== 0 && isLaunchdNotFound(probe)) {
           unloaded = true;
           break;
         }

@@ -347,7 +347,7 @@ describe('worker service subcommands and connect --install-service', () => {
         `--config=${configPath}`,
       ]),
     ).rejects.toThrow(
-      /Pairing succeeded and credentials were saved to config.*qwen worker service install/,
+      /Pairing succeeded and credentials were saved to config.*qwen worker service install --config /,
     );
 
     await expect(

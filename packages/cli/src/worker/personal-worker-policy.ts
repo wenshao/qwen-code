@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { constants, promises as fs, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import lockfile from 'proper-lockfile';
 
 export interface PersonalWorkerConfig {
   version: 1;
@@ -278,9 +279,12 @@ export async function canonicalizeAllowedRoots(
       : allowUnsafeRootOrOptions;
   const allowUnsafeRoot = options.allowUnsafeRoot === true;
   const requireAbsolute = options.requireAbsolute === true;
-  const protectedConfigPath = options.configPath
-    ? resolveCanonicalMaybe(path.resolve(options.configPath))
+  const resolvedConfigPath = options.configPath
+    ? path.resolve(options.configPath)
     : undefined;
+  const protectedConfigPaths = resolvedConfigPath
+    ? [resolvedConfigPath, resolveCanonicalMaybe(resolvedConfigPath)]
+    : [];
   const result: string[] = [];
   const seen = new Set<string>();
   for (const raw of rawRoots) {
@@ -317,11 +321,12 @@ export async function canonicalizeAllowedRoots(
     }
     if (
       !allowUnsafeRoot &&
-      protectedConfigPath &&
-      isPathWithinRoots(protectedConfigPath, [canonical])
+      protectedConfigPaths.some((configFile) =>
+        isPathWithinRoots(configFile, [canonical]),
+      )
     ) {
       throw new Error(
-        `Refusing to authorize directory containing the personal worker config file "${protectedConfigPath}". Choose a project subdirectory or pass --allow-unsafe-root.`,
+        `Refusing to authorize directory containing the personal worker config file "${resolvedConfigPath}". Choose a project subdirectory or pass --allow-unsafe-root.`,
       );
     }
     const key = normalizeForComparison(canonical);
@@ -636,48 +641,52 @@ export async function addPersonalWorkerRoots(
   const configPath =
     resolveExplicitConfigPath(options?.configPath) ??
     defaultPersonalWorkerConfigPath();
-  const loaded = await loadPersonalWorkerConfig(configPath);
-  if (!loaded) {
-    throw new Error(
-      `No personal worker configuration found at ${configPath}. Run "qwen worker connect --server <url>" first.`,
-    );
-  }
-  const canonicalInputs = await canonicalizeAllowedRoots(rawDirs, {
-    allowUnsafeRoot: options?.allowUnsafeRoot === true,
-    requireAbsolute: true,
-    configPath,
+  return withPersonalWorkerConfigLock(configPath, async () => {
+    const loaded = await loadPersonalWorkerConfig(configPath);
+    if (!loaded) {
+      throw new Error(
+        `No personal worker configuration found at ${configPath}. Run "qwen worker connect --server <url>" first.`,
+      );
+    }
+    const canonicalInputs = await canonicalizeAllowedRoots(rawDirs, {
+      allowUnsafeRoot: options?.allowUnsafeRoot === true,
+      requireAbsolute: true,
+      configPath,
+    });
+    if (canonicalInputs.length === 0) {
+      throw new Error('At least one directory path is required.');
+    }
+    const existingKeys = new Set<string>();
+    for (const existing of loaded.allowedRoots) {
+      for (const key of (await resolveRootMatchInfo(existing)).keys) {
+        existingKeys.add(key);
+      }
+    }
+    const added: string[] = [];
+    const alreadyPresent: string[] = [];
+    for (const root of canonicalInputs) {
+      const key = normalizeForComparison(root);
+      if (existingKeys.has(key)) {
+        alreadyPresent.push(root);
+      } else {
+        existingKeys.add(key);
+        added.push(root);
+      }
+    }
+    const allowedRoots =
+      added.length > 0
+        ? [...loaded.allowedRoots, ...added]
+        : loaded.allowedRoots;
+    if (added.length > 0) {
+      await savePersonalWorkerConfig({ ...loaded, allowedRoots }, configPath);
+    }
+    return {
+      configPath,
+      added,
+      alreadyPresent,
+      allowedRoots,
+    };
   });
-  if (canonicalInputs.length === 0) {
-    throw new Error('At least one directory path is required.');
-  }
-  const existingKeys = new Set<string>();
-  for (const existing of loaded.allowedRoots) {
-    for (const key of (await resolveRootMatchInfo(existing)).keys) {
-      existingKeys.add(key);
-    }
-  }
-  const added: string[] = [];
-  const alreadyPresent: string[] = [];
-  for (const root of canonicalInputs) {
-    const key = normalizeForComparison(root);
-    if (existingKeys.has(key)) {
-      alreadyPresent.push(root);
-    } else {
-      existingKeys.add(key);
-      added.push(root);
-    }
-  }
-  const allowedRoots =
-    added.length > 0 ? [...loaded.allowedRoots, ...added] : loaded.allowedRoots;
-  if (added.length > 0) {
-    await savePersonalWorkerConfig({ ...loaded, allowedRoots }, configPath);
-  }
-  return {
-    configPath,
-    added,
-    alreadyPresent,
-    allowedRoots,
-  };
 }
 
 export async function removePersonalWorkerRoots(
@@ -689,86 +698,104 @@ export async function removePersonalWorkerRoots(
   const configPath =
     resolveExplicitConfigPath(options?.configPath) ??
     defaultPersonalWorkerConfigPath();
-  const loaded = await loadPersonalWorkerConfig(configPath);
-  if (!loaded) {
-    throw new Error(
-      `No personal worker configuration found at ${configPath}. Run "qwen worker connect --server <url>" first.`,
+  return withPersonalWorkerConfigLock(configPath, async () => {
+    const loaded = await loadPersonalWorkerConfig(configPath);
+    if (!loaded) {
+      throw new Error(
+        `No personal worker configuration found at ${configPath}. Run "qwen worker connect --server <url>" first.`,
+      );
+    }
+    const parsedTargets: Array<{ display: string; keys: string[] }> = [];
+    const seenTargets = new Set<string>();
+    for (const raw of rawDirs) {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        continue;
+      }
+      if (hasControlChars(trimmed)) {
+        throw new Error('Allowed root contains invalid control characters.');
+      }
+      if (!path.isAbsolute(trimmed)) {
+        throw new Error(`Allowed root must be an absolute path: ${raw}`);
+      }
+      const { display, keys } = await resolveRootMatchInfo(trimmed);
+      const dedupeKey = keys[keys.length - 1] ?? keys[0];
+      if (seenTargets.has(dedupeKey)) {
+        continue;
+      }
+      seenTargets.add(dedupeKey);
+      parsedTargets.push({ display, keys });
+    }
+    if (parsedTargets.length === 0) {
+      throw new Error('At least one directory path is required.');
+    }
+
+    const existingEntries = await Promise.all(
+      loaded.allowedRoots.map(async (root) => ({
+        root,
+        keys: new Set((await resolveRootMatchInfo(root)).keys),
+      })),
     );
-  }
-  const parsedTargets: Array<{ display: string; keys: string[] }> = [];
-  const seenTargets = new Set<string>();
-  for (const raw of rawDirs) {
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      continue;
-    }
-    if (hasControlChars(trimmed)) {
-      throw new Error('Allowed root contains invalid control characters.');
-    }
-    if (!path.isAbsolute(trimmed)) {
-      throw new Error(`Allowed root must be an absolute path: ${raw}`);
-    }
-    const { display, keys } = await resolveRootMatchInfo(trimmed);
-    const dedupeKey = keys[keys.length - 1] ?? keys[0];
-    if (seenTargets.has(dedupeKey)) {
-      continue;
-    }
-    seenTargets.add(dedupeKey);
-    parsedTargets.push({ display, keys });
-  }
-  if (parsedTargets.length === 0) {
-    throw new Error('At least one directory path is required.');
-  }
 
-  const existingEntries = await Promise.all(
-    loaded.allowedRoots.map(async (root) => ({
-      root,
-      keys: new Set((await resolveRootMatchInfo(root)).keys),
-    })),
-  );
-
-  const removedIndices = new Set<number>();
-  const notFound: string[] = [];
-  for (const target of parsedTargets) {
-    let matched = false;
-    for (let i = 0; i < existingEntries.length; i++) {
-      if (target.keys.some((key) => existingEntries[i].keys.has(key))) {
-        removedIndices.add(i);
-        matched = true;
+    const removedIndices = new Set<number>();
+    const notFound: string[] = [];
+    for (const target of parsedTargets) {
+      let matched = false;
+      for (let i = 0; i < existingEntries.length; i++) {
+        if (target.keys.some((key) => existingEntries[i].keys.has(key))) {
+          removedIndices.add(i);
+          matched = true;
+        }
+      }
+      if (!matched) {
+        notFound.push(target.display);
       }
     }
-    if (!matched) {
-      notFound.push(target.display);
+
+    const removed: string[] = [];
+    const remaining: string[] = [];
+    for (let i = 0; i < existingEntries.length; i++) {
+      if (removedIndices.has(i)) {
+        removed.push(existingEntries[i].root);
+      } else {
+        remaining.push(existingEntries[i].root);
+      }
     }
-  }
 
-  const removed: string[] = [];
-  const remaining: string[] = [];
-  for (let i = 0; i < existingEntries.length; i++) {
-    if (removedIndices.has(i)) {
-      removed.push(existingEntries[i].root);
-    } else {
-      remaining.push(existingEntries[i].root);
+    if (removed.length > 0 && remaining.length === 0) {
+      throw new Error(
+        'Refusing to remove the last allowed root. A personal worker requires at least one allowed root. Add another root first or run "qwen worker disconnect".',
+      );
     }
-  }
 
-  if (removed.length > 0 && remaining.length === 0) {
-    throw new Error(
-      'Refusing to remove the last allowed root. A personal worker requires at least one allowed root. Add another root first or run "qwen worker disconnect".',
-    );
-  }
+    if (removed.length > 0) {
+      await savePersonalWorkerConfig(
+        { ...loaded, allowedRoots: remaining },
+        configPath,
+      );
+    }
 
-  if (removed.length > 0) {
-    await savePersonalWorkerConfig(
-      { ...loaded, allowedRoots: remaining },
+    return {
       configPath,
-    );
-  }
+      removed,
+      notFound,
+      allowedRoots: remaining,
+    };
+  });
+}
 
-  return {
-    configPath,
-    removed,
-    notFound,
-    allowedRoots: remaining,
-  };
+async function withPersonalWorkerConfigLock<T>(
+  configPath: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const release = await lockfile.lock(configPath, {
+    realpath: false,
+    stale: 10_000,
+    retries: { retries: 25, minTimeout: 40, maxTimeout: 200 },
+  });
+  try {
+    return await fn();
+  } finally {
+    await release().catch(() => {});
+  }
 }

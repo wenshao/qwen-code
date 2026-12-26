@@ -456,4 +456,69 @@ describe('personal-worker-policy', () => {
       await fs.rm(base, { recursive: true, force: true });
     }
   });
+
+  it('rejects a symlinked config path placed inside an allowed root', async () => {
+    const base = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'qwen-pw-symlink-cfg-'),
+    );
+    try {
+      const repo = path.join(base, 'repo');
+      const outside = path.join(base, 'outside');
+      await fs.mkdir(repo);
+      await fs.mkdir(outside);
+      const realCfg = path.join(outside, 'worker.json');
+      await savePersonalWorkerConfig(
+        {
+          version: 1,
+          serverUrl: 'http://127.0.0.1:8780',
+          nodeId: 'pw_sym',
+          deviceToken: 'tok_sym',
+          displayName: 'Sym',
+          allowedRoots: [repo],
+          allowShell: false,
+        },
+        realCfg,
+      );
+      const linkCfg = path.join(repo, 'worker.json');
+      await fs.symlink(realCfg, linkCfg);
+      await expect(
+        addPersonalWorkerRoots([repo], { configPath: linkCfg }),
+      ).rejects.toThrow(/containing the personal worker config file/);
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
+  });
+
+  it('serializes concurrent roots add calls so no root update is lost', async () => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'qwen-pw-lock-'));
+    try {
+      const r0 = path.join(base, 'r0');
+      const rA = path.join(base, 'a');
+      const rB = path.join(base, 'b');
+      await Promise.all([fs.mkdir(r0), fs.mkdir(rA), fs.mkdir(rB)]);
+      const cfg = path.join(base, 'worker.json');
+      await savePersonalWorkerConfig(
+        {
+          version: 1,
+          serverUrl: 'http://127.0.0.1:8780',
+          nodeId: 'pw_lock',
+          deviceToken: 'tok_lock',
+          displayName: 'Lock',
+          allowedRoots: [r0],
+          allowShell: false,
+        },
+        cfg,
+      );
+      await Promise.all([
+        addPersonalWorkerRoots([rA], { configPath: cfg }),
+        addPersonalWorkerRoots([rB], { configPath: cfg }),
+      ]);
+      const reloaded = await loadPersonalWorkerConfig(cfg);
+      expect(reloaded?.allowedRoots).toEqual(
+        expect.arrayContaining([r0, rA, rB]),
+      );
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
+  });
 });

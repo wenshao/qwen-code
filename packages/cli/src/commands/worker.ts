@@ -43,6 +43,10 @@ import {
 } from '../worker/personal-worker-service.js';
 import { commandMetadata } from './command-metadata.js';
 
+function shellQuoteConfigPath(value: string): string {
+  return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
 export interface ConnectPersonalWorkerOptions {
   serverUrl: string;
   roots: string[];
@@ -378,7 +382,12 @@ export const workerCommand: CommandModule = {
                     serviceError instanceof Error
                       ? serviceError.message
                       : String(serviceError)
-                  }). Run "qwen worker service install" after fixing the cause.`,
+                  }). Run "qwen worker service install --config ${shellQuoteConfigPath(
+                    path.resolve(
+                      resolveExplicitConfigPath(explicitConfig) ??
+                        defaultPersonalWorkerConfigPath(),
+                    ),
+                  )}" after fixing the cause.`,
                 );
               }
             } else if (argv.start) {
@@ -438,7 +447,10 @@ export const workerCommand: CommandModule = {
             Array.isArray(argv.root) && argv.root.length > 0
               ? await canonicalizeAllowedRoots(
                   argv.root.map((entry) => String(entry)),
-                  argv.allowUnsafeRoot === true,
+                  {
+                    allowUnsafeRoot: argv.allowUnsafeRoot === true,
+                    configPath: path.resolve(configPath),
+                  },
                 )
               : loaded.allowedRoots;
           const allowShell =
