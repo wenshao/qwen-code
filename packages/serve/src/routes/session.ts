@@ -201,6 +201,7 @@ import {
 import { registerSessionPrRefreshRoute } from './session-pr-refresh-route.js';
 import { registerSessionPrActionsRoutes } from './session-pr-actions-route.js';
 import { registerSessionPrMergeRoutes } from './session-pr-merge-route.js';
+import { scheduleBoundPrBindRefreshFromLocals as schedulePrBind } from '../server/session-pr-fast-refresh.js';
 import {
   HiddenRestartRecoverySessionError,
   mapRestartRecoveryContinueError,
@@ -311,11 +312,12 @@ import {
   type WorkspaceInputHistoryKind,
 } from '../workspace-input-history.js';
 import { GENERATION_MAX_PROMPT_BYTES } from '../support/acp-integration/generation.js';
+import { REASONING_SELECTION_PERSISTED_META_KEY } from '../support/acp-integration/model-configuration.js';
 import {
-  PERSIST_REASONING_SELECTION_META_KEY,
-  REASONING_SELECTION_PERSISTED_META_KEY,
-  SEED_REASONING_DEFAULT_META_KEY,
-} from '../support/acp-integration/model-configuration.js';
+  parseOptionalPersistReasoningPreference,
+  parseReasoningPersistenceMetaKey,
+  publishPersistedReasoningEvent,
+} from './session-reasoning.js';
 import {
   formatGenerationSse,
   GENERATION_HEARTBEAT_MS,
@@ -433,6 +435,7 @@ import {
 import { registerSessionWorktreeOwnershipRoutes } from './session/worktree-ownership-routes.js';
 import { registerSessionWorktreeHandoffRoutes } from './session/worktree-handoff-routes.js';
 import { parseWorktreeCreateOptions } from './session/worktree-create-options.js';
+import { resolveSessionWorktreeBase } from './session/worktree-default-base.js';
 import {
   registerSessionTranscriptRoutes,
   workspaceTranscriptCursorExceedsLimit,
@@ -2599,6 +2602,13 @@ export function registerSessionRoutes(
       sendBridgeError(res, error, { route: 'POST /session' });
       return;
     }
+    const callerReasoningEffort = startupConfig?.reasoningEffort;
+    const persistReasoningPreference = parseOptionalPersistReasoningPreference(
+      body,
+      runtime,
+      res,
+    );
+    if (persistReasoningPreference === null) return;
     let modelServiceId =
       typeof body['modelServiceId'] === 'string'
         ? (body['modelServiceId'] as string)
@@ -2688,7 +2698,8 @@ export function registerSessionRoutes(
         }
       | undefined;
     let checkoutDecision: string | undefined;
-    let worktreeBaseBranch: string | undefined;
+    let originalBranch: string | undefined;
+    let originalHeadCommit: string | undefined;
     let worktreeBaseCommit: string | undefined;
     let worktreeRootParsed: ParsedWorktreeRoot | undefined;
     let worktreeAllowedRoots: string[] | undefined;
@@ -3041,14 +3052,25 @@ export function registerSessionRoutes(
           });
           return;
         }
-        const [baseBranch, headCommit] = await Promise.all([
+        [originalBranch, originalHeadCommit] = await Promise.all([
           wtService.getCurrentBranch().catch(() => undefined),
           getHeadCommit(workspaceCwd),
         ]);
+        const resolvedBase = await resolveSessionWorktreeBase({
+          workspaceCwd,
+          headCommit: originalHeadCommit,
+          baseBranch: originalBranch,
+          explicitBaseRef: createOptions.baseRef,
+          resolvedBaseCommit: createOptions.resolvedBaseCommit,
+          explicitBranch: createOptions.branch,
+          env: runtime.env?.effectiveEnv,
+          daemonLog,
+        });
         // Record the base the worktree starts from: the handoff back to
         // local promotes a branch only when HEAD moved past this commit.
-        worktreeBaseBranch = baseBranch;
-        worktreeBaseCommit = createOptions.resolvedBaseCommit ?? headCommit;
+        worktreeBaseCommit = resolvedBase.worktreeBaseCommit;
+        const { carryDirtyState, createBaseRef, worktreeBaseBranch } =
+          resolvedBase;
         if (!worktreeBaseCommit) {
           // An unborn HEAD (no commits yet) has no base to detach from;
           // git worktree add would fail with a generic error.
@@ -3091,22 +3113,20 @@ export function registerSessionRoutes(
           ? await worktreeStandbyPools.claimForWorkspace(workspaceCwd, {
               worktreeRoot: worktreeRootParsed.normalized,
               slug,
-              baseBranch,
+              baseBranch: worktreeBaseBranch,
               baseCommit: worktreeBaseCommit,
               detached: true,
-              carryDirtyState: true,
+              carryDirtyState,
             })
           : null;
         const wtResult = claimed
           ? { success: true as const, ...claimed }
           : await wtService.createUserWorktree(
               slug,
-              lazy
-                ? worktreeBaseCommit
-                : (createOptions.resolvedBaseCommit ?? baseBranch),
+              lazy ? worktreeBaseCommit : createBaseRef,
               {
                 ...(lazy ? { lazy: true } : {}),
-                carryDirtyState: createOptions.baseRef === undefined,
+                carryDirtyState,
                 detached: createOptions.branch === undefined,
                 ...(createOptions.branch !== undefined
                   ? { branchName: createOptions.branch }
@@ -3148,6 +3168,7 @@ export function registerSessionRoutes(
           void worktreeStandbyPools.warmForWorkspace(workspaceCwd, {
             worktreeRoot: worktreeRootParsed.normalized,
             env: runtime.env?.effectiveEnv,
+            baseCommit: worktreeBaseCommit,
           });
         }
         worktreeAllowedRoots = await wtInit.resolveWorktreeCreateAllowedRoots(
@@ -3181,6 +3202,9 @@ export function registerSessionRoutes(
         workspaceCwd,
         modelServiceId,
         ...(startupConfig ? { startupConfig } : {}),
+        ...(persistReasoningPreference && callerReasoningEffort !== undefined
+          ? { persistReasoningPreference: true }
+          : {}),
         ...(clientId !== undefined ? { clientId } : {}),
         ...(sessionScope !== undefined ? { sessionScope } : {}),
         ...(approvalMode !== undefined ? { approvalMode } : {}),
@@ -3330,8 +3354,8 @@ export function registerSessionRoutes(
             worktreeBranch: meta.branch,
             originalCwd: workspaceCwd,
             workspaceCwd,
-            originalBranch: worktreeBaseBranch ?? '',
-            originalHeadCommit: worktreeBaseCommit ?? '',
+            originalBranch: originalBranch ?? '',
+            originalHeadCommit: originalHeadCommit ?? '',
             worktreeBase: worktreeBaseCommit,
             // Record the carried overlay so the orphan reaper can exempt it
             // (R9-6). Absent when the creation carried nothing.
@@ -8112,6 +8136,7 @@ export function registerSessionRoutes(
               prs: persisted.prs,
               ...(unboundPr ? { unboundPr } : {}),
             };
+            if (pr) schedulePrBind(app.locals, runtime, sessionId, pr.number);
           }
         } finally {
           invalidateSessionLists(runtime, ['active'], {
@@ -8255,6 +8280,7 @@ export function registerSessionRoutes(
             let effective: ReturnType<
               AcpSessionBridge['updateSessionMetadata']
             >;
+            let boundPr: number | undefined;
             const service = createWorkspaceRuntimeSessionService(runtime);
             try {
               // Bridge entries are re-created without prs on daemon
@@ -8320,6 +8346,7 @@ export function registerSessionRoutes(
                   prs: persisted.prs,
                   ...(unboundPr ? { unboundPr } : {}),
                 };
+                if (pr) boundPr = pr.number;
               }
             } catch (err) {
               if (!(err instanceof SessionNotFoundError)) throw err;
@@ -8348,6 +8375,7 @@ export function registerSessionRoutes(
                 if (persisted.removedPr) {
                   effective.unboundPr = persisted.removedPr;
                 }
+                if (pr) boundPr = pr.number;
               }
               if (displayName !== undefined) {
                 const renamed = await service.renameSession(
@@ -8371,6 +8399,8 @@ export function registerSessionRoutes(
             invalidateSessionLists(runtime, ['active', 'archived'], {
               sessionIds: [sessionId],
             });
+            if (boundPr)
+              schedulePrBind(app.locals, runtime, sessionId, boundPr);
             res.status(200).json({ sessionId, ...effective });
           });
         });
@@ -10132,8 +10162,6 @@ export function registerSessionRoutes(
         const body = safeBody(req);
         const configId = body['configId'];
         const value = body['value'];
-        const persist = body['persist'];
-        const persistIfUnset = body['persistIfUnset'];
         if (configId !== 'reasoning_effort' && configId !== 'workflow_mode') {
           res.status(400).json({
             error: '`configId` must be reasoning_effort or workflow_mode',
@@ -10149,8 +10177,9 @@ export function registerSessionRoutes(
         if (configId === 'workflow_mode') {
           if (
             (value !== 'on' && value !== 'off') ||
-            persist !== undefined ||
-            persistIfUnset !== undefined
+            body['persist'] !== undefined ||
+            body['persistIfUnset'] !== undefined ||
+            body['persistModelPreference'] !== undefined
           ) {
             res.status(400).json({
               error:
@@ -10175,29 +10204,12 @@ export function registerSessionRoutes(
             return;
           }
         }
-        if (persist !== undefined && typeof persist !== 'boolean') {
-          res.status(400).json({
-            error: '`persist` must be a boolean when provided',
-          });
-          return;
-        }
-        if (
-          (persistIfUnset !== undefined &&
-            typeof persistIfUnset !== 'boolean') ||
-          (persistIfUnset === true && persist !== undefined)
-        ) {
-          res.status(400).json({
-            error:
-              '`persistIfUnset` must be a boolean and used without `persist`',
-          });
-          return;
-        }
-        const persistenceKey =
-          persistIfUnset === true
-            ? SEED_REASONING_DEFAULT_META_KEY
-            : persist === true
-              ? PERSIST_REASONING_SELECTION_META_KEY
-              : undefined;
+        const persistenceKey = parseReasoningPersistenceMetaKey(
+          body,
+          runtime,
+          res,
+        );
+        if (persistenceKey === null) return;
         const clientId = parseClientIdHeader(req, res);
         if (clientId === null) return;
         const assertOpen = captureRuntimeGenerationAssertion(runtime);
@@ -10213,13 +10225,22 @@ export function registerSessionRoutes(
           assertOpen,
         );
         assertOpen?.();
+        const persisted =
+          configId === 'workflow_mode' ||
+          response._meta?.[REASONING_SELECTION_PERSISTED_META_KEY] === true;
+        if (configId === 'reasoning_effort' && persisted) {
+          await publishPersistedReasoningEvent(
+            runtime,
+            response._meta,
+            clientId,
+          );
+          assertOpen?.();
+        }
         res.status(200).json({
           configOptions: runtime.trusted
             ? response.configOptions
             : redactWorkflowModeFromConfigOptions(response).configOptions,
-          persisted:
-            configId === 'workflow_mode' ||
-            response._meta?.[REASONING_SELECTION_PERSISTED_META_KEY] === true,
+          persisted,
         });
       },
     ),
