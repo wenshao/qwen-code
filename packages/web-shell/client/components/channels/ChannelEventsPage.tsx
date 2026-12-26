@@ -152,10 +152,12 @@ export function eventResult(outcome: string, reason?: string) {
 
 const HINTS = new Map([
   ['sender_denied', 'sender'],
-  ['group_sender_denied', 'sender'],
-  ['document_sender_denied', 'sender'],
-  ['todo_sender_denied', 'sender'],
+  ['group_sender_denied', 'groupSender'],
+  ['document_sender_denied', 'senderPolicy'],
+  ['todo_sender_denied', 'senderPolicy'],
   ['group_not_allowlisted', 'group'],
+  ['group_disabled', 'policy'],
+  ['dm_disabled', 'policy'],
   ['sender_pairing_required', 'pairing'],
   ['group_pairing_required', 'pairing'],
   ['document_sender_pairing_required', 'pairing'],
@@ -164,6 +166,9 @@ const HINTS = new Map([
   ['group_mention_required', 'mention'],
   ['message_route', 'route'],
   ['github_api_error', 'github'],
+  ['bindings_cold_empty', 'bindings'],
+  ['bindings_partial', 'bindings'],
+  ['bindings_unreachable', 'bindings'],
   ['watch_budget_low', 'budget'],
 ]);
 
@@ -590,7 +595,15 @@ export function ChannelEventsPage({
                             <span className={styles.targetText}>{target}</span>
                           ) : null}
                           {event.actor ? (
-                            <span className={styles.actor}>@{event.actor}</span>
+                            <span
+                              className={
+                                target
+                                  ? `${styles.actor} ${styles.actorWithTarget}`
+                                  : styles.actor
+                              }
+                            >
+                              @{event.actor}
+                            </span>
                           ) : null}
                         </span>
                         <span className={styles.marker}>

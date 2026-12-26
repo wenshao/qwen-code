@@ -176,10 +176,12 @@ describe('event result classification', () => {
 describe('event guidance mapping', () => {
   it.each([
     ['skipped', 'sender_denied', 'sender'],
-    ['skipped', 'group_sender_denied', 'sender'],
-    ['skipped', 'document_sender_denied', 'sender'],
-    ['skipped', 'todo_sender_denied', 'sender'],
+    ['skipped', 'group_sender_denied', 'groupSender'],
+    ['skipped', 'document_sender_denied', 'senderPolicy'],
+    ['skipped', 'todo_sender_denied', 'senderPolicy'],
     ['skipped', 'group_not_allowlisted', 'group'],
+    ['skipped', 'group_disabled', 'policy'],
+    ['skipped', 'dm_disabled', 'policy'],
     ['skipped', 'sender_pairing_required', 'pairing'],
     ['skipped', 'group_pairing_required', 'pairing'],
     ['skipped', 'document_sender_pairing_required', 'pairing'],
@@ -188,6 +190,9 @@ describe('event guidance mapping', () => {
     ['skipped', 'group_mention_required', 'mention'],
     ['skipped', 'message_route', 'route'],
     ['skipped', 'github_api_error', 'github'],
+    ['degraded', 'bindings_cold_empty', 'bindings'],
+    ['degraded', 'bindings_partial', 'bindings'],
+    ['degraded', 'bindings_unreachable', 'bindings'],
     ['degraded', 'watch_budget_low', 'budget'],
     ['failed_ambiguous', undefined, 'ambiguous'],
     ['failed_ambiguous', 'sender_denied', 'ambiguous'],
@@ -322,6 +327,31 @@ describe('channel event window states', () => {
           reason: 'github_api_error',
           at: '2026-11-02T02:04:00.000Z',
         }),
+        event({
+          outcome: 'skipped',
+          reason: 'sender_denied',
+          at: '2026-11-02T02:05:00.000Z',
+        }),
+        event({
+          outcome: 'skipped',
+          reason: 'group_sender_denied',
+          at: '2026-11-02T02:06:00.000Z',
+        }),
+        event({
+          outcome: 'skipped',
+          reason: 'todo_sender_denied',
+          at: '2026-11-02T02:07:00.000Z',
+        }),
+        event({
+          outcome: 'skipped',
+          reason: 'group_disabled',
+          at: '2026-11-02T02:08:00.000Z',
+        }),
+        event({
+          outcome: 'degraded',
+          reason: 'bindings_unreachable',
+          at: '2026-11-02T02:09:00.000Z',
+        }),
       ],
       truncated: false,
     };
@@ -335,16 +365,38 @@ describe('channel event window states', () => {
       ],
       [
         'document_sender_denied',
-        'Compare the sender ID with the channel’s sender allowlist.',
+        'Check the channel’s sender policy and allowlist.',
+      ],
+      [
+        'todo_sender_denied',
+        'Check the channel’s sender policy and allowlist.',
       ],
       ['message_route', 'Check the channel’s configured message routes.'],
       [
         'github_api_error',
         'Check GitHub API limits, repository permissions, and the channel’s local state files.',
       ],
+      [
+        'sender_denied',
+        'Compare the sender ID with the channel’s sender allowlist.',
+      ],
+      [
+        'group_sender_denied',
+        'Compare the sender ID with the group or repository member allowlist.',
+      ],
+      [
+        'group_disabled',
+        'Check the channel’s group and direct-message policies.',
+      ],
+      [
+        'bindings_unreachable',
+        'Check the daemon’s PR bindings, session access, and worker credentials.',
+      ],
     ] as const;
     for (const [reason, hint] of expected) {
-      const row = rows.find((item) => item.textContent?.includes(reason));
+      const row = rows.find(
+        (item) => item.querySelector('code')?.textContent?.trim() === reason,
+      );
       expect(row?.textContent).toContain(hint);
     }
   });

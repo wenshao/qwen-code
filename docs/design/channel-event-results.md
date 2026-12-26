@@ -15,7 +15,7 @@ Filter individual events, not final task states. Keep the existing query and cha
 - Filtered covers skips, suppressions and policy-rejected retirements, not failures. A skipped `github_api_error` is an API problem, not policy.
 - Pending covers running, posting and pending replies. Successful includes acceptance, posting completed, delivery and OK polls. Acceptance does not imply delivery.
 
-Keep raw markers. Give neutral, localized next steps only for recognized reasons across base, GitHub and DWS channels, including group mention or pairing, sender gates, message routes, GitHub API or local state errors, and low quota. Advise checking the destination before retrying an ambiguous write. Never inspect message bodies for hints. Wrap long outcomes and markers, and truncate long sender IDs without squeezing out targets.
+Keep raw markers. Give neutral, localized next steps only for recognized reasons across base, GitHub and DWS channels, including group mention or pairing, sender policy and channel or group-member allowlists, group and direct-message policies, message routes, GitHub API, PR bindings or local state errors, and low quota. Advise checking the destination before retrying an ambiguous write. Never inspect message bodies for hints. Wrap long outcomes and markers, truncate long sender IDs without squeezing out targets, keep channel badges clear of type badges on narrow panels, and preserve clickable target links in wider panels.
 
 ## Acceptance
 

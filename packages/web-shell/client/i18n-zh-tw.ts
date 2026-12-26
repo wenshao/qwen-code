@@ -4830,7 +4830,13 @@ export const ZH_TW: Record<string, MessageValue> = {
   'channelEvents.noMatch': '本次載入的事件中沒有相符的結果。',
   'channelEvents.truncatedEmpty': '本次載入視窗中沒有事件。',
   'channelEvents.hint.sender': '請對照頻道的傳送者允許清單核對傳送者 ID。',
+  'channelEvents.hint.groupSender':
+    '請對照群組或儲存庫的成員允許清單核對傳送者 ID。',
+  'channelEvents.hint.senderPolicy': '請檢查頻道的傳送者政策與允許清單。',
   'channelEvents.hint.group': '請檢查該群組是否在頻道允許清單中。',
+  'channelEvents.hint.policy': '請檢查頻道的群組與私訊政策。',
+  'channelEvents.hint.bindings':
+    '請檢查守護程序的 PR 綁定、工作階段存取權限及 Worker 憑證。',
   'channelEvents.hint.pairing': '請在頻道設定中查看配對要求。',
   'channelEvents.hint.mention': '請 @ 機器人以觸發回覆。',
   'channelEvents.hint.route': '請檢查頻道設定的訊息路由。',

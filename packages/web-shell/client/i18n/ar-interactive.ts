@@ -5280,7 +5280,15 @@ export const AR_INTERACTIVE_MESSAGES: Record<string, ArMessageValue> = {
   'channelEvents.truncatedEmpty': 'لا توجد أحداث في النافذة المحمّلة.',
   'channelEvents.hint.sender':
     'قارن معرّف المرسل بقائمة المرسلين المسموح لهم في القناة.',
+  'channelEvents.hint.groupSender':
+    'قارن معرّف المرسل بقائمة أعضاء المجموعة أو المستودع المسموح لهم.',
+  'channelEvents.hint.senderPolicy':
+    'تحقق من سياسة المرسلين وقائمة السماح في القناة.',
   'channelEvents.hint.group': 'تحقق من وجود المجموعة في قائمة السماح للقناة.',
+  'channelEvents.hint.policy':
+    'تحقق من سياسات المجموعات والرسائل المباشرة للقناة.',
+  'channelEvents.hint.bindings':
+    'تحقق من ارتباطات PR والوصول إلى الجلسات وبيانات اعتماد العامل في الـ daemon.',
   'channelEvents.hint.pairing': 'راجع طلب الاقتران في إعدادات القناة.',
   'channelEvents.hint.mention': 'اذكر الروبوت باستخدام @ للحصول على رد.',
   'channelEvents.hint.route': 'تحقق من مسارات الرسائل المهيأة للقناة.',

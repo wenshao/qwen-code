@@ -31,8 +31,16 @@ export const CHANNEL_EVENTS_MESSAGES_EN: Record<string, ChannelEventsMessage> =
     'channelEvents.truncatedEmpty': 'No events in this loaded window.',
     'channelEvents.hint.sender':
       'Compare the sender ID with the channel’s sender allowlist.',
+    'channelEvents.hint.groupSender':
+      'Compare the sender ID with the group or repository member allowlist.',
+    'channelEvents.hint.senderPolicy':
+      'Check the channel’s sender policy and allowlist.',
     'channelEvents.hint.group':
       'Check whether the group is on the channel’s allowlist.',
+    'channelEvents.hint.policy':
+      'Check the channel’s group and direct-message policies.',
+    'channelEvents.hint.bindings':
+      'Check the daemon’s PR bindings, session access, and worker credentials.',
     'channelEvents.hint.pairing':
       'Review the pairing request in channel settings.',
     'channelEvents.hint.mention': 'Mention the bot to trigger a reply.',
@@ -120,8 +128,16 @@ export const CHANNEL_EVENTS_MESSAGES_JA: Record<string, ChannelEventsMessage> =
       '今回読み込まれた範囲にはイベントがありません。',
     'channelEvents.hint.sender':
       '送信者 ID をチャンネルの送信者許可リストと照合してください。',
+    'channelEvents.hint.groupSender':
+      '送信者 ID をグループまたはリポジトリのメンバー許可リストと照合してください。',
+    'channelEvents.hint.senderPolicy':
+      'チャンネルの送信者ポリシーと許可リストを確認してください。',
     'channelEvents.hint.group':
       'グループがチャンネルの許可リストにあるか確認してください。',
+    'channelEvents.hint.policy':
+      'チャンネルのグループポリシーとダイレクトメッセージポリシーを確認してください。',
+    'channelEvents.hint.bindings':
+      'デーモンの PR バインディング、セッションへのアクセス、ワーカーの認証情報を確認してください。',
     'channelEvents.hint.pairing':
       'チャンネル設定でペアリング要求を確認してください。',
     'channelEvents.hint.mention':
@@ -201,7 +217,13 @@ export const CHANNEL_EVENTS_MESSAGES_ZH: Record<string, ChannelEventsMessage> =
     'channelEvents.noMatch': '本次加载的事件中没有匹配的结果。',
     'channelEvents.truncatedEmpty': '本次加载窗口中没有事件。',
     'channelEvents.hint.sender': '请对照渠道的发送者白名单核对发送者 ID。',
+    'channelEvents.hint.groupSender':
+      '请对照群组或仓库的成员白名单核对发送者 ID。',
+    'channelEvents.hint.senderPolicy': '请检查渠道的发送者策略和白名单。',
     'channelEvents.hint.group': '请检查该群组是否在渠道白名单中。',
+    'channelEvents.hint.policy': '请检查渠道的群组和私聊策略。',
+    'channelEvents.hint.bindings':
+      '请检查守护进程的 PR 绑定、会话访问权限及 Worker 凭据。',
     'channelEvents.hint.pairing': '请在渠道设置中查看配对请求。',
     'channelEvents.hint.mention': '请 @ 机器人以触发回复。',
     'channelEvents.hint.route': '请检查渠道配置的消息路由。',
@@ -275,8 +297,16 @@ export const CHANNEL_EVENTS_MESSAGES_RU: Record<string, ChannelEventsMessage> =
     'channelEvents.truncatedEmpty': 'В загруженном окне событий нет.',
     'channelEvents.hint.sender':
       'Сверьте ID отправителя со списком разрешённых отправителей канала.',
+    'channelEvents.hint.groupSender':
+      'Сверьте ID отправителя со списком разрешённых участников группы или репозитория.',
+    'channelEvents.hint.senderPolicy':
+      'Проверьте политику отправителей и список разрешённых отправителей канала.',
     'channelEvents.hint.group':
       'Проверьте, есть ли группа в списке разрешённых групп канала.',
+    'channelEvents.hint.policy':
+      'Проверьте политики групп и личных сообщений канала.',
+    'channelEvents.hint.bindings':
+      'Проверьте привязки PR, доступ к сессиям и учётные данные воркера в daemon.',
     'channelEvents.hint.pairing':
       'Проверьте запрос на сопряжение в настройках канала.',
     'channelEvents.hint.mention': 'Упомяните бота, чтобы получить ответ.',
