@@ -12102,6 +12102,7 @@ export function App({
     navigationRef,
     openPanel,
     closeMobileDrawer,
+    guardNavigation: guardLeave,
     setDaemonStatusTabRequest,
   });
   const customization = useMemo<typeof hostCustomization>(() => {
@@ -18805,7 +18806,7 @@ export function App({
     },
     [],
   );
-  const createNewSession = useCallback(
+  const createNewSessionDirect = useCallback(
     async (
       intent: NewSessionIntent,
       /** Preserve the current full-page view and/or active panel while clearing. */
@@ -19079,6 +19080,14 @@ export function App({
       workspace.status,
     ],
   );
+  const createNewSession = useCallback(
+    (...args: Parameters<typeof createNewSessionDirect>) =>
+      runOrBlock<Promise<boolean>>(
+        () => createNewSessionDirect(...args),
+        Promise.resolve(false),
+      ),
+    [createNewSessionDirect, runOrBlock],
+  );
   /**
    * Serializes workspace intent. An active session keeps its owner and is
    * replaced by a fresh chat; a draft only changes its next-session target.
@@ -19239,9 +19248,13 @@ export function App({
           (entry) => entry.cwd === canonicalCwd,
         );
         if (added?.trusted) {
-          await switchWorkspace(
-            added.primary ? undefined : added.cwd,
-            acceptedWorkspaces,
+          await runOrBlock<Promise<void>>(
+            () =>
+              switchWorkspace(
+                added.primary ? undefined : added.cwd,
+                acceptedWorkspaces,
+              ),
+            Promise.resolve(),
           );
         }
         return capabilities !== undefined;
@@ -19250,7 +19263,7 @@ export function App({
         return false;
       }
     },
-    [refreshWorkspaceCapabilities, reportError, switchWorkspace],
+    [refreshWorkspaceCapabilities, reportError, runOrBlock, switchWorkspace],
   );
 
   /** Registers an existing directory through the shared mutation lane. */
@@ -19489,9 +19502,13 @@ export function App({
           (entry) => entry.cwd === committedCwd,
         );
         if (added?.trusted) {
-          await switchWorkspace(
-            added.primary ? undefined : added.cwd,
-            acceptedWorkspaces,
+          await runOrBlock<Promise<void>>(
+            () =>
+              switchWorkspace(
+                added.primary ? undefined : added.cwd,
+                acceptedWorkspaces,
+              ),
+            Promise.resolve(),
           );
         }
         committedScratchCwdRef.current = undefined;
@@ -19507,6 +19524,7 @@ export function App({
     setScratchOutcome,
     switchWorkspace,
     refreshWorkspaceCapabilities,
+    runOrBlock,
   ]);
 
   /**
@@ -19557,11 +19575,32 @@ export function App({
   ]);
   const handleSelectComposerWorkspace = useCallback(
     (cwd: string | undefined) => {
+      if (workspaceSwitchTokenRef.current) return;
+      const acceptedWorkspaces = workspacesRef.current;
+      if (
+        cwd &&
+        !acceptedWorkspaces.find((entry) => entry.cwd === cwd)?.trusted
+      ) {
+        return;
+      }
+      const { targetCwd, sameTarget } = resolveComposerWorkspaceTarget(
+        selectedWorkspaceCwdRef.current,
+        cwd,
+        acceptedWorkspaces,
+      );
+      const current = connectionRef.current;
+      const changesTarget = current.sessionId
+        ? Boolean(targetCwd) && current.workspaceCwd !== targetCwd
+        : !sameTarget || sessionIsStandalone;
+      if (!changesTarget) {
+        void switchWorkspace(cwd, acceptedWorkspaces);
+        return;
+      }
       guardLeave(() => {
-        void switchWorkspace(cwd);
+        void switchWorkspace(cwd, acceptedWorkspaces);
       });
     },
-    [guardLeave, switchWorkspace],
+    [guardLeave, sessionIsStandalone, switchWorkspace],
   );
   // A workspace picked on another connected host (#13727): focus that host
   // in-app (no document reload), carrying the target cwd and any typed draft
@@ -20581,7 +20620,9 @@ export function App({
             kind: 'standalone',
           });
           if (!loaded) {
-            setStandaloneRecoveryResolution(previousResolution);
+            if (isCurrent()) {
+              setStandaloneRecoveryResolution(previousResolution);
+            }
           }
           return;
         }
@@ -20647,7 +20688,9 @@ export function App({
         kind: 'standalone',
       });
       if (!loaded) {
-        setStandaloneRecoveryResolution('archived');
+        if (isCurrent()) {
+          setStandaloneRecoveryResolution('archived');
+        }
       }
     } catch (error) {
       if (!isCurrent()) return;
@@ -20729,12 +20772,16 @@ export function App({
           (entry) => entry.primary && entry.trusted !== false,
         )?.cwd;
       if (!targetWorkspaceCwd) return false;
-      return createNewSession(
-        { kind: 'workspace', cwd: targetWorkspaceCwd },
-        { gitIntent: { mode: 'worktree' } },
+      return runOrBlock<Promise<boolean>>(
+        () =>
+          createNewSession(
+            { kind: 'workspace', cwd: targetWorkspaceCwd },
+            { gitIntent: { mode: 'worktree' } },
+          ),
+        Promise.resolve(false),
       );
     },
-    [createNewSession, lockedWorkspaceCwd],
+    [createNewSession, lockedWorkspaceCwd, runOrBlock],
   );
   // Clicking a card in the Session Overview panel switches the current window
   // to that session. loadSidebarSession already closes the panel, so this just
@@ -20747,6 +20794,11 @@ export function App({
       restoredSession?: DaemonSessionClient,
       options?: { historyMode?: 'replace' },
     ) => {
+      const detachRestoredSession = restoredSession
+        ? () => {
+            void restoredSession.detach().catch(() => {});
+          }
+        : undefined;
       guardLeave(
         () => {
           setManagedHome(false);
@@ -20797,11 +20849,8 @@ export function App({
             reportError(error, 'Failed to open session');
           });
         },
-        restoredSession
-          ? () => {
-              void restoredSession.detach().catch(() => {});
-            }
-          : undefined,
+        detachRestoredSession,
+        detachRestoredSession,
       );
     },
     [
@@ -29915,37 +29964,39 @@ export function App({
                   lockedWorkspace={sidebarOptions.lockedWorkspace}
                   workspaceOverview={sidebarOptions.workspaceOverview}
                   onOpenWorkspaceManagement={(target, workspaceCwd) => {
-                    closeMobileDrawer();
-                    if (
-                      target === 'mcp' ||
-                      target === 'skills' ||
-                      target === 'extensions'
-                    ) {
-                      setPluginInitialTab(target);
-                      setPluginWorkspaceCwd(workspaceCwd);
-                      setPluginNavigationRequest((n) => (n ?? 0) + 1);
-                      openPanel('plugins');
-                      return;
-                    }
-                    if (target === 'channels') {
-                      setChannelsWorkspaceCwd(workspaceCwd);
-                      setChannelsNavigationRequest((n) => (n ?? 0) + 1);
-                      openPanel('channels');
-                      return;
-                    }
-                    if (target === 'settings') {
-                      setSettingsWorkspaceCwd(workspaceCwd);
-                      openPanel('settings');
-                      return;
-                    }
-                    if (target === 'context') {
-                      setMemoryDialogWorkspaceCwd(workspaceCwd);
-                      setShowMemoryDialog(true);
-                      return;
-                    }
-                    if (target === 'hooks') {
-                      setHooksDialogWorkspaceCwd(workspaceCwd);
-                    }
+                    guardLeave(() => {
+                      closeMobileDrawer();
+                      if (
+                        target === 'mcp' ||
+                        target === 'skills' ||
+                        target === 'extensions'
+                      ) {
+                        setPluginInitialTab(target);
+                        setPluginWorkspaceCwd(workspaceCwd);
+                        setPluginNavigationRequest((n) => (n ?? 0) + 1);
+                        openPanel('plugins');
+                        return;
+                      }
+                      if (target === 'channels') {
+                        setChannelsWorkspaceCwd(workspaceCwd);
+                        setChannelsNavigationRequest((n) => (n ?? 0) + 1);
+                        openPanel('channels');
+                        return;
+                      }
+                      if (target === 'settings') {
+                        setSettingsWorkspaceCwd(workspaceCwd);
+                        openPanel('settings');
+                        return;
+                      }
+                      if (target === 'context') {
+                        setMemoryDialogWorkspaceCwd(workspaceCwd);
+                        setShowMemoryDialog(true);
+                        return;
+                      }
+                      if (target === 'hooks') {
+                        setHooksDialogWorkspaceCwd(workspaceCwd);
+                      }
+                    });
                   }}
                   onOpenWorkspacesOverview={() => {
                     closeMobileDrawer();

@@ -487,7 +487,7 @@ describe('SettingsMessage managed model default draft guard', () => {
     expect(modelSelect(container)?.textContent).toContain('Beta');
   });
 
-  it('guards external scope changes and restores the active scope on continue editing', async () => {
+  it('guards external category targets with scope changes and restores both on continue editing', async () => {
     const onNavigationChange = vi.fn();
     const { container, rerender } = await renderManagedSettings({
       initialCategory: 'Model',
@@ -498,17 +498,20 @@ describe('SettingsMessage managed model default draft guard', () => {
     expect(indicator(container)).not.toBeNull();
 
     await rerender({
-      initialCategory: 'Model',
+      initialCategory: 'General',
       initialScope: 'user',
       onNavigationChange,
     });
     const dialog = alertDialog();
     expect(dialog).not.toBeNull();
-    expect(modelSelect(container)?.textContent).toContain('Beta');
+    expect(indicator(container)).not.toBeNull();
 
     act(() => buttonIn(dialog!, 'Continue editing').click());
     expect(alertDialog()).toBeNull();
-    expect(onNavigationChange).toHaveBeenCalledWith({ scope: 'workspace' });
+    expect(onNavigationChange).toHaveBeenCalledWith({
+      category: 'Model',
+      scope: 'workspace',
+    });
     expect(indicator(container)).not.toBeNull();
     expect(modelSelect(container)?.textContent).toContain('Beta');
   });

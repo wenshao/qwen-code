@@ -3,6 +3,7 @@ import { useCallback, useRef } from 'react';
 export type SettingsLeaveGuard = (
   action: () => void,
   onCancel?: () => void,
+  onDispose?: () => void,
 ) => void;
 
 export function useSettingsLeaveGuard(activePanel: string | null) {
@@ -19,7 +20,7 @@ export function useSettingsLeaveGuard(activePanel: string | null) {
     }
   }, []);
   const guardLeave = useCallback(
-    (action: () => void, onCancel?: () => void) => {
+    (action: () => void, onCancel?: () => void, onDispose?: () => void) => {
       if (runningRef.current) {
         action();
         return;
@@ -37,7 +38,7 @@ export function useSettingsLeaveGuard(activePanel: string | null) {
           runningRef.current = false;
         }
       };
-      guard(run, onCancel);
+      guard(run, onCancel, onDispose);
     },
     [],
   );

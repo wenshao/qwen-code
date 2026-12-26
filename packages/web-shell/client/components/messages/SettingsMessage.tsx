@@ -169,7 +169,13 @@ interface SettingsMessageProps {
   onNavigationChange?: (next: { category?: string; scope?: Scope }) => void;
   /** Registers the panel-close guard so App navigation can honor unsaved drafts. */
   registerCloseGuard?: (
-    guard: ((action: () => void, onCancel?: () => void) => void) | null,
+    guard:
+      | ((
+          action: () => void,
+          onCancel?: () => void,
+          onDispose?: () => void,
+        ) => void)
+      | null,
   ) => void;
   /** Opens the Daemon Status panel from the Settings -> Daemon view. */
   onOpenDaemonStatus?: () => void;
@@ -271,6 +277,7 @@ export function SettingsMessage({
   const appliedInitialScopeRef = useRef<Scope | undefined>(undefined);
   const scopeRef = useRef<Scope>(scope);
   scopeRef.current = scope;
+  const scopeBeforeNavigationRef = useRef<Scope | undefined>(undefined);
   const [activeCategory, setActiveCategory] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [modifiedOnly, setModifiedOnly] = useState(false);
@@ -351,10 +358,10 @@ export function SettingsMessage({
   const [managedDraftDirty, setManagedDraftDirty] = useState(false);
   const [managedDraftSaving, setManagedDraftSaving] = useState(false);
   const [managedDraftReset, setManagedDraftReset] = useState(0);
-  const discardManagedDraft = useCallback(
-    () => setManagedDraftReset((value) => value + 1),
-    [],
-  );
+  const discardManagedDraft = useCallback(() => {
+    setManagedDraftDirty(false);
+    setManagedDraftReset((value) => value + 1);
+  }, []);
   const managedExtraDraft = useMemo(
     () => ({
       dirty: managedDraftDirty,
@@ -417,8 +424,8 @@ export function SettingsMessage({
 
   const { guardNavigation } = modelDefaults.leaveGuard;
   const closeGuard = useCallback(
-    (action: () => void, onCancel?: () => void) =>
-      guardNavigation(action, onCancel),
+    (action: () => void, onCancel?: () => void, onDispose?: () => void) =>
+      guardNavigation(action, onCancel, onDispose),
     [guardNavigation],
   );
   useEffect(() => {
@@ -440,31 +447,25 @@ export function SettingsMessage({
   useEffect(() => {
     if (initialScope === appliedInitialScopeRef.current) return;
     const nextInitialScope = initialScope;
-    const apply = () => {
-      appliedInitialScopeRef.current = nextInitialScope;
-      if (nextInitialScope) {
-        const resolved = resolveScope(nextInitialScope);
-        setScope(resolved);
-        // Repair the URL when the clamp overrides the requested scope so a
-        // reload or shared link does not keep claiming the unhonored tab.
-        if (resolved !== nextInitialScope) {
-          onNavigationChange?.({ scope: resolved });
-        }
-      }
-    };
+    appliedInitialScopeRef.current = nextInitialScope;
     if (!nextInitialScope) {
-      apply();
+      scopeBeforeNavigationRef.current = undefined;
       return;
     }
     const resolved = resolveScope(nextInitialScope);
-    if (modelDirtyRef.current && resolved !== scopeRef.current) {
-      guardNavigation(apply, () => {
-        onNavigationChange?.({ scope: scopeRef.current });
-      });
-      return;
+    if (resolved !== scopeRef.current) {
+      scopeBeforeNavigationRef.current =
+        initialCategory && initialCategory !== appliedInitialCategoryRef.current
+          ? scopeRef.current
+          : undefined;
+      setScope(resolved);
     }
-    apply();
-  }, [guardNavigation, initialScope, onNavigationChange, resolveScope]);
+    // Repair the URL when the clamp overrides the requested scope so a
+    // reload or shared link does not keep claiming the unhonored tab.
+    if (resolved !== nextInitialScope) {
+      onNavigationChange?.({ scope: resolved });
+    }
+  }, [initialCategory, initialScope, onNavigationChange, resolveScope]);
 
   useEffect(() => {
     if (!initialCategory) {
@@ -488,12 +489,18 @@ export function SettingsMessage({
       if (promptedInitialCategoryRef.current === initialCategory) return;
       const apply = () => {
         promptedInitialCategoryRef.current = undefined;
+        scopeBeforeNavigationRef.current = undefined;
         appliedInitialCategoryRef.current = initialCategory;
         setActiveCategory(initialCategory);
       };
       const cancelPrompt = () => {
         promptedInitialCategoryRef.current = undefined;
-        onNavigationChange?.({ category: activeCategory });
+        const previousScope = scopeBeforeNavigationRef.current;
+        scopeBeforeNavigationRef.current = undefined;
+        onNavigationChange?.({
+          category: activeCategory,
+          ...(previousScope ? { scope: previousScope } : {}),
+        });
       };
       if (modelDirtyRef.current) {
         promptedInitialCategoryRef.current = initialCategory;
@@ -535,12 +542,25 @@ export function SettingsMessage({
     }
     if (!activeCategory) return;
     if (categories.some((category) => category.id === initialCategory)) return;
+    if (
+      initialScope &&
+      initialScope !== scope &&
+      buildCategories(resolveScope(initialScope)).some(
+        (category) => category.id === initialCategory,
+      )
+    ) {
+      return;
+    }
     onNavigationChange?.({ category: activeCategory });
   }, [
     activeCategory,
+    buildCategories,
     categories,
     initialCategory,
+    initialScope,
     onNavigationChange,
+    resolveScope,
+    scope,
     showInitialLoading,
   ]);
 
@@ -937,6 +957,7 @@ export function SettingsMessage({
 
   const handledFocusNonceRef = useRef<number | undefined>(undefined);
   const promptedFocusNonceRef = useRef<number | undefined>(undefined);
+  const [focusApplyToken, setFocusApplyToken] = useState(0);
   const highlightTimerRef = useRef<number | undefined>(undefined);
   const highlightedNodeRef = useRef<HTMLElement | null>(null);
   useEffect(
@@ -957,6 +978,8 @@ export function SettingsMessage({
       return;
     }
     const apply = () => {
+      promptedFocusNonceRef.current = undefined;
+      scopeBeforeNavigationRef.current = undefined;
       setSearchQuery('');
       setModifiedOnly(false);
       appliedInitialCategoryRef.current = undefined;
@@ -972,6 +995,7 @@ export function SettingsMessage({
         promptedInitialCategoryRef.current = undefined;
         setActiveCategory(initialCategory);
       }
+      setFocusApplyToken((value) => value + 1);
     };
     if (modelDirtyRef.current) {
       promptedFocusNonceRef.current = focusRequest.nonce;
@@ -1003,7 +1027,11 @@ export function SettingsMessage({
   );
 
   useEffect(() => {
-    if (!focusRequest || focusRequest.nonce === handledFocusNonceRef.current) {
+    if (
+      !focusRequest ||
+      focusRequest.nonce === handledFocusNonceRef.current ||
+      focusRequest.nonce === promptedFocusNonceRef.current
+    ) {
       return;
     }
     if (showInitialLoading) return;
@@ -1082,12 +1110,15 @@ export function SettingsMessage({
     activeCategory,
     advancedOpen,
     categories,
+    focusApplyToken,
     focusRequest,
     focusTargetInAdvanced,
     initialCategory,
     initialScope,
+    modifiedOnly,
     resolveScope,
     scope,
+    searchQuery,
     showAutofixPrCard,
     showInitialLoading,
   ]);

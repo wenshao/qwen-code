@@ -17,6 +17,8 @@ import {
 import type { SettingsScope, WebShellRoute } from '../utils/navigationUrl';
 import { hasManagedAppMarker } from '../utils/managed-app-marker';
 
+const runWithoutGuard = (action: () => void) => action();
+
 export function resolveSettingsCrossLinkGates({
   settingsAvailable,
   managedMode,
@@ -181,6 +183,7 @@ export function useSettingsPanelNavigation({
   navigationRef,
   openPanel,
   closeMobileDrawer,
+  guardNavigation,
   setDaemonStatusTabRequest,
 }: {
   activePanel: string | null;
@@ -192,10 +195,12 @@ export function useSettingsPanelNavigation({
     options?: WebShellSettingsRouteOptions,
   ) => void;
   closeMobileDrawer: () => void;
+  guardNavigation?: (action: () => void) => void;
   setDaemonStatusTabRequest: Dispatch<
     SetStateAction<{ tab: 'overview' | 'metrics'; key: number }>
   >;
 }) {
+  const runGuarded = guardNavigation ?? runWithoutGuard;
   const [settingsInitialCategory, setSettingsInitialCategory] = useState<
     string | undefined
   >(
@@ -289,48 +294,59 @@ export function useSettingsPanelNavigation({
   );
 
   const handleOpenLocalControlSettings = useCallback(() => {
-    // The Daemon Status entrance runs after the settings panel unmounted and the
-    // transition reset cleared settingsInitialScope, so fall back to the last
-    // scope the user actually had; otherwise the round trip would drop a
-    // deliberate User choice back onto the default Workspace tab.
-    const scope = settingsInitialScope ?? lastSettingsScopeRef.current;
-    setSettingsInitialCategory('Daemon');
-    setSettingsInitialScope(scope);
-    openPanel('settings', { category: 'Daemon', ...(scope ? { scope } : {}) });
-  }, [openPanel, settingsInitialScope]);
+    runGuarded(() => {
+      // The Daemon Status entrance runs after the settings panel unmounted and the
+      // transition reset cleared settingsInitialScope, so fall back to the last
+      // scope the user actually had; otherwise the round trip would drop a
+      // deliberate User choice back onto the default Workspace tab.
+      const scope = settingsInitialScope ?? lastSettingsScopeRef.current;
+      setSettingsInitialCategory('Daemon');
+      setSettingsInitialScope(scope);
+      openPanel('settings', {
+        category: 'Daemon',
+        ...(scope ? { scope } : {}),
+      });
+    });
+  }, [openPanel, runGuarded, settingsInitialScope]);
 
   const handleOpenSettingTarget = useCallback(
     (target: SettingsFocusTarget) => {
-      closeMobileDrawer();
-      const scope =
-        target.scope ?? settingsInitialScope ?? lastSettingsScopeRef.current;
-      setSettingsInitialCategory(target.category);
-      setSettingsInitialScope(scope);
-      setSettingsFocusRequest((prev) => ({
-        targetId: target.targetId,
-        nonce: (prev?.nonce ?? 0) + 1,
-      }));
-      openPanel('settings', {
-        category: target.category,
-        ...(scope ? { scope } : {}),
+      runGuarded(() => {
+        closeMobileDrawer();
+        const scope =
+          target.scope ?? settingsInitialScope ?? lastSettingsScopeRef.current;
+        setSettingsInitialCategory(target.category);
+        setSettingsInitialScope(scope);
+        setSettingsFocusRequest((prev) => ({
+          targetId: target.targetId,
+          nonce: (prev?.nonce ?? 0) + 1,
+        }));
+        openPanel('settings', {
+          category: target.category,
+          ...(scope ? { scope } : {}),
+        });
       });
     },
-    [closeMobileDrawer, openPanel, settingsInitialScope],
+    [closeMobileDrawer, openPanel, runGuarded, settingsInitialScope],
   );
 
   const handleOpenModelSettings = useCallback(() => {
-    setSettingsInitialCategory('Model');
-    openPanel('settings', { category: 'Model' });
-  }, [openPanel]);
+    runGuarded(() => {
+      setSettingsInitialCategory('Model');
+      openPanel('settings', { category: 'Model' });
+    });
+  }, [openPanel, runGuarded]);
 
   const handleOpenDaemonStatus = useCallback(() => {
-    closeMobileDrawer();
-    setDaemonStatusTabRequest((prev) => ({
-      tab: 'overview',
-      key: prev.key + 1,
-    }));
-    openPanel('status');
-  }, [closeMobileDrawer, openPanel, setDaemonStatusTabRequest]);
+    runGuarded(() => {
+      closeMobileDrawer();
+      setDaemonStatusTabRequest((prev) => ({
+        tab: 'overview',
+        key: prev.key + 1,
+      }));
+      openPanel('status');
+    });
+  }, [closeMobileDrawer, openPanel, runGuarded, setDaemonStatusTabRequest]);
 
   return {
     settingsInitialCategory,

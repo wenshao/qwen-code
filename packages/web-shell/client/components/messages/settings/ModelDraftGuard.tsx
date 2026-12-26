@@ -39,7 +39,11 @@ export function useModelDraftLeaveGuard(
   saving = false,
 ): {
   dialogOpen: boolean;
-  guardNavigation: (action: () => void, onCancel?: () => void) => void;
+  guardNavigation: (
+    action: () => void,
+    onCancel?: () => void,
+    onDispose?: () => void,
+  ) => void;
   cancelDiscard: () => void;
   confirmDiscard: () => void;
 } {
@@ -47,10 +51,22 @@ export function useModelDraftLeaveGuard(
   const [discardDeferred, setDiscardDeferred] = useState(false);
   const pendingActionsRef = useRef<Array<() => void>>([]);
   const pendingCancelsRef = useRef<Array<() => void>>([]);
+  const pendingDisposesRef = useRef<Array<() => void>>([]);
   const hasDirtyRef = useRef(hasDirty);
   hasDirtyRef.current = hasDirty;
   const savingRef = useRef(saving);
   savingRef.current = saving;
+
+  useEffect(
+    () => () => {
+      const disposes = pendingDisposesRef.current;
+      pendingActionsRef.current = [];
+      pendingCancelsRef.current = [];
+      pendingDisposesRef.current = [];
+      for (const dispose of disposes) dispose();
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!hasDirty) {
@@ -59,6 +75,7 @@ export function useModelDraftLeaveGuard(
       const actions = pendingActionsRef.current;
       pendingActionsRef.current = [];
       pendingCancelsRef.current = [];
+      pendingDisposesRef.current = [];
       setDialogOpen(false);
       for (const action of actions) action();
       return;
@@ -79,13 +96,14 @@ export function useModelDraftLeaveGuard(
   }, [discardDeferred, discardAll, saving]);
 
   const guardNavigation = useCallback(
-    (action: () => void, onCancel?: () => void) => {
+    (action: () => void, onCancel?: () => void, onDispose?: () => void) => {
       if (!hasDirtyRef.current) {
         action();
         return;
       }
       pendingActionsRef.current.push(action);
       if (onCancel) pendingCancelsRef.current.push(onCancel);
+      if (onDispose) pendingDisposesRef.current.push(onDispose);
       setDialogOpen(true);
     },
     [],
@@ -95,6 +113,7 @@ export function useModelDraftLeaveGuard(
     const cancels = pendingCancelsRef.current;
     pendingActionsRef.current = [];
     pendingCancelsRef.current = [];
+    pendingDisposesRef.current = [];
     setDialogOpen(false);
     setDiscardDeferred(false);
     for (const cancel of cancels) cancel();
@@ -110,6 +129,8 @@ export function useModelDraftLeaveGuard(
     const actions = pendingActionsRef.current;
     pendingActionsRef.current = [];
     pendingCancelsRef.current = [];
+    pendingDisposesRef.current = [];
+    hasDirtyRef.current = false;
     discardAll();
     for (const action of actions) action();
   }, [discardAll]);

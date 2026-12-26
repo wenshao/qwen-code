@@ -118,10 +118,12 @@ export function useAppCommandPalette({
   );
 
   const openSkills = useCallback(() => {
-    setPluginInitialTab('skills');
-    closeMobileDrawer();
-    openPanel('plugins');
-  }, [closeMobileDrawer, openPanel, setPluginInitialTab]);
+    guardLeave(() => {
+      setPluginInitialTab('skills');
+      closeMobileDrawer();
+      openPanel('plugins');
+    });
+  }, [closeMobileDrawer, guardLeave, openPanel, setPluginInitialTab]);
 
   return useMemo<CommandPaletteContextProps>(
     () => ({
