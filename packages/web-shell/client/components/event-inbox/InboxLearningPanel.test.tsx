@@ -193,6 +193,11 @@ function createMockClient(
       .fn()
       .mockResolvedValue({ items: [sampleExperience] }),
     upsertInboxExperience: vi.fn().mockResolvedValue(sampleExperience),
+    getInboxExperienceSkill: vi.fn().mockResolvedValue({
+      filename: 'SKILL.md',
+      content:
+        '---\nname: inbox-pr-attention\ndescription: server-generated\n---\n\n# Verification\n',
+    }),
     deleteInboxExperience: vi.fn().mockResolvedValue({ deleted: true }),
     listInboxProposals: vi
       .fn()
@@ -369,18 +374,45 @@ describe('Phase 2 Inbox Learning & Management UI', () => {
     );
     fireEvent.click(await screen.findByTestId('inbox-scheduler-tab-learning'));
     fireEvent.click(await screen.findByText('Preview SKILL.md draft'));
-    const link = screen.getByRole('link', {
+    const link = await screen.findByRole('link', {
       name: 'Download draft (not installed)',
     });
     expect(link.getAttribute('download')).toBe('SKILL.md');
     const draft = decodeURIComponent(link.getAttribute('href')!.split(',')[1]!);
-    expect(draft).toMatch(
-      /^---\nname: inbox-pr-attention\ndescription: .*failingCi.*\n---\n/,
+    expect(draft).toContain('name: inbox-pr-attention');
+    expect(draft).toContain('server-generated');
+    expect(draft).not.toContain('ep-1');
+    expect(inboxLearning.getInboxExperienceSkill).toHaveBeenCalledWith('exp-1');
+    expect(inboxLearning.upsertInboxExperience).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the local draft only when an older daemon returns 404', async () => {
+    const { client, inboxLearning } = createMockClient({
+      getInboxExperienceSkill: vi
+        .fn()
+        .mockRejectedValue(
+          Object.assign(new Error('Not Found'), { status: 404 }),
+        ),
+    });
+    render(
+      <I18nProvider language="en">
+        <InboxScheduler
+          client={client}
+          open={true}
+          onOpen={vi.fn()}
+          onEvents={vi.fn()}
+        />
+      </I18nProvider>,
     );
+    fireEvent.click(await screen.findByTestId('inbox-scheduler-tab-learning'));
+    fireEvent.click(await screen.findByText('Preview SKILL.md draft'));
+    const link = await screen.findByRole('link', {
+      name: 'Download draft (not installed)',
+    });
+    const draft = decodeURIComponent(link.getAttribute('href')!.split(',')[1]!);
     expect(draft).toContain(sampleExperience.guidance);
     expect(draft).toContain('"alpha"');
-    expect(draft).not.toContain('ep-1');
-    expect(inboxLearning.upsertInboxExperience).not.toHaveBeenCalled();
+    expect(inboxLearning.getInboxExperienceSkill).toHaveBeenCalledTimes(1);
   });
   it('supports Experience CRUD, Backfill history bounds, and two-step Clear samples', async () => {
     const { client, inboxLearning } = createMockClient();

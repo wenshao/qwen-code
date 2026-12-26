@@ -142,6 +142,11 @@ export interface DaemonInboxExperienceDeleteResult {
   deleted: true;
 }
 
+export interface DaemonInboxSkillDraft {
+  filename: 'SKILL.md';
+  content: string;
+}
+
 export type DaemonInboxReplayVerdict =
   | 'agree'
   | 'disagree'
@@ -379,6 +384,10 @@ export interface DaemonInboxLearningClient {
     id: string,
     signal?: AbortSignal,
   ): Promise<DaemonInboxExperienceDeleteResult>;
+  getInboxExperienceSkill(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<DaemonInboxSkillDraft>;
   listInboxProposals(
     query?: DaemonInboxProposalsQuery,
     signal?: AbortSignal,
@@ -695,6 +704,12 @@ function createLearningValidators() {
     experienceDeleteResult: parse(
       object({
         deleted: (v): v is true => v === true,
+      }),
+    ),
+    skillDraft: parse(
+      object({
+        filename: (v): v is 'SKILL.md' => v === 'SKILL.md',
+        content: nonemptyText,
       }),
     ),
     proposalList: parse(object({ items: array(proposal) })),

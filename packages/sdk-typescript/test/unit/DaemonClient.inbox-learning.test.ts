@@ -17,6 +17,7 @@ import {
   type DaemonInboxExperienceDeleteResult,
   type DaemonInboxExperienceEntry,
   type DaemonInboxExperienceList,
+  type DaemonInboxSkillDraft,
   type DaemonInboxExperienceQuery,
   type DaemonInboxExperienceUpsertRequest,
   type DaemonInboxLearningClient,
@@ -106,6 +107,10 @@ const episode: DaemonInboxEpisode = {
   decisionId: 'dec-1',
   summary: 'PR #42 CI diagnosis accepted',
   recordedAt: 1730000000000,
+};
+const skillDraft: DaemonInboxSkillDraft = {
+  filename: 'SKILL.md',
+  content: '---\nname: inbox-pr-attention\n---\n',
 };
 const experience: DaemonInboxExperienceEntry = {
   id: 'exp/a ?#',
@@ -344,6 +349,14 @@ const routes: Array<{
     call: (l, s) => l.deleteInboxExperience(experience.id, s),
     response: { deleted: true },
     invalid: [{ deleted: false }, {}],
+  },
+  {
+    name: 'getInboxExperienceSkill',
+    method: 'GET',
+    path: `/learning/experience/${encodedExperienceId}/skill`,
+    call: (l, s) => l.getInboxExperienceSkill(experience.id, s),
+    response: skillDraft,
+    invalid: [{ filename: 'other.md', content: skillDraft.content }, {}],
   },
   {
     name: 'listInboxProposals',
@@ -704,7 +717,7 @@ describe('DaemonClient inbox learning & management (Phase 2)', () => {
       client.dispose();
     }
   });
-  it('preserves public TypeScript signatures for all 13 inbox learning methods', () => {
+  it('preserves public TypeScript signatures for all 14 inbox learning methods', () => {
     expectTypeOf<typeof createInboxLearningClient>().toBeFunction();
     expectTypeOf<
       DaemonInboxLearningClient['listInboxEpisodes']
@@ -753,6 +766,11 @@ describe('DaemonClient inbox learning & management (Phase 2)', () => {
         id: string,
         signal?: AbortSignal,
       ) => Promise<DaemonInboxExperienceDeleteResult>
+    >();
+    expectTypeOf<
+      DaemonInboxLearningClient['getInboxExperienceSkill']
+    >().toEqualTypeOf<
+      (id: string, signal?: AbortSignal) => Promise<DaemonInboxSkillDraft>
     >();
     expectTypeOf<
       DaemonInboxLearningClient['listInboxProposals']
