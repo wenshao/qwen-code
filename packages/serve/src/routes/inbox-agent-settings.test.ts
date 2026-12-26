@@ -232,7 +232,10 @@ it('falls back to off when the authorized decision model is revoked', async () =
   expect(read.settings.mode).toBe('off');
   expect(read.settings).not.toHaveProperty('modelServiceId');
   expect(read.settings.executionModelServiceId).toBe('x');
-  await patch(read.revision, enabled).expect(400);
+  const paused = (await patch(read.revision, read.settings).expect(200)).body;
+  expect(paused.settings.mode).toBe('off');
+  expect(paused.settings.modelPools).toEqual(enabled.modelPools);
+  await patch(paused.revision, enabled).expect(400);
 });
 
 it('reloads external edits before CAS and checks visibility on every read and write', async () => {

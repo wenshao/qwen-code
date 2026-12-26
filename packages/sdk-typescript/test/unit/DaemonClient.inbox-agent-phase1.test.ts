@@ -205,7 +205,22 @@ const routes: Array<{
     body: update,
     call: (c, s) => c.updateInboxAgentSettings(update, s),
     response: { ...view, revision: 2 },
-    invalid: [{ ...view, revision: -1 }],
+    invalid: [
+      { ...view, revision: -1 },
+      {
+        ...view,
+        revision: 2,
+        settings: {
+          ...settings,
+          modelPools: [
+            {
+              ...modelPools[0],
+              members: [{ modelServiceId: 'removed-model', enabled: true }],
+            },
+          ],
+        },
+      },
+    ],
   },
   {
     method: 'GET',
@@ -526,6 +541,50 @@ it('accepts GET settings views with temporarily unavailable pool members for UI 
   const client = new DaemonClient({ baseUrl, fetch });
   try {
     await expect(client.getInboxAgentSettings()).resolves.toEqual(staleView);
+  } finally {
+    client.dispose();
+  }
+});
+
+it('accepts a mode-off pause response that preserves unavailable members', async () => {
+  const staleSettings = { ...settings, mode: 'off' as const };
+  delete (staleSettings as { modelServiceId?: string }).modelServiceId;
+  (staleSettings as { modelPools?: unknown }).modelPools = [
+    {
+      ...modelPools[0],
+      members: [{ modelServiceId: 'removed-model', enabled: true }],
+    },
+  ];
+  const pausedView = { ...view, revision: 2, settings: staleSettings };
+  const fetch = vi
+    .fn<
+      Parameters<typeof globalThis.fetch>,
+      ReturnType<typeof globalThis.fetch>
+    >()
+    .mockResolvedValueOnce(Response.json(pausedView));
+  const client = new DaemonClient({ baseUrl, fetch });
+  try {
+    await expect(
+      client.updateInboxAgentSettings({ revision: 1, settings: staleSettings }),
+    ).resolves.toEqual(pausedView);
+  } finally {
+    client.dispose();
+  }
+});
+
+it('accepts a GET repair view after the primary decision model is revoked', async () => {
+  const revokedSettings = { ...settings, mode: 'off' as const };
+  delete (revokedSettings as { modelServiceId?: string }).modelServiceId;
+  const revokedView = { ...view, settings: revokedSettings };
+  const fetch = vi
+    .fn<
+      Parameters<typeof globalThis.fetch>,
+      ReturnType<typeof globalThis.fetch>
+    >()
+    .mockResolvedValueOnce(Response.json(revokedView));
+  const client = new DaemonClient({ baseUrl, fetch });
+  try {
+    await expect(client.getInboxAgentSettings()).resolves.toEqual(revokedView);
   } finally {
     client.dispose();
   }

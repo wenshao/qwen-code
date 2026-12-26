@@ -40,6 +40,35 @@ export class InboxAgentSettingsError extends Error {
   }
 }
 
+export function normalizeInboxAgentSettings(
+  settings: InboxAgentSettings,
+  modelServiceIds: readonly string[],
+): InboxAgentSettings {
+  const available = new Set(modelServiceIds);
+  if (
+    [settings.modelServiceId, settings.executionModelServiceId].every(
+      (id) => id === undefined || available.has(id),
+    )
+  ) {
+    return settings;
+  }
+  const next = { ...settings };
+  if (
+    next.modelServiceId !== undefined &&
+    !available.has(next.modelServiceId)
+  ) {
+    delete next.modelServiceId;
+    next.mode = 'off';
+  }
+  if (
+    next.executionModelServiceId !== undefined &&
+    !available.has(next.executionModelServiceId)
+  ) {
+    delete next.executionModelServiceId;
+  }
+  return next;
+}
+
 export function createInboxAgentSettingsService(
   getScope: () => InboxAgentSettingsScope & { authorizationKey?: string },
   initialSettings?: InboxAgentSettings,
@@ -77,7 +106,7 @@ export function createInboxAgentSettingsService(
       );
     }
     const models = new Set(modelServiceIds);
-    if (writing) {
+    if (writing && settings.mode !== 'off') {
       const checkModel = (id: string | undefined) => {
         if (id !== undefined && !models.has(id)) {
           throw new InboxAgentSettingsError(400, 'Model service unavailable');
@@ -100,28 +129,7 @@ export function createInboxAgentSettingsService(
       const settings = bootSettings ?? readUserInboxAgentSettings();
       observe(settings);
       const scope = scopeFor(settings, false);
-      const available = new Set(scope.modelServiceIds);
-      if (
-        [settings.modelServiceId, settings.executionModelServiceId].every(
-          (id) => id === undefined || available.has(id),
-        )
-      ) {
-        return { revision, settings, ...scope };
-      }
-      const next = { ...settings };
-      if (
-        next.modelServiceId !== undefined &&
-        !available.has(next.modelServiceId)
-      ) {
-        delete next.modelServiceId;
-        next.mode = 'off';
-      }
-      if (
-        next.executionModelServiceId !== undefined &&
-        !available.has(next.executionModelServiceId)
-      ) {
-        delete next.executionModelServiceId;
-      }
+      const next = normalizeInboxAgentSettings(settings, scope.modelServiceIds);
       return { revision, settings: next, ...scope };
     },
     update(input: unknown): SettingsView {

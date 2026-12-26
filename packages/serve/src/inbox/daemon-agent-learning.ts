@@ -20,6 +20,7 @@ import {
   type InboxAgentEventKind,
   type InboxAgentMode,
   type InboxAgentPrSignal,
+  type InboxAgentSettings,
 } from '@qwen-code/settings/config/serve-inbox-agent-schema.js';
 import { readUserInboxAgentSettings } from '@qwen-code/settings/config/serve-inbox-agent-store.js';
 import type { z } from 'zod';
@@ -84,6 +85,7 @@ export interface DaemonInboxLearningDeps {
   inbox: { current(): readonly InboxEvent[] };
   gate: RequestHandler;
   models: () => InboxModelRoute[];
+  readEffectiveSettings?: () => InboxAgentSettings;
   resolveDefaultModelId: () => string | undefined;
   onSettingsUpdated?: () => void;
   now?: () => number;
@@ -148,8 +150,11 @@ function inferEventKind(
   return signals?.length ? 'pr_attention' : 'turn_completed';
 }
 
-function effectiveMode(workspaceId: string, policyIds: readonly string[]) {
-  const cfg = readUserInboxAgentSettings();
+function effectiveMode(
+  cfg: InboxAgentSettings,
+  workspaceId: string,
+  policyIds: readonly string[],
+) {
   const level = cfg.policies
     .filter(
       (p) =>
@@ -383,7 +388,8 @@ export function createDaemonInboxLearning(
       now,
       snapshot: () => {
         // Replay needs no model and can still compare the remaining trusted workspaces.
-        const baselineSettings = readUserInboxAgentSettings();
+        const baselineSettings =
+          deps.readEffectiveSettings?.() ?? readUserInboxAgentSettings();
         const authorized = new Map<string, boolean>();
         const workspaceIds: string[] = [];
         for (const id of new Set(baselineSettings.workspaceIds)) {
@@ -515,7 +521,11 @@ export function createDaemonInboxLearning(
           ).data,
           proposedMode:
             journal?.proposedMode ??
-            effectiveMode(beforeCase.workspaceId, beforeCase.policyIds),
+            effectiveMode(
+              deps.readEffectiveSettings?.() ?? readUserInboxAgentSettings(),
+              beforeCase.workspaceId,
+              beforeCase.policyIds,
+            ),
           policyIds: beforeCase.policyIds,
           choice: choiceBody.choice,
           selectedTargetKind: resolveTargetKind(
@@ -594,7 +604,12 @@ export function createDaemonInboxLearning(
             event.proposedPlaybook,
           ).data,
           proposedMode:
-            event.proposedMode ?? effectiveMode(c.workspaceId, policyIds),
+            event.proposedMode ??
+            effectiveMode(
+              deps.readEffectiveSettings?.() ?? readUserInboxAgentSettings(),
+              c.workspaceId,
+              policyIds,
+            ),
           policyIds,
           outcome: event.outcome,
           hasHumanDecision: journal?.feedback.some(

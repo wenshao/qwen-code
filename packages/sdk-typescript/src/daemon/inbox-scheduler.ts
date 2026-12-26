@@ -154,7 +154,19 @@ function createValidators() {
         allowed.has(executionModelServiceId))
     );
   };
+  const strictViewCheck = (v: unknown): v is Value<typeof viewCheck> => {
+    if (!isView(v)) return false;
+    if (v.settings.mode === 'off') return true;
+    const allowed = new Set(v.modelServiceIds);
+    return (
+      !v.settings.modelPools ||
+      v.settings.modelPools.every((pool) =>
+        pool.members.every((member) => allowed.has(member.modelServiceId)),
+      )
+    );
+  };
   const view = parse(isView);
+  const strictView = parse(strictViewCheck);
   const status = parse(
     object({
       mode,
@@ -208,6 +220,7 @@ function createValidators() {
   );
   return {
     view,
+    strictView,
     isView,
     isPolicy: policy,
     status,
