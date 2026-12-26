@@ -276,7 +276,9 @@ export function measureMobileLiveToolbarBudget({
       )
     : null;
   const liveInlineSpace = liveInline
-    ? liveInline.getBoundingClientRect().width + rightGap
+    ? liveInline.getBoundingClientRect().width +
+      (Number.parseFloat(getComputedStyle(liveInline).marginInlineStart) || 0) +
+      rightGap
     : 0;
   const liveInlineActive = liveInline?.dataset.active === 'true';
   // Measure direct visible children excluding optional controls so a transient

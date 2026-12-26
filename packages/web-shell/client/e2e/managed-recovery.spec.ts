@@ -603,6 +603,7 @@ test.describe('reattach Russian narrow touch layout', () => {
     expect(boxesOverlap(searchBox!, narrowBannerBox!)).toBe(false);
     expect(boxesOverlap(searchBox!, triggerBox!)).toBe(false);
     const submit = page.locator('[data-web-shell-composer-submit]');
+    await page.locator('textarea[data-web-shell-composer-editor]').fill('Hi');
     const narrowSubmitBox = await submit.boundingBox();
     expect(narrowSubmitBox).not.toBeNull();
     expect(narrowSubmitBox!.y + narrowSubmitBox!.height).toBeLessThanOrEqual(
@@ -662,6 +663,7 @@ test.describe('reattach on a short portrait touch viewport with history', () => 
     expect(triggerBox).not.toBeNull();
     expect(boxesOverlap(searchBox!, bannerBox!)).toBe(false);
     expect(boxesOverlap(searchBox!, triggerBox!)).toBe(false);
+    await page.locator('textarea[data-web-shell-composer-editor]').fill('Hi');
     const submit = page.locator('[data-web-shell-composer-submit]');
     const submitBox = await submit.boundingBox();
     expect(submitBox).not.toBeNull();
@@ -1142,6 +1144,7 @@ test.describe('reattach portrait layout at the compact breakpoint boundary', () 
       expect(submitBox).not.toBeNull();
       expect(submitBox!.y + submitBox!.height).toBeLessThanOrEqual(height);
     };
+    await page.locator('textarea[data-web-shell-composer-editor]').fill('Hi');
     await assertLayout(650);
     await page.setViewportSize({ width: 320, height: 761 });
     await assertLayout(761);

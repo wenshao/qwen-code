@@ -317,16 +317,10 @@ test('S2: mobile composer exposes inline Live button on welcome and wide active 
       const live = document.querySelector<HTMLElement>(
         '[data-web-shell-live-inline-trigger]',
       )!;
-      const send = document.querySelector<HTMLElement>(
-        '[data-web-shell-composer-submit]',
-      )!;
       const addRect = add.getBoundingClientRect();
       const liveRect = live.getBoundingClientRect();
-      const sendRect = send.getBoundingClientRect();
       return {
-        sameRow:
-          Math.abs(addRect.top - liveRect.top) <= 2 &&
-          Math.abs(liveRect.top - sendRect.top) <= 2,
+        sameRow: Math.abs(addRect.top - liveRect.top) <= 2,
         liveWidth: liveRect.width,
         liveHeight: liveRect.height,
         scrollWidth: document.documentElement.scrollWidth,
@@ -338,19 +332,30 @@ test('S2: mobile composer exposes inline Live button on welcome and wide active 
     expect(rowCheck.scrollWidth).toBe(width);
   }
 
-  // 3) With 12px gutters the active toolbar fits Live at 375px, but not at 360px.
+  // The shared slot now fits even at 360px.
   await page.setViewportSize({ width: 360, height: 667 });
+  await expect(inlineLive).toBeVisible();
+  const submit = page.locator('[data-web-shell-composer-submit]');
+  await expect(submit).toBeHidden();
+  const slot = (await inlineLive.boundingBox())!;
+  const input = page.locator(COMPOSER_TEXTAREA);
+  await input.fill('Draft');
   await expect(inlineLive).toHaveCount(0);
+  await expect(submit).toBeVisible();
+  const sendBox = (await submit.boundingBox())!;
+  expect(sendBox.x).toBeCloseTo(slot.x, 0);
+  expect(sendBox.width).toBe(slot.width);
+  expect(sendBox.height).toBe(slot.height);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     360,
   );
+  await input.fill('   ');
+  await expect(submit).toBeHidden();
+  await expect(inlineLive).toBeVisible();
+  await input.fill('');
   await page.getByTestId('composer-add-menu-trigger').tap();
   await expect(page.getByTestId('composer-add-menu-live-voice')).toBeVisible();
   await page.keyboard.press('Escape');
-
-  // Grow from the hidden state so the 375px check cannot pass on a stale 390px render.
-  await page.setViewportSize({ width: 375, height: 667 });
-  await expect(inlineLive).toBeVisible();
 
   // 4) Running active session with draft at 390px: submitting a turn and typing
   // a follow-up draft mounts Stop + Send together; inline Live trigger retreats
@@ -381,6 +386,53 @@ test('S2: mobile composer exposes inline Live button on welcome and wide active 
   });
   expect(runningRowCheck.stopAndSendSameRow).toBe(true);
   expect(runningRowCheck.scrollWidth).toBe(390);
+});
+
+test('Play resumes an interrupted turn without sending a draft', async ({
+  page,
+}, testInfo) => {
+  const { scenario, daemon } = await installLiveScenario(page, testInfo);
+  await page.route('**/session/*/context', (route) =>
+    route.fulfill({
+      json: {
+        v: 1,
+        sessionId: scenario.sessionId,
+        workspaceCwd: scenario.workspaceCwd,
+        state: scenario.state,
+        recovery: { kind: 'interrupted_prompt', canContinue: true },
+      },
+    }),
+  );
+  const continuations: string[] = [];
+  await page.route('**/session/*/continue', (route) => {
+    continuations.push(route.request().method());
+    return route.fulfill({
+      json: {
+        accepted: true,
+        interruption: 'interrupted_prompt',
+        promptId: 'continue-1',
+        lastEventId: 4,
+        eventEpoch: 'epoch-1',
+      },
+    });
+  });
+  await openActiveSession(page, scenario, daemon);
+  const play = page.locator('[data-web-shell-composer-continue]');
+  const input = page.locator(COMPOSER_TEXTAREA);
+  await expect(play).toHaveAccessibleName('Continue execution');
+  await expect(
+    page.locator('[data-web-shell-live-inline-trigger]'),
+  ).toHaveCount(0);
+  await input.fill('New instructions');
+  await expect(play).toBeHidden();
+  const submit = page.locator('[data-web-shell-composer-submit]');
+  await expect(submit).toBeEnabled();
+  await input.fill('');
+  await expect(submit).toBeHidden();
+  await play.tap();
+  await expect(submit).toHaveAccessibleName('Stop');
+  expect(continuations).toEqual(['POST']);
+  expect(daemon.promptRequests()).toHaveLength(0);
 });
 
 test('S4: phone navigation sheet promotes Live before Event Inbox only when Live is enabled', async ({

@@ -164,6 +164,7 @@ for (const theme of ['light', 'dark']) {
       theme === 'dark' ? 'rgb(252, 129, 129)' : 'rgb(192, 54, 44)';
     await expect(percentage).toBeVisible();
     await expect(percentage).toHaveCSS('color', secondaryColor);
+    await editor.fill('Draft');
     for (const width of [520, 521]) {
       await surface.evaluate((element, width) => {
         (element as HTMLElement).style.width = `${width}px`;

@@ -373,6 +373,59 @@ describe('ChatEditor mobile Live inline trigger (S2)', () => {
     };
   }
 
+  it.each([true, false])(
+    'swaps Live, Continue, Send and Stop (touch: %s)',
+    (touch) => {
+      mediaQueryState.coarse = touch;
+      const h = setupHarness(400);
+      const action = {
+        label: 'Continue execution',
+        pending: false,
+        onClick: vi.fn(),
+      };
+      const play = () =>
+        h.container.querySelector<HTMLButtonElement>(
+          '[data-web-shell-composer-continue]',
+        );
+      const submit = () =>
+        h.container.querySelector<HTMLButtonElement>(
+          '[data-web-shell-composer-submit]',
+        )!;
+      try {
+        h.renderProps();
+        expect(submit().hidden).toBe(true);
+        expect(h.getHideInactive()).toBe('false');
+        h.renderProps({ continueAction: action });
+        expect(h.getHideInactive()).toBe('true');
+        expect(play()?.getAttribute('aria-label')).toBe(action.label);
+        expect(play()?.querySelector('svg')?.getAttribute('fill')).toBe(
+          'currentColor',
+        );
+        play()!.click();
+        h.renderProps({ continueAction: { ...action, pending: true } });
+        expect(play()?.disabled).toBe(true);
+        play()!.click();
+        expect(action.onClick).toHaveBeenCalledTimes(1);
+        composerCoreState.hasContent = true;
+        h.renderProps({ continueAction: action });
+        expect(play()).toBeNull();
+        expect(submit().hidden).toBe(false);
+        expect(submit().disabled).toBe(false);
+        expect(h.getHideInactive()).toBe('true');
+        composerCoreState.hasContent = false;
+        h.renderProps({ continueAction: action });
+        expect(play()).not.toBeNull();
+        h.renderProps({ isRunning: true, onCancel: vi.fn() });
+        expect(play()).toBeNull();
+        expect(submit().hidden).toBe(false);
+        expect(h.getHideInactive()).toBe('true');
+      } finally {
+        mediaQueryState.coarse = true;
+        h.cleanup();
+      }
+    },
+  );
+
   it('shows the inline Live trigger on controls-row views and hides it during active voice dictation', () => {
     const h = setupHarness(309);
     try {

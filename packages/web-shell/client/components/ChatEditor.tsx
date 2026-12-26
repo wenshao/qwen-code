@@ -202,6 +202,7 @@ import {
   ChevronRightIcon,
   GitBranchIcon,
   PanelBottomCloseIcon,
+  PlayIcon,
   SettingsIcon,
   Settings2Icon,
   FolderClosedIcon,
@@ -332,6 +333,7 @@ interface ChatEditorProps {
   cycleModeOnTab?: boolean;
   onToggleShortcuts?: () => void;
   onCancel?: () => void;
+  continueAction?: { label: string; pending: boolean; onClick: () => void };
   isRunning?: boolean;
   isPreparing?: boolean;
   /** First Esc armed a cancel — the send button shows an "Esc to stop" hint. */
@@ -3293,8 +3295,11 @@ export const ChatEditor = memo(
     // must stay usable throughout (mobile/simple have no other composer exit).
     const cancelPreparing = isPreparing || core.pendingImageBatchCount > 0;
     const composerPreparing = cancelPreparing || core.submitPreparing;
-    const simpleIdle =
-      isSimple && !core.hasContent && !isRunning && !composerPreparing;
+    const idle = !core.hasContent && !isRunning && !composerPreparing;
+    const continueAction =
+      idle && !voiceActive ? props.continueAction : undefined;
+    const showPrimaryButton = !idle || voiceActive || Boolean(continueAction);
+    const simpleIdle = isSimple && idle;
     const replyQuotes = core.replyQuotes ?? [];
     const simpleEditing =
       isSimple &&
@@ -3903,7 +3908,9 @@ export const ChatEditor = memo(
             isMobile,
             showAddMenuAction: Boolean(showAddMenuAction),
             mobileVoiceActive,
-            liveVoiceSupported: voiceBridge.liveVoiceSupported,
+            liveVoiceSupported:
+              voiceBridge.liveVoiceSupported &&
+              (!showPrimaryButton || voiceBridge.liveVoiceActive),
           });
         const itemVisibility = getToolbarItemVisibilityWithHysteresis({
           availableWidth: labelBudget,
@@ -3994,6 +4001,7 @@ export const ChatEditor = memo(
       voiceActive,
       mobileVoiceActive,
       showMobileStopButton,
+      showPrimaryButton,
       voiceBridge.liveVoiceSupported,
       voiceBridge.liveVoiceActive,
       modelLabelReady,
@@ -4856,6 +4864,7 @@ export const ChatEditor = memo(
                   liveVoicePortalContainer={liveVoicePortalContainer}
                   liveVoicePortalVariant={collapsedVoice?.livePortalVariant}
                   hideInactiveLiveTrigger={
+                    showPrimaryButton ||
                     isSimple ||
                     (isMobile &&
                       Boolean(showAddMenuAction) &&
@@ -4905,6 +4914,10 @@ export const ChatEditor = memo(
               </button>
             )}
             <button
+              key={continueAction ? 'continue' : 'submit'}
+              type="button"
+              hidden={!showPrimaryButton}
+              data-web-shell-composer-continue={continueAction ? '' : undefined}
               className={
                 submitLoading || stopAffordance
                   ? `${styles.sendBtn} ${styles.sendBtnRunning}${
@@ -4913,16 +4926,22 @@ export const ChatEditor = memo(
                   : styles.sendBtn
               }
               disabled={
-                submitLoading
-                  ? true
-                  : stopAffordance
-                    ? !onCancel
-                    : core.submitBlocked || (!core.hasContent && !voiceActive)
+                continueAction
+                  ? disabled || core.submitBlocked || continueAction.pending
+                  : submitLoading ||
+                    (stopAffordance
+                      ? !onCancel
+                      : core.submitBlocked ||
+                        (!core.hasContent && !voiceActive))
               }
-              data-web-shell-composer-submit
+              data-web-shell-composer-submit={continueAction ? undefined : true}
               {...touchDownGuard}
               onClick={(e) => {
                 e.stopPropagation();
+                if (continueAction) {
+                  continueAction.onClick();
+                  return;
+                }
                 if (submitLoading) {
                   return;
                 }
@@ -4933,22 +4952,25 @@ export const ChatEditor = memo(
                 core.submitText();
               }}
               aria-label={
-                submitLoading
+                continueAction?.label ??
+                (submitLoading
                   ? t('common.loading')
                   : stopAffordance
                     ? cancelArmed && !isMobile
                       ? t('stream.cancelArmed')
                       : t(isMobile ? 'composerMobile.stop' : 'stream.cancel')
-                    : t('editor.send')
+                    : t('editor.send'))
               }
               title={
                 isRunning && cancelArmed && !isMobile
                   ? t('stream.cancelArmed')
-                  : undefined
+                  : continueAction?.label
               }
             >
-              {submitLoading ? (
+              {submitLoading || continueAction?.pending ? (
                 <LoadingIcon />
+              ) : continueAction ? (
+                <PlayIcon size={16} fill="currentColor" aria-hidden="true" />
               ) : stopAffordance ? (
                 cancelArmed && !isMobile ? (
                   <span className={styles.escLabel} aria-hidden="true">
