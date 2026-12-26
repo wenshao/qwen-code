@@ -51,4 +51,4 @@ S5 fixtures use two synthetic tenants, different roles within one tenant, a cont
 
 ## Release blockers
 
-Deployment owners must decide who issues and renews evidence, what qualifies as a strong sandbox, and how validity, expiry and withdrawal are determined. No issuer, sandbox technology or lifetime is assumed. Until these decisions, end-to-end enforcement and real provider evidence for isolation and cleanup exist, do not enable shared profiles. Fixtures cannot certify infrastructure. Drain affected work before switching policy; rollback must not move live Sessions to weaker pools.
+Deployment owners must decide who issues and renews evidence, what qualifies as a strong sandbox, and how validity, expiry and withdrawal are determined. No issuer, sandbox technology or lifetime is assumed. Until these decisions are made and end-to-end enforcement and real provider evidence for isolation and cleanup exist, do not enable shared profiles. Fixtures cannot certify infrastructure. Drain affected work before switching policy; rollback must not move live Sessions to weaker pools.
