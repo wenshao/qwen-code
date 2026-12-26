@@ -154,6 +154,7 @@ export class WorkerService {
     { token: symbol; readonly promise: Promise<void>; desired: boolean }
   >();
   readonly #dirtyNodeCapabilitySync = new Set<string>();
+  #workspaceUpsertGeneration = 0;
 
   constructor(options: WorkerServiceOptions) {
     this.#store = options.store;
@@ -793,6 +794,7 @@ export class WorkerService {
       while (this.#dirtyNodeCapabilitySync.delete(key)) {
         let latest: WorkerNodeRecord | null;
         let workspaces: PersonalWorkspaceRecord[];
+        let passGeneration = this.#workspaceUpsertGeneration;
         try {
           latest = this.#store.findNodeById(tenantId, nodeId);
           if (!latest || latest.status === 'REVOKED') {
@@ -807,6 +809,7 @@ export class WorkerService {
           if (this.#syncedNodeShellCapability.get(key) === desired) {
             continue;
           }
+          passGeneration = this.#workspaceUpsertGeneration;
           workspaces = this.#store.listWorkspacesByNode(
             latest.tenantId,
             latest.nodeId,
@@ -838,10 +841,28 @@ export class WorkerService {
             allSynced = false;
           }
         }
-        if (allSynced) {
+        const unchangedWorkspaces =
+          passGeneration === this.#workspaceUpsertGeneration;
+        let endDesired = desired;
+        let canCache = unchangedWorkspaces;
+        try {
+          const afterNode = this.#store.findNodeById(tenantId, nodeId);
+          if (!afterNode || afterNode.status === 'REVOKED') {
+            canCache = false;
+          } else {
+            endDesired = afterNode.capabilities.includes('fg-shell/1');
+          }
+        } catch {
+          canCache = false;
+        }
+        if (allSynced && canCache && endDesired === desired) {
           this.#syncedNodeShellCapability.set(key, desired);
+          this.#dirtyNodeCapabilitySync.delete(key);
         } else {
           this.#syncedNodeShellCapability.delete(key);
+          if (allSynced && (!canCache || endDesired !== desired)) {
+            this.#dirtyNodeCapabilitySync.add(key);
+          }
         }
       }
     } finally {
@@ -1205,20 +1226,6 @@ export class WorkerService {
         requestId: newRequestId(),
       });
 
-      const latestNode =
-        this.#store.findNodeById(node.tenantId, node.nodeId) ?? node;
-      const shellSupportedAtRegister =
-        latestNode.capabilities.includes('fg-shell/1');
-      if (this.#javaClient.updateExternalStorageCapabilities) {
-        await this.#javaClient.updateExternalStorageCapabilities({
-          tenantId: params.tenantId,
-          providerId: this.#providerId,
-          tenantWorkspaceId: workspaceId,
-          foregroundShellSupported: shellSupportedAtRegister,
-          requestId: newRequestId(),
-        });
-      }
-
       await this.#javaClient.materializeExternalWorkspace({
         tenantId: params.tenantId,
         registeredAliasId: workspaceId,
@@ -1227,26 +1234,6 @@ export class WorkerService {
         idempotencyKey: `${idempotencyKey}:workspace`,
         requestId: newRequestId(),
       });
-
-      const postBindNode =
-        this.#store.findNodeById(params.tenantId, node.nodeId) ?? latestNode;
-      const postBindShellSupported =
-        postBindNode.capabilities.includes('fg-shell/1');
-      if (
-        this.#javaClient.updateExternalStorageCapabilities &&
-        postBindShellSupported !== shellSupportedAtRegister
-      ) {
-        await this.#javaClient.updateExternalStorageCapabilities({
-          tenantId: params.tenantId,
-          providerId: this.#providerId,
-          tenantWorkspaceId: workspaceId,
-          foregroundShellSupported: postBindShellSupported,
-          requestId: newRequestId(),
-        });
-      }
-      this.#syncedNodeShellCapability.delete(
-        `${params.tenantId}\0${node.nodeId}`,
-      );
     }
 
     const now = this.#now();
@@ -1269,6 +1256,19 @@ export class WorkerService {
       updatedAt: now,
     };
     this.#store.upsertWorkspace(record);
+    this.#workspaceUpsertGeneration += 1;
+
+    if (this.#javaClient?.updateExternalStorageCapabilities) {
+      const key = `${params.tenantId}\0${node.nodeId}`;
+      this.#syncedNodeShellCapability.delete(key);
+      await this.#scheduleNodeShellCapabilitySync(
+        params.tenantId,
+        node.nodeId,
+        {
+          force: true,
+        },
+      );
+    }
     return record;
   }
 

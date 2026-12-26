@@ -551,7 +551,7 @@ describe('Worker Gateway E2E', () => {
     expect(wsRes.json['canonicalRoot']).toBe(realWindowsRoot);
 
     expect(mockJava.requests).toHaveLength(3);
-    const [regReq, capReq, matReq] = mockJava.requests;
+    const [regReq, matReq, capReq] = mockJava.requests;
     expect(capReq!.path).toBe(
       '/internal/managed-workspaces/v1/storage:update-capabilities',
     );

@@ -158,7 +158,7 @@ describe('WorkerService external shell sync and idempotent bind regressions', ()
     } as unknown as RelayCoordinator;
 
     const receipts = new Map<string, string>();
-    const registerBodies: Record<string, unknown>[] = [];
+    const registerBodies: Array<Record<string, unknown>> = [];
     const capUpdates: Array<{
       tenantWorkspaceId: string;
       foregroundShellSupported: boolean;
@@ -277,4 +277,141 @@ describe('WorkerService external shell sync and idempotent bind regressions', ()
       .find((u) => u.tenantWorkspaceId === bound.workspaceId);
     expect(lastCapForWs?.foregroundShellSupported).toBe(true);
   });
+
+  it.each([true, false])(
+    'keeps single-writer serialized convergence during bind racing capability heartbeats (finalShell=%s)',
+    async (finalShell) => {
+      const store = new SqliteGatewayStore(':memory:');
+      cleanups.push(() => store.close());
+      const relay = {
+        send: async (_t: string, _n: string, req: { body: string }) => ({
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            allowed: true,
+            canonicalRoot: String(JSON.parse(req.body)['path']),
+            markerId: 'm-race',
+          }),
+        }),
+      } as unknown as RelayCoordinator;
+
+      const javaCaps = new Map<string, boolean>();
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let holdNext = false;
+      let releaseCurrent: (() => void) | null = null;
+      const javaClient: JavaWorkspaceRegistrationClient = {
+        registerExternalStorage: async () => ({}),
+        materializeExternalWorkspace: async () => ({}),
+        updateExternalStorageCapabilities: async (input) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          try {
+            if (holdNext) {
+              holdNext = false;
+              await new Promise<void>((resolve) => {
+                releaseCurrent = resolve;
+              });
+            }
+            javaCaps.set(
+              input.tenantWorkspaceId,
+              input.foregroundShellSupported,
+            );
+            return { updated: true };
+          } finally {
+            inFlight -= 1;
+          }
+        },
+      };
+
+      const service = new WorkerService({
+        store,
+        relay,
+        hasActiveStream: () => true,
+        javaClient,
+        providerId: 'worker-gateway',
+      });
+      const token = service.createEnrollmentToken(
+        'tenant-1',
+        'actor-alice',
+        'Race Node',
+      );
+      const enrolled = service.enrollWithToken({
+        enrollmentToken: token.enrollmentToken,
+        platform: 'darwin',
+      });
+      const auth = service.authenticateBearerToken(enrolled.deviceToken)!;
+      const capsFor = (shell: boolean) =>
+        shell ? ['files/1', 'fg-shell/1'] : ['files/1'];
+      service.recordHeartbeat(auth, {
+        connectionId: 'init',
+        capabilities: capsFor(true),
+        allowedRoots: ['/Users/alice/projects'],
+      });
+      await service.registerWorkspace({
+        tenantId: 'tenant-1',
+        actorId: 'actor-alice',
+        nodeId: enrolled.nodeId,
+        path: '/Users/alice/projects/ws1',
+        displayName: 'WS1',
+        isolationClass: 'session',
+      });
+      javaCaps.clear();
+
+      holdNext = true;
+      const bindPromise = service.registerWorkspace({
+        tenantId: 'tenant-1',
+        actorId: 'actor-alice',
+        nodeId: enrolled.nodeId,
+        path: '/Users/alice/projects/ws2',
+        displayName: 'WS2',
+        isolationClass: 'session',
+      });
+      for (let i = 0; i < 40 && !releaseCurrent; i += 1) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      expect(releaseCurrent).not.toBeNull();
+      for (let i = 0; i < 8; i += 1) {
+        service.recordHeartbeat(auth, {
+          connectionId: `hb-${i}`,
+          capabilities: capsFor(i % 2 === 0 ? false : true),
+          allowedRoots: ['/Users/alice/projects'],
+        });
+      }
+      service.recordHeartbeat(auth, {
+        connectionId: 'hb-final',
+        capabilities: capsFor(finalShell),
+        allowedRoots: ['/Users/alice/projects'],
+      });
+      releaseCurrent?.();
+
+      await Promise.race([
+        bindPromise,
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('bind sync livelock')), 2500),
+        ),
+      ]);
+
+      for (let i = 0; i < 5; i += 1) {
+        service.recordHeartbeat(auth, {
+          connectionId: `after-${i}`,
+          capabilities: capsFor(finalShell),
+          allowedRoots: ['/Users/alice/projects'],
+        });
+      }
+      await service.syncNodeShellCapabilities('tenant-1', enrolled.nodeId);
+      await new Promise((r) => setTimeout(r, 60));
+
+      const boundWs = [
+        ...store
+          .listWorkspacesByNode('tenant-1', enrolled.nodeId)
+          .map((w) => w.workspaceId),
+      ];
+      expect(boundWs).toHaveLength(2);
+      for (const id of boundWs) {
+        expect(javaCaps.get(id)).toBe(finalShell);
+      }
+      expect(maxInFlight).toBe(1);
+    },
+  );
 });
