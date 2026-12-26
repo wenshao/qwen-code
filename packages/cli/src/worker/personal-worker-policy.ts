@@ -265,6 +265,7 @@ export function isUnsafeRoot(canonicalPath: string): boolean {
 export interface CanonicalizeAllowedRootsOptions {
   allowUnsafeRoot?: boolean;
   requireAbsolute?: boolean;
+  configPath?: string;
 }
 
 export async function canonicalizeAllowedRoots(
@@ -277,6 +278,9 @@ export async function canonicalizeAllowedRoots(
       : allowUnsafeRootOrOptions;
   const allowUnsafeRoot = options.allowUnsafeRoot === true;
   const requireAbsolute = options.requireAbsolute === true;
+  const protectedConfigPath = options.configPath
+    ? resolveCanonicalMaybe(path.resolve(options.configPath))
+    : undefined;
   const result: string[] = [];
   const seen = new Set<string>();
   for (const raw of rawRoots) {
@@ -309,6 +313,15 @@ export async function canonicalizeAllowedRoots(
       }
       throw new Error(
         `Refusing to authorize private Qwen state directory "${canonical}". Choose a project subdirectory or pass --allow-unsafe-root.`,
+      );
+    }
+    if (
+      !allowUnsafeRoot &&
+      protectedConfigPath &&
+      isPathWithinRoots(protectedConfigPath, [canonical])
+    ) {
+      throw new Error(
+        `Refusing to authorize directory containing the personal worker config file "${protectedConfigPath}". Choose a project subdirectory or pass --allow-unsafe-root.`,
       );
     }
     const key = normalizeForComparison(canonical);
@@ -632,6 +645,7 @@ export async function addPersonalWorkerRoots(
   const canonicalInputs = await canonicalizeAllowedRoots(rawDirs, {
     allowUnsafeRoot: options?.allowUnsafeRoot === true,
     requireAbsolute: true,
+    configPath,
   });
   if (canonicalInputs.length === 0) {
     throw new Error('At least one directory path is required.');
@@ -738,7 +752,7 @@ export async function removePersonalWorkerRoots(
     }
   }
 
-  if (remaining.length === 0) {
+  if (removed.length > 0 && remaining.length === 0) {
     throw new Error(
       'Refusing to remove the last allowed root. A personal worker requires at least one allowed root. Add another root first or run "qwen worker disconnect".',
     );

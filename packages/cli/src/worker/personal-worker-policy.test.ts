@@ -375,5 +375,85 @@ describe('personal-worker-policy', () => {
     if (process.platform !== 'win32') {
       expect((await fs.stat(configPath)).mode & 0o777).toBe(0o600);
     }
+
+    const emptyCfgDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'qwen-pw-empty-roots-'),
+    );
+    try {
+      const emptyCfg = path.join(emptyCfgDir, 'worker.json');
+      await savePersonalWorkerConfig(
+        {
+          version: 1,
+          serverUrl: 'http://127.0.0.1:8780',
+          nodeId: 'pw_empty',
+          deviceToken: 'tok_empty',
+          displayName: 'Empty',
+          allowedRoots: [],
+          allowShell: false,
+        },
+        emptyCfg,
+      );
+      const noopRemove = await removePersonalWorkerRoots(
+        [path.join(emptyCfgDir, 'not-configured')],
+        { configPath: emptyCfg },
+      );
+      expect(noopRemove.removed).toEqual([]);
+      expect(noopRemove.allowedRoots).toEqual([]);
+      expect(noopRemove.notFound).toHaveLength(1);
+    } finally {
+      await fs.rm(emptyCfgDir, { recursive: true, force: true });
+    }
+  });
+
+  it('protects a custom config file location from being included in allowed roots', async () => {
+    const base = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'qwen-pw-cfg-protect-'),
+    );
+    try {
+      const customDir = path.join(base, 'custom-config-dir');
+      const repoDir = path.join(base, 'repo');
+      await fs.mkdir(customDir);
+      await fs.mkdir(repoDir);
+      const configPath = path.join(customDir, 'worker.json');
+      await savePersonalWorkerConfig(
+        {
+          version: 1,
+          serverUrl: 'http://127.0.0.1:8780',
+          nodeId: 'pw_cfg_protect',
+          deviceToken: 'tok_protect',
+          displayName: 'Protect',
+          allowedRoots: [repoDir],
+          allowShell: false,
+        },
+        configPath,
+      );
+
+      await expect(
+        addPersonalWorkerRoots([customDir], { configPath }),
+      ).rejects.toThrow(/containing the personal worker config file/);
+      await expect(
+        addPersonalWorkerRoots([base], { configPath }),
+      ).rejects.toThrow(/containing the personal worker config file/);
+      await expect(
+        canonicalizeAllowedRoots([customDir], { configPath }),
+      ).rejects.toThrow(/containing the personal worker config file/);
+      await expect(
+        canonicalizeAllowedRoots([customDir], {
+          configPath,
+          allowUnsafeRoot: true,
+        }),
+      ).resolves.toEqual([await fs.realpath(customDir)]);
+
+      const symlinkAlias = path.join(base, 'alias-to-config');
+      await fs.symlink(customDir, symlinkAlias);
+      await expect(
+        addPersonalWorkerRoots([symlinkAlias], { configPath }),
+      ).rejects.toThrow(/containing the personal worker config file/);
+
+      const added = await addPersonalWorkerRoots([repoDir], { configPath });
+      expect(added.alreadyPresent).toHaveLength(1);
+    } finally {
+      await fs.rm(base, { recursive: true, force: true });
+    }
   });
 });

@@ -1,0 +1,192 @@
+/**
+ * @license
+ * Copyright 2026 Qwen Team
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const spawnMocks = vi.hoisted(() => ({
+  spawnSync: vi.fn(),
+  spawn: vi.fn(),
+}));
+
+vi.mock('node:child_process', () => ({
+  spawnSync: spawnMocks.spawnSync,
+  spawn: spawnMocks.spawn,
+}));
+
+import {
+  LAUNCHD_LABEL,
+  SYSTEMD_UNIT_NAME,
+  getPersonalWorkerServiceTarget,
+  installPersonalWorkerService,
+  readPersonalWorkerServiceLogs,
+  type PersonalWorkerServiceEnv,
+} from './personal-worker-service.js';
+import { savePersonalWorkerConfig } from './personal-worker-policy.js';
+
+const tempDirs: string[] = [];
+
+afterEach(async () => {
+  vi.clearAllMocks();
+  for (const dir of tempDirs.splice(0)) {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function makeHomeAndConfig(prefix: string) {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  tempDirs.push(home);
+  const configPath = path.join(home, 'custom-worker.json');
+  await savePersonalWorkerConfig(
+    {
+      version: 1,
+      serverUrl: 'http://127.0.0.1:8780',
+      nodeId: 'pwn_rb',
+      deviceToken: 'secret_rb',
+      displayName: 'rb',
+      allowedRoots: [home],
+      allowShell: false,
+    },
+    configPath,
+  );
+  return { home, configPath };
+}
+
+describe('personal worker service rollback and log buffer', () => {
+  it('passes a 32 MiB maxBuffer to default spawnSync for journalctl non-follow logs', async () => {
+    const largeOutput = `${'worker log line\n'.repeat(140_000)}`;
+    expect(largeOutput.length).toBeGreaterThan(2 * 1024 * 1024);
+    spawnMocks.spawnSync.mockImplementation(
+      (
+        _cmd: string,
+        _args: readonly string[],
+        opts?: { maxBuffer?: number },
+      ) =>
+        opts?.maxBuffer !== undefined && opts.maxBuffer >= largeOutput.length
+          ? { status: 0, stdout: largeOutput, stderr: '' }
+          : {
+              status: null,
+              stdout: '',
+              stderr: '',
+              error: Object.assign(new Error('spawnSync ENOBUFS'), {
+                code: 'ENOBUFS',
+              }),
+            },
+    );
+    const home = await fs.mkdtemp(path.join(os.tmpdir(), 'pw-log-buf-'));
+    tempDirs.push(home);
+    const res = await readPersonalWorkerServiceLogs({
+      lines: 10_000,
+      env: { platform: 'linux', homedir: home, env: {} },
+    });
+    expect(res.output.length).toBeGreaterThan(2 * 1024 * 1024);
+    expect(spawnMocks.spawnSync).toHaveBeenCalledWith(
+      'journalctl',
+      ['--user', '-u', SYSTEMD_UNIT_NAME, '-n', '10000', '--no-pager'],
+      expect.objectContaining({ maxBuffer: 32 * 1024 * 1024 }),
+    );
+  });
+
+  it('re-bootstraps restored previous launchd plist when reinstall bootstrap fails', async () => {
+    const { configPath } = await makeHomeAndConfig('pw-launchd-rb-');
+    const home = path.dirname(configPath);
+    const env: PersonalWorkerServiceEnv = {
+      platform: 'darwin',
+      homedir: home,
+      uid: 501,
+      env: {},
+      sleep: async () => {},
+    };
+    const target = getPersonalWorkerServiceTarget(env);
+    await fs.mkdir(path.dirname(target.servicePath), { recursive: true });
+    await fs.writeFile(target.servicePath, '<old-plist/>', 'utf8');
+
+    let bootstrapCalls = 0;
+    await expect(
+      installPersonalWorkerService({
+        configPath,
+        env: {
+          ...env,
+          runCommand: (_cmd, args) => {
+            if (args[0] === 'bootstrap') {
+              bootstrapCalls += 1;
+              return bootstrapCalls === 1
+                ? { status: 1, stdout: '', stderr: 'bad new plist' }
+                : { status: 0, stdout: '', stderr: '' };
+            }
+            return {
+              status: 113,
+              stdout: '',
+              stderr: 'Could not find service',
+            };
+          },
+        },
+      }),
+    ).rejects.toThrow(/launchctl bootstrap failed: bad new plist/);
+    expect(bootstrapCalls).toBe(2);
+    expect(await fs.readFile(target.servicePath, 'utf8')).toBe('<old-plist/>');
+
+    await expect(
+      installPersonalWorkerService({
+        configPath,
+        env: {
+          ...env,
+          runCommand: (_cmd, args) =>
+            args[0] === 'bootstrap'
+              ? { status: 1, stdout: '', stderr: 'still broken' }
+              : { status: 113, stdout: '', stderr: 'Could not find service' },
+        },
+      }),
+    ).rejects.toThrow(/restoring previous launchd service also failed/);
+    expect(LAUNCHD_LABEL).toBe('com.qwen.personal-worker');
+  });
+
+  it('restores previous systemd unit and restarts it when reinstall fails', async () => {
+    const { home, configPath } = await makeHomeAndConfig('pw-systemd-rb-');
+    const env: PersonalWorkerServiceEnv = {
+      platform: 'linux',
+      homedir: home,
+      env: {},
+    };
+    const target = getPersonalWorkerServiceTarget(env);
+    await fs.mkdir(path.dirname(target.servicePath), { recursive: true });
+    await fs.writeFile(target.servicePath, '[Service]\n# old-unit\n', 'utf8');
+
+    const calls: string[][] = [];
+    let restartCalls = 0;
+    await expect(
+      installPersonalWorkerService({
+        configPath,
+        env: {
+          ...env,
+          runCommand: (_cmd, args) => {
+            calls.push([...args]);
+            if (args[1] === 'restart') {
+              restartCalls += 1;
+              return restartCalls === 1
+                ? { status: 1, stdout: '', stderr: 'new unit crashed' }
+                : { status: 0, stdout: '', stderr: '' };
+            }
+            return { status: 0, stdout: '', stderr: '' };
+          },
+        },
+      }),
+    ).rejects.toThrow(/systemctl --user restart failed: new unit crashed/);
+
+    expect(await fs.readFile(target.servicePath, 'utf8')).toContain(
+      '# old-unit',
+    );
+    expect(calls).toEqual([
+      ['--user', 'daemon-reload'],
+      ['--user', 'enable', SYSTEMD_UNIT_NAME],
+      ['--user', 'restart', SYSTEMD_UNIT_NAME],
+      ['--user', 'daemon-reload'],
+      ['--user', 'restart', SYSTEMD_UNIT_NAME],
+    ]);
+  });
+});

@@ -305,7 +305,7 @@ describe('worker service subcommands and connect --install-service', () => {
         Buffer.from('tok_enroll_stdin\n'),
       ]) as typeof process.stdin,
     );
-    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
       Response.json({
         nodeId: 'pw_installed',
         displayName: 'My Mac',
@@ -333,6 +333,22 @@ describe('worker service subcommands and connect --install-service', () => {
     });
     expect(out).toContain('Installed and started personal worker service');
     expect(out).not.toMatch(/tok_enroll_stdin|device_secret_123/);
+
+    serviceMocks.installPersonalWorkerService.mockRejectedValueOnce(
+      new Error('systemctl --user restart failed'),
+    );
+    await expect(
+      runWorkerCli([
+        'connect',
+        '--server=http://127.0.0.1:8780',
+        `--root=${root}`,
+        '--token=tok_svc_fail',
+        '--install-service',
+        `--config=${configPath}`,
+      ]),
+    ).rejects.toThrow(
+      /Pairing succeeded and credentials were saved to config.*qwen worker service install/,
+    );
 
     await expect(
       runWorkerCli([

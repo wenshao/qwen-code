@@ -724,7 +724,7 @@ describe('personal-worker-service Linux systemd --user lifecycle', () => {
       ['--user', 'daemon-reload'],
       ['--user', 'enable', SYSTEMD_UNIT_NAME],
       ['--user', 'restart', SYSTEMD_UNIT_NAME],
-      ['--user', 'disable', SYSTEMD_UNIT_NAME],
+      ['--user', 'disable', '--now', SYSTEMD_UNIT_NAME],
       ['--user', 'daemon-reload'],
     ]);
     await expect(fs.stat(target.servicePath)).rejects.toMatchObject({

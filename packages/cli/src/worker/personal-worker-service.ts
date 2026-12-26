@@ -91,8 +91,13 @@ interface ServiceTarget extends ServiceIdentity {
   uid?: number;
 }
 
+const COMMAND_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
+
 const defaultRunCommand: CommandRunner = (command, args) => {
-  const r = spawnSync(command, args, { encoding: 'utf8' });
+  const r = spawnSync(command, args, {
+    encoding: 'utf8',
+    maxBuffer: COMMAND_MAX_BUFFER_BYTES,
+  });
   return {
     status: r.status,
     stdout: r.stdout ?? '',
@@ -481,6 +486,18 @@ export async function installPersonalWorkerService(options?: {
     }
     if (bootstrap.status !== 0) {
       await restoreOrRemove(target.servicePath, previous);
+      if (previous !== null) {
+        const restoreBoot = runLaunchctl(serviceEnv, [
+          'bootstrap',
+          domain,
+          target.servicePath,
+        ]);
+        if (restoreBoot.status !== 0 || restoreBoot.error) {
+          throw new Error(
+            `launchctl bootstrap failed (${formatFailure(bootstrap)}); restoring previous launchd service also failed: ${formatFailure(restoreBoot)}`,
+          );
+        }
+      }
       ensureOk(bootstrap, 'launchctl bootstrap failed');
     }
     return {
@@ -505,10 +522,21 @@ export async function installPersonalWorkerService(options?: {
     const result = runSystemctl(serviceEnv, args);
     if (result.status !== 0) {
       if (enabled && previous === null) {
-        runSystemctl(serviceEnv, ['disable', target.serviceName]);
+        runSystemctl(serviceEnv, ['disable', '--now', target.serviceName]);
       }
       await restoreOrRemove(target.servicePath, previous);
       runSystemctl(serviceEnv, ['daemon-reload']);
+      if (previous !== null) {
+        const restartPrevious = runSystemctl(serviceEnv, [
+          'restart',
+          target.serviceName,
+        ]);
+        if (restartPrevious.status !== 0 || restartPrevious.error) {
+          throw new Error(
+            `systemctl --user ${args[0]} failed (${formatFailure(result)}); restoring previous systemd service also failed: ${formatFailure(restartPrevious)}`,
+          );
+        }
+      }
       ensureOk(result, `systemctl --user ${args[0]} failed`);
     }
     if (args[0] === 'enable') enabled = true;

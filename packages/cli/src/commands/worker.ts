@@ -5,6 +5,7 @@
  */
 
 import os from 'node:os';
+import path from 'node:path';
 import { addAbortSignal } from 'node:stream';
 import type { Argv, CommandModule } from 'yargs';
 import { delay } from '@qwen-code/qwen-code-core/utils/retry.js';
@@ -93,11 +94,15 @@ export async function connectPersonalWorker(
     options.allowInsecureHttp === true,
   );
   assertPersonalWorkerShellTransportSecure(normalizedUrl, options.allowShell);
-  const rawRoots = options.roots.length > 0 ? options.roots : [process.cwd()];
-  const allowedRoots = await canonicalizeAllowedRoots(
-    rawRoots,
-    options.allowUnsafeRoot === true,
+  const configPath = path.resolve(
+    resolveExplicitConfigPath(options.configPath) ??
+      defaultPersonalWorkerConfigPath(),
   );
+  const rawRoots = options.roots.length > 0 ? options.roots : [process.cwd()];
+  const allowedRoots = await canonicalizeAllowedRoots(rawRoots, {
+    allowUnsafeRoot: options.allowUnsafeRoot === true,
+    configPath,
+  });
   if (allowedRoots.length === 0) {
     throw new Error(
       'At least one allowed workspace root directory is required.',
@@ -244,7 +249,6 @@ export async function connectPersonalWorker(
     allowShell: options.allowShell,
     ...(options.allowInsecureHttp ? { allowInsecureHttp: true } : {}),
   };
-  const configPath = options.configPath ?? defaultPersonalWorkerConfigPath();
   await savePersonalWorkerConfig(config, configPath);
   onLog(
     `Paired personal worker "${config.displayName}" (${config.nodeId}). Config saved to ${configPath}.`,
@@ -363,10 +367,20 @@ export const workerCommand: CommandModule = {
               return;
             }
             if (argv.installService) {
-              const installed = await installPersonalWorkerService({
-                configPath: explicitConfig,
-              });
-              writeServiceInstallSummary(installed);
+              try {
+                const installed = await installPersonalWorkerService({
+                  configPath: explicitConfig,
+                });
+                writeServiceInstallSummary(installed);
+              } catch (serviceError) {
+                throw new Error(
+                  `Pairing succeeded and credentials were saved to config, but installing the background service failed (${
+                    serviceError instanceof Error
+                      ? serviceError.message
+                      : String(serviceError)
+                  }). Run "qwen worker service install" after fixing the cause.`,
+                );
+              }
             } else if (argv.start) {
               await runWorkerAgent(config, sig.signal);
               if (sig.signal.aborted) {
