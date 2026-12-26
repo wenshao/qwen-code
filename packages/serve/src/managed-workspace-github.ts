@@ -184,12 +184,6 @@ function endpointMatchesBoundHost(
   return endpoint.defaultPort;
 }
 
-function endpointRepositoryHost(endpoint: EndpointHost): string {
-  if (splitHostPort(endpoint.host).port) return endpoint.host;
-  if (endpoint.effectivePort === '443') return endpoint.host;
-  return `${endpoint.host}:${endpoint.effectivePort}`;
-}
-
 function parseAuth(raw: unknown): ManagedGitHubAuth {
   const auth = asObject(raw);
   if (auth['mode'] === 'local_gh') {
@@ -432,31 +426,38 @@ function findGitRootWithin(
   }
 }
 
-async function isAllowedTargetHost(
+async function allowedTargetHost(
   endpoint: EndpointHost | undefined,
   auth: ManagedGitHubAuth,
   cwd: string,
   env: Readonly<Record<string, string | undefined>> | undefined,
   options: { allowWorkspaceRemote: boolean },
-): Promise<boolean> {
-  if (!endpoint) return false;
+): Promise<string | undefined> {
+  if (!endpoint) return undefined;
   if (auth.mode === 'token') {
-    const boundHost = auth.host ? canonicalGhRepoHost(auth.host) : 'github.com';
-    return endpointMatchesBoundHost(endpoint, boundHost ?? 'github.com');
+    const boundHost = auth.host ?? 'github.com';
+    return endpointMatchesBoundHost(endpoint, boundHost)
+      ? boundHost
+      : undefined;
   }
-  return isAllowedPrSelectorHost(endpoint.host, cwd, env, options);
+  return (await isAllowedPrSelectorHost(endpoint.host, cwd, env, options))
+    ? endpoint.host
+    : undefined;
 }
 
 type VerifiedWorkspaceRepo =
-  | { kind: 'ok'; repo: string; host: string }
+  | { kind: 'ok'; repo: string }
   | { kind: 'not_a_repo' }
   | { kind: 'host_mismatch' }
   | { kind: 'unresolved' };
 
 interface ParsedRemoteTarget {
-  host: string;
-  repo: string;
+  slug: string;
   endpoint: EndpointHost;
+}
+
+function remoteKey({ slug, endpoint }: ParsedRemoteTarget): string {
+  return `${endpoint.host}/${endpoint.effectivePort}/${slug.toLowerCase()}`;
 }
 
 function parseRemoteTargetFromUrl(
@@ -479,12 +480,7 @@ function parseRemoteTargetFromUrl(
   if (owner === '.' || owner === '..' || name === '.' || name === '..') {
     return undefined;
   }
-  // Always host-qualify the slug: gh resolves a hostless OWNER/REPO against
-  // its default host (GH_HOST), which can point somewhere else entirely.
-  const ghHost = endpointRepositoryHost(endpoint);
-  const repo = `${ghHost}/${owner}/${name}`;
-  if (!isSafeGhRepoArg(repo)) return undefined;
-  return { host: ghHost, repo, endpoint };
+  return { slug: `${owner}/${name}`, endpoint };
 }
 
 function parseGhResolvedTarget(
@@ -499,23 +495,14 @@ function parseGhResolvedTarget(
   if (!isSafeGhRepoArg(trimmed)) return undefined;
   const explicitHost = ghRepoArgHost(trimmed);
   if (explicitHost) {
-    const slash = trimmed.indexOf('/');
-    const rest = trimmed.slice(slash + 1);
-    const repo = `${explicitHost}/${rest}`;
-    if (!isSafeGhRepoArg(repo)) return undefined;
     return {
-      host: explicitHost,
-      repo,
+      slug: trimmed.slice(trimmed.indexOf('/') + 1),
       endpoint: endpointHostFromCanonical(explicitHost),
     };
   }
   // Hostless OWNER/REPO in gh-resolved requires a parseable remote URL to inherit its host.
   const fromUrl = remoteUrl ? parseRemoteTargetFromUrl(remoteUrl) : undefined;
-  if (!fromUrl) return undefined;
-  const repo = `${fromUrl.host}/${trimmed}`;
-  return isSafeGhRepoArg(repo)
-    ? { host: fromUrl.host, repo, endpoint: fromUrl.endpoint }
-    : undefined;
+  return fromUrl ? { slug: trimmed, endpoint: fromUrl.endpoint } : undefined;
 }
 
 async function readLocalGitRemotes(
@@ -617,7 +604,7 @@ async function resolveVerifiedWorkspaceRepo(
       return { kind: 'unresolved' };
     }
     const distinct = new Set(
-      ghResolvedEntries.map((entry) => entry.target!.repo.toLowerCase()),
+      ghResolvedEntries.map((entry) => remoteKey(entry.target!)),
     );
     if (distinct.size !== 1) {
       return { kind: 'unresolved' };
@@ -648,7 +635,7 @@ async function resolveVerifiedWorkspaceRepo(
     if (!selected) {
       const distinct = new Map<string, ParsedRemoteTarget>();
       for (const target of parsedByName.values()) {
-        distinct.set(target.repo.toLowerCase(), target);
+        distinct.set(remoteKey(target), target);
       }
       if (distinct.size === 1) {
         selected = distinct.values().next().value;
@@ -662,13 +649,15 @@ async function resolveVerifiedWorkspaceRepo(
     return { kind: 'unresolved' };
   }
 
-  const allowed = await isAllowedTargetHost(selected.endpoint, auth, cwd, env, {
+  const host = await allowedTargetHost(selected.endpoint, auth, cwd, env, {
     allowWorkspaceRemote: false,
   });
-  if (!allowed) {
+  if (!host) {
     return { kind: 'host_mismatch' };
   }
-  return { kind: 'ok', repo: selected.repo, host: selected.host };
+  // Always qualify the slug with the verified API host, independent of GH_HOST.
+  const repo = `${host}/${selected.slug}`;
+  return isSafeGhRepoArg(repo) ? { kind: 'ok', repo } : { kind: 'unresolved' };
 }
 
 function scrubError(
@@ -736,6 +725,21 @@ export async function runManagedWorkspaceGitHub(
   const gitRoot = gitRootCheck.gitRoot;
   const env = buildManagedGitHubEnv(auth, undefined, root);
   const operation = request['operation'];
+
+  async function verifiedPrUrl(url: string, allowWorkspaceRemote: boolean) {
+    const host = await allowedTargetHost(
+      parseEndpointHost(url),
+      auth,
+      cwd,
+      env,
+      {
+        allowWorkspaceRemote,
+      },
+    );
+    // gh uses HTTPS for its API even when the input is an HTTP remote.
+    // Keep an explicitly bound :80, but never infer API port 80 from HTTP.
+    return host ? `https://${host}${new URL(url).pathname}` : undefined;
+  }
 
   if (operation === 'list') {
     let state: GitHubPullRequestListState = 'open';
@@ -836,15 +840,11 @@ export async function runManagedWorkspaceGitHub(
   }
 
   if (operation === 'resolve') {
-    const reference = parseReference(request['ref']);
+    let reference = parseReference(request['ref']);
     let resolvedRepo: string | undefined;
     if (/^https?:\/\//i.test(reference)) {
-      const targetEndpoint = parseEndpointHost(reference);
-      if (
-        !(await isAllowedTargetHost(targetEndpoint, auth, cwd, env, {
-          allowWorkspaceRemote: !gitRootCheck.escaped,
-        }))
-      ) {
+      const target = await verifiedPrUrl(reference, !gitRootCheck.escaped);
+      if (!target) {
         await directories.verify();
         return {
           protocolVersion: 1,
@@ -852,6 +852,7 @@ export async function runManagedWorkspaceGitHub(
           reason: 'failed',
         };
       }
+      reference = target;
     } else {
       const verifiedRepo = await resolveVerifiedWorkspaceRepo(
         cwd,
@@ -975,25 +976,12 @@ export async function runManagedWorkspaceGitHub(
       }
       urls.push(canonical);
     }
-    const allowedUrls: string[] = [];
-    const disallowedUrls = new Set<string>();
+    const targets = new Map<string, string>();
     for (const url of urls) {
-      const targetEndpoint = parseEndpointHost(url);
-      const allowed = await isAllowedTargetHost(
-        targetEndpoint,
-        auth,
-        cwd,
-        env,
-        {
-          allowWorkspaceRemote: false,
-        },
-      );
-      if (allowed) {
-        allowedUrls.push(url);
-      } else {
-        disallowedUrls.add(url);
-      }
+      const target = await verifiedPrUrl(url, false);
+      if (target) targets.set(url, target);
     }
+    const allowedUrls = [...new Set(targets.values())];
     const [viewsMap, activitiesMap] =
       allowedUrls.length > 0
         ? await Promise.all([
@@ -1005,7 +993,8 @@ export async function runManagedWorkspaceGitHub(
     const observedAt = new Date().toISOString();
     const results: Array<Record<string, unknown>> = [];
     for (const url of urls) {
-      if (disallowedUrls.has(url)) {
+      const target = targets.get(url);
+      if (!target) {
         results.push({
           url,
           requestedUrl: url,
@@ -1014,8 +1003,8 @@ export async function runManagedWorkspaceGitHub(
         });
         continue;
       }
-      const viewResult = viewsMap.get(url);
-      const activityResult = activitiesMap.get(url);
+      const viewResult = viewsMap.get(target);
+      const activityResult = activitiesMap.get(target);
       if (viewResult?.kind === 'ok') {
         const view = viewResult.view;
         const activity: Record<string, unknown> = {

@@ -104,64 +104,74 @@ describe('managed-workspace-github follow-up fixes', () => {
     expect(mocks.fetchGitHubPullRequests).not.toHaveBeenCalled();
   });
 
-  it('accepts http:// github.com PR URLs and www.github.com. host under github.com token', async () => {
-    mocks.fetchPullRequestByReference.mockResolvedValue({
-      status: 'pr',
-      number: 3,
-      url: 'https://github.com/org/repo/pull/3',
-      state: 'open',
-    });
-    const result = await runManagedWorkspaceGitHub(
-      rootDir,
-      '.',
-      {
-        protocolVersion: 1,
-        operation: 'resolve',
-        ref: 'http://github.com/org/repo/pull/3',
-        auth: { mode: 'token', token: 'ghp_tok', host: 'www.github.com.' },
-      },
-      rootIdentity,
-    );
-    expect(result).toMatchObject({
-      protocolVersion: 1,
-      kind: 'ok',
-      pr: { number: 3, url: 'https://github.com/org/repo/pull/3' },
-    });
-    expect(mocks.fetchPullRequestByReference).toHaveBeenCalledOnce();
-  });
+  it.each([
+    ['github.com', undefined, 'github.com'],
+    ['github.com', 'www.github.com.', 'github.com'],
+    ['ghe.example.com', 'ghe.example.com', 'ghe.example.com'],
+    ['ghe.example.com', 'ghe.example.com:80', 'ghe.example.com:80'],
+    ['ghe', 'ghe:80', 'ghe:80'],
+    ['ghe.example.com:8443', 'ghe.example.com:8443', 'ghe.example.com:8443'],
+  ])(
+    'uses the same gh target for http://%s with host %s across resolve and refresh',
+    async (remote, host, expectedHost) => {
+      const requestedUrl = `http://${remote}/org/repo/pull/5`;
+      const url = `https://${expectedHost}/org/repo/pull/5`;
+      const auth = { mode: 'token', token: 'ghp_tok', host };
+      await writeGitRepo(rootDir, {
+        origin: { url: `http://${remote}/org/repo.git` },
+      });
+      mocks.fetchPullRequestByReference.mockResolvedValue({
+        status: 'pr',
+        number: 5,
+        url,
+        state: 'open',
+      });
+      for (const ref of ['#5', requestedUrl]) {
+        const result = await runManagedWorkspaceGitHub(
+          rootDir,
+          '.',
+          { protocolVersion: 1, operation: 'resolve', ref, auth },
+          rootIdentity,
+        );
+        expect(result).toMatchObject({ kind: 'ok', pr: { number: 5, url } });
+      }
+      expect(mocks.fetchPullRequestByReference.mock.calls[0]?.[1]).toBe('5');
+      expect(
+        mocks.fetchPullRequestByReference.mock.calls[0]?.[3],
+      ).toMatchObject({
+        repo: `${expectedHost}/org/repo`,
+      });
+      expect(mocks.fetchPullRequestByReference.mock.calls[1]?.[1]).toBe(url);
 
-  it('matches an explicit :80 configured host against an http remote', async () => {
-    await writeGitRepo(rootDir, {
-      origin: { url: 'http://ghe.example.com/org/repo.git' },
-    });
-    mocks.fetchPullRequestByReference.mockResolvedValue({
-      status: 'pr',
-      number: 5,
-      url: 'https://ghe.example.com/org/repo/pull/5',
-      state: 'open',
-    });
-    const result = await runManagedWorkspaceGitHub(
-      rootDir,
-      '.',
-      {
-        protocolVersion: 1,
-        operation: 'resolve',
-        ref: '#5',
-        auth: { mode: 'token', token: 'ghp_tok', host: 'ghe.example.com:80' },
-      },
-      rootIdentity,
-    );
-    expect(result).toMatchObject({
-      protocolVersion: 1,
-      kind: 'ok',
-      pr: { number: 5, url: 'https://ghe.example.com/org/repo/pull/5' },
-    });
-    expect(mocks.fetchPullRequestByReference.mock.calls[0]?.[0]).toBe(rootDir);
-    expect(mocks.fetchPullRequestByReference.mock.calls[0]?.[1]).toBe('5');
-    expect(mocks.fetchPullRequestByReference.mock.calls[0]?.[3]).toMatchObject({
-      repo: 'ghe.example.com:80/org/repo',
-    });
-  });
+      const view = { url, state: 'open', checks: 'passing', failingChecks: [] };
+      mocks.fetchGitHubPullRequestViewsBatch.mockResolvedValue(
+        new Map([[url, { kind: 'ok', view }]]),
+      );
+      mocks.fetchGitHubPullRequestCommentActivitiesBatch.mockResolvedValue(
+        new Map([[url, { kind: 'ok', approvedBy: ['alice'] }]]),
+      );
+      const refreshed = await runManagedWorkspaceGitHub(
+        rootDir,
+        '.',
+        {
+          protocolVersion: 1,
+          operation: 'refresh',
+          urls: [requestedUrl],
+          auth,
+        },
+        rootIdentity,
+      );
+      for (const fetchBatch of [
+        mocks.fetchGitHubPullRequestViewsBatch,
+        mocks.fetchGitHubPullRequestCommentActivitiesBatch,
+      ]) {
+        expect(fetchBatch.mock.calls[0]?.[0]).toEqual([url]);
+      }
+      expect(refreshed['results']).toMatchObject([
+        { kind: 'ok', requestedUrl, url, activity: { approvedBy: ['alice'] } },
+      ]);
+    },
+  );
 
   it('caps approvedBy/changesRequestedBy/unresolvedReviewThreadAuthors at 5 and emits totals only on overflow', async () => {
     const url = 'https://github.com/org/repo/pull/91';
