@@ -17,7 +17,7 @@
 
 S1 在接收流量前检查静态前提。未设置等级时保留现有行为，不声称合规；`trusted-local` 假定只有一个信任域。`enterprise` 要求进程、文件和凭据隔离、网络策略、资源上限、可验证清理和审计，互不信任的工作负载必须使用强沙箱。`untrusted-saas` 还要求每次执行都使用强沙箱。不能因负载信任关系未知而降低隔离要求。不支持的共享等级不得启动。
 
-既有 `qwen.managed-agent.runtime-broker.isolation-class` 和 `qwen.managed-agent.runtime-broker.bound-session-isolation-class` 选择 Worker 共享方式，不决定准入。S4 的准入判断独立于这两个取值：`session` 不能代替 Provider 证明，`workspace` 共享须有覆盖其范围的证明并满足所选等级。
+既有 `qwen.managed-agent.runtime-broker.isolation-class` 和 `qwen.managed-agent.runtime-broker.bound-session-isolation-class` 选择 Worker 共享方式，不决定 Provider 准入。S4 的准入判断独立于这两个取值：`session` 不能代替 Provider 证明，`workspace` 共享须有覆盖其范围的证明并满足所选等级。
 
 S2 提供已认证主体和当前授权；S3 维护会话归属和写入者代际。部署方落实隔离并提供可独立核验的证明。Broker 决定选定资源能否执行。调用方输入、Provider 自报、等级选择和成功的 Runtime 握手均不能代替该证明。
 
