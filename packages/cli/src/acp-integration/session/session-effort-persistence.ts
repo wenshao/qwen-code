@@ -38,7 +38,7 @@ export class SessionEffortPersistence {
     ) => void,
   ) {}
 
-  private get records(): boolean {
+  get records(): boolean {
     return (
       process.env[QWEN_CODE_SERVE_ENV] === '1' &&
       !this.requiresManagedConversationBinding &&
@@ -65,14 +65,6 @@ export class SessionEffortPersistence {
     this.workspaceModelPreferences = copyModelPreferences(model?.preferences);
   }
 
-  get hasSessionOverride(): boolean {
-    return (
-      this.records &&
-      this.selection !== undefined &&
-      this.selection !== REASONING_EFFORT_DEFAULT
-    );
-  }
-
   get recorded(): SessionModelRecordPayload['reasoningEffort'] {
     return this.persists && this.selection !== REASONING_EFFORT_DEFAULT
       ? this.selection
@@ -87,6 +79,7 @@ export class SessionEffortPersistence {
       REASONING_EFFORT_DEFAULT,
       getDefaultReasoningConfig(this.config, this.settings),
     );
+    this.restoreRequestFields();
     if (this.config.hasWorkspaceModelReasoningPreference?.()) {
       this.config.setModelPreferences(
         this.workspaceModelPreferences ??
@@ -114,9 +107,23 @@ export class SessionEffortPersistence {
     }
   }
 
+  private restoreRequestFields(): void {
+    const generation = this.config.getContentGeneratorConfig?.();
+    const baseline = this.config.getModelsConfig?.()?.getGenerationConfig?.();
+    if (!generation || !baseline) return;
+    if (baseline.extra_body !== undefined) {
+      generation.extra_body = { ...baseline.extra_body };
+    }
+    if (baseline.samplingParams !== undefined) {
+      generation.samplingParams = { ...baseline.samplingParams };
+    }
+  }
+
   async recordModelChange(): Promise<void> {
-    this.reconcile(this.config.getModel(), { persist: false });
-    if (this.persists) {
+    if (this.selection !== undefined) {
+      this.reconcile(this.config.getModel(), { persist: false });
+    }
+    if (this.records) {
       await recordDaemonSessionModelFromConfig(this.config, this.recorded);
     }
   }

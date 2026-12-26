@@ -7040,7 +7040,7 @@ export class Session implements SessionContext {
                     this.rebindGoalRuntimeForNewSession();
                     this.effortPersistence.clear();
                   },
-                  ...(this.effortPersistence.hasSessionOverride
+                  ...(this.effortPersistence.records
                     ? {
                         recordModelChange: () =>
                           this.effortPersistence.recordModelChange(),
@@ -13080,12 +13080,14 @@ export class Session implements SessionContext {
     const thinkingMandatory =
       requestModel === (generation?.model ?? modelId) &&
       generation?.thinkingMandatory === true;
+    const thinkingOff = !modelReasoning && generation?.reasoning === false;
     const gptCapabilities = getGptReasoningCapabilities(requestModel);
     const configuredReasoning = parseModelReasoningCapabilities(modelReasoning);
     const gptModel = gptCapabilities !== undefined && !configuredReasoning;
     const supportsPreference = (value: ReasoningSelection | undefined) =>
       value !== undefined &&
       value !== REASONING_EFFORT_DEFAULT &&
+      !(thinkingOff && value !== REASONING_EFFORT_NONE) &&
       ((gptModel && value !== REASONING_EFFORT_NONE) ||
         isReasoningSelectionSupported(
           requestModel,
@@ -13103,6 +13105,10 @@ export class Session implements SessionContext {
       hasSessionSelection = false;
       selection = parseReasoningSelection(rawSelection);
       supported = supportsPreference(selection);
+      if (thinkingOff) {
+        selection = REASONING_EFFORT_NONE;
+        supported = true;
+      }
     }
     if (
       !hasSessionSelection &&

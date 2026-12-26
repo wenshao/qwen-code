@@ -84,6 +84,23 @@ describe('daemon session effort', () => {
 
     vi.mocked(handleSlashCommand).mockImplementationOnce(
       async (_query, _abort, _config, _settings, hooks) => {
+        await hooks?.recordModelChange?.();
+        return { type: 'message', messageType: 'info', content: 'Changed.' };
+      },
+    );
+    await session.prompt({
+      sessionId: 'test-session-id',
+      prompt: [{ type: 'text', text: `/model ${model}` }],
+    });
+    expect(mockChatRecordingService.recordSessionModel).toHaveBeenCalledTimes(
+      1,
+    );
+    expect(
+      mockChatRecordingService.recordSessionModel.mock.calls[0]?.[0],
+    ).not.toHaveProperty('reasoningEffort');
+
+    vi.mocked(handleSlashCommand).mockImplementationOnce(
+      async (_query, _abort, _config, _settings, hooks) => {
         vi.mocked(mockConfig.getSessionId).mockReturnValue('new-session-id');
         hooks?.startNewSession?.('new-session-id');
         return { type: 'message', messageType: 'info', content: 'Cleared.' };
@@ -95,7 +112,99 @@ describe('daemon session effort', () => {
     });
     expect(session.getSessionReasoningSelection()).toBeUndefined();
     expect(live.reasoning).toEqual({ effort: 'high' });
-    expect(mockChatRecordingService.recordSessionModel).not.toHaveBeenCalled();
+    expect(mockChatRecordingService.recordSessionModel).toHaveBeenCalledTimes(
+      1,
+    );
+  });
+
+  it('attaches model change recording for serve sessions without an initial effort', async () => {
+    vi.stubEnv('QWEN_CODE_SERVE', '1');
+    const model = 'deepseek-v4-pro';
+    setTestModel(model);
+    const live = { model, authType: AuthType.USE_OPENAI };
+    Object.assign(mockConfig, { getContentGeneratorConfig: () => live });
+    mockSettings.merged.model = {};
+    vi.mocked(handleSlashCommand).mockImplementationOnce(
+      async (_query, _abort, _config, _settings, hooks) => {
+        expect(hooks?.recordModelChange).toBeDefined();
+        await session.setSessionReasoningSelection('max');
+        await hooks?.recordModelChange?.();
+        return { type: 'message', messageType: 'info', content: 'Changed.' };
+      },
+    );
+    await session.prompt({
+      sessionId: 'test-session-id',
+      prompt: [{ type: 'text', text: `/model ${model}` }],
+    });
+    expect(mockChatRecordingService.recordSessionModel).toHaveBeenCalledTimes(
+      2,
+    );
+    expect(
+      mockChatRecordingService.recordSessionModel.mock.calls[1]?.[0],
+    ).toMatchObject({ reasoningEffort: 'max' });
+  });
+
+  it('keeps thinking disabled for a generic model when restoring a recorded tier', async () => {
+    vi.stubEnv('QWEN_CODE_SERVE', '1');
+    const model = 'generic-openai-model';
+    setTestModel(model);
+    const live = {
+      model,
+      authType: AuthType.USE_OPENAI,
+      reasoning: false as const,
+    };
+    Object.assign(mockConfig, {
+      getContentGeneratorConfig: () => live,
+      getModelsConfig: vi.fn(() => ({
+        getGenerationConfig: () => live,
+      })),
+      getResolvedModelConfig: vi.fn(() => undefined),
+    });
+    mockSettings.merged.model = {};
+    session.restoreSessionReasoningSelection('high');
+    expect(session.getSessionReasoningSelection()).toBeUndefined();
+    expect(live.reasoning).toBe(false);
+  });
+
+  it('restores the model request fields removed by a session effort on /clear', async () => {
+    vi.stubEnv('QWEN_CODE_SERVE', '1');
+    const model = 'qwen3.8-max';
+    setTestModel(model);
+    const live = {
+      model,
+      authType: AuthType.USE_OPENAI,
+      reasoning: { effort: 'medium' as const },
+      extra_body: { seed: 9 },
+    };
+    const baseline = {
+      model,
+      authType: AuthType.USE_OPENAI,
+      extra_body: { enable_thinking: false, seed: 9 },
+    };
+    Object.assign(mockConfig, {
+      getContentGeneratorConfig: () => live,
+      getModelsConfig: vi.fn(() => ({
+        getGenerationConfig: () => baseline,
+      })),
+      getResolvedModelConfig: vi.fn(() => ({
+        generationConfig: { reasoning: undefined },
+      })),
+    });
+    mockSettings.merged.model = {};
+    await session.setSessionReasoningSelection('medium');
+    vi.mocked(handleSlashCommand).mockImplementationOnce(
+      async (_query, _abort, _config, _settings, hooks) => {
+        vi.mocked(mockConfig.getSessionId).mockReturnValue('new-session-id');
+        hooks?.startNewSession?.('new-session-id');
+        return { type: 'message', messageType: 'info', content: 'Cleared.' };
+      },
+    );
+    await session.prompt({
+      sessionId: 'test-session-id',
+      prompt: [{ type: 'text', text: '/clear' }],
+    });
+    expect(live.extra_body).toEqual({ enable_thinking: false, seed: 9 });
+    expect(live.reasoning).toBeUndefined();
   });
 
   it('reapplies the latest workspace model preferences on /clear', async () => {
