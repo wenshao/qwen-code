@@ -88,6 +88,13 @@ function findButtonByText(
   );
 }
 
+function findButtonByHook(
+  root: ParentNode,
+  testId: string,
+): HTMLButtonElement | undefined {
+  return root.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`);
+}
+
 describe('RemoteComputeNodesCard & Pairing/Workspace flows', () => {
   let container: HTMLDivElement;
   let portalRoot: HTMLDivElement;
@@ -270,20 +277,20 @@ describe('RemoteComputeNodesCard & Pairing/Workspace flows', () => {
       '[data-testid="compute-node-row-node-alpha"]',
     )!;
     await act(async () => {
-      findButtonByText(alphaRow, 'Probe')!.click();
+      findButtonByHook(alphaRow, 'worker-node-probe')!.click();
     });
     expect(alphaCap?.textContent).toContain('24c');
     expect(alphaCap?.textContent).toContain('3/16 sessions');
 
     // Drain -> Draining -> Enable -> Online
     await act(async () => {
-      findButtonByText(alphaRow, 'Drain')!.click();
+      findButtonByHook(alphaRow, 'worker-toggle-drain')!.click();
     });
     expect(alphaRow.textContent).toContain('Draining');
     expect(findButtonByText(alphaRow, 'Enable')).toBeDefined();
 
     await act(async () => {
-      findButtonByText(alphaRow, 'Enable')!.click();
+      findButtonByHook(alphaRow, 'worker-toggle-drain')!.click();
     });
     expect(alphaRow.textContent).toContain('Online');
 
@@ -352,7 +359,7 @@ describe('RemoteComputeNodesCard & Pairing/Workspace flows', () => {
       '[data-testid="compute-node-row-node-alpha"]',
     )!;
     await act(async () => {
-      findButtonByText(row, 'Probe')!.click();
+      findButtonByHook(row, 'worker-node-probe')!.click();
     });
     expect(
       container.querySelector('[data-testid="compute-nodes-notice"]')
@@ -360,7 +367,7 @@ describe('RemoteComputeNodesCard & Pairing/Workspace flows', () => {
     ).toContain('Probe is not enabled');
 
     await act(async () => {
-      findButtonByText(row, 'Drain')!.click();
+      findButtonByHook(row, 'worker-toggle-drain')!.click();
     });
     expect(
       container.querySelector('[data-testid="compute-nodes-notice"]')
@@ -827,7 +834,7 @@ describe('RemoteComputeNodesCard & Pairing/Workspace flows', () => {
       '[data-testid="worker-workspace-bind-dialog"]',
     )!;
     await act(async () => {
-      findButtonByText(dialog, 'Probe directory')!.click();
+      findButtonByHook(dialog, 'worker-directory-probe')!.click();
     });
     await vi.waitFor(() => {
       expect(findButtonByText(dialog, 'Create workspace')!.disabled).toBe(
@@ -1120,7 +1127,7 @@ describe('RemoteComputeNodesCard & Pairing/Workspace flows', () => {
       setInputValue(pathInput, '/etc/secret');
     });
     await act(async () => {
-      findButtonByText(dialog, 'Probe directory')!.click();
+      findButtonByHook(dialog, 'worker-directory-probe')!.click();
     });
     expect(
       dialog.querySelector('[data-testid="directory-probe-result"]')
@@ -1132,7 +1139,7 @@ describe('RemoteComputeNodesCard & Pairing/Workspace flows', () => {
       setInputValue(pathInput, '/srv/repos/app');
     });
     await act(async () => {
-      findButtonByText(dialog, 'Probe directory')!.click();
+      findButtonByHook(dialog, 'worker-directory-probe')!.click();
     });
     expect(
       dialog.querySelector('[data-testid="directory-probe-result"]')
@@ -1224,7 +1231,7 @@ describe('RemoteComputeNodesCard & Pairing/Workspace flows', () => {
       setInputValue(pathInput, '/srv/repos/A');
     });
     await act(async () => {
-      findButtonByText(dialog, 'Probe directory')!.click();
+      findButtonByHook(dialog, 'worker-directory-probe')!.click();
     });
     expect(findButtonByText(dialog, 'Probing…')).toBeDefined();
 
@@ -1531,7 +1538,7 @@ describe('RemoteComputeNodesCard & Pairing/Workspace flows', () => {
         );
       });
       await act(async () => {
-        findButtonByText(dialog, 'Probe directory')!.click();
+        findButtonByHook(dialog, 'worker-directory-probe')!.click();
       });
       await vi.waitFor(() => {
         expect(findButtonByText(dialog, 'Create workspace')!.disabled).toBe(

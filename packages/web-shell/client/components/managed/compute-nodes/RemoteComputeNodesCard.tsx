@@ -589,6 +589,7 @@ const RemoteComputeNodesCardBody = React.forwardRef<
                           size="sm"
                           variant="outline"
                           disabled={isBusy}
+                          data-testid="worker-node-probe"
                           onClick={() => void handleProbe(node.nodeId)}
                         >
                           {isBusy && busyAction?.kind === 'probe'

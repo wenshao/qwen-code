@@ -7,12 +7,14 @@
 import type { ReactNode } from 'react';
 import { useI18n } from '../../i18n';
 import { Badge } from '../ui/badge';
-import { usePersonalWorkerCatalog } from './compute-nodes/PersonalWorkerCatalogProvider';
+import {
+  hasWorkerWorkspaceContext,
+  usePersonalWorkerCatalog,
+} from './compute-nodes/PersonalWorkerCatalogProvider';
 import { PersonalWorkerWorkspaceBadge } from './compute-nodes/PersonalWorkerWorkspaceBadge';
 import {
   formatPersonalWorkerBadgeText,
   formatPersonalWorkerRemotePath,
-  isPersonalWorkerWorkspaceId,
 } from './compute-nodes/personal-worker-workspace-meta';
 import { useWorkerWorkspaceMessages } from './compute-nodes/worker-workspace-messages';
 import type { ManagedAgentSessionSummary } from './managed-agent-provider';
@@ -73,12 +75,10 @@ export function useManagedSessionHeaderWorkspaceDisplay({
         <span className="truncate">{phaseLabel}</span>
       </Badge>
     );
-    const hasWorkerContext =
-      catalog.hasPersonalWorkerContext ||
-      Boolean(wsMeta) ||
-      [...workspaceLabelMap.keys()].some((id) =>
-        isPersonalWorkerWorkspaceId(id),
-      );
+    const hasWorkerContext = hasWorkerWorkspaceContext(
+      catalog,
+      [...workspaceLabelMap.keys()].map((workspaceId) => ({ workspaceId })),
+    );
     if (ws && (wsMeta || hasWorkerContext)) {
       location = (
         <span className="flex min-w-0 max-w-full items-center gap-1.5">
@@ -123,10 +123,10 @@ export function ManagedStandaloneWorkspaceBinding({
   const ws = summary.workspace;
   if (!ws) return null;
   const wsMeta = catalog.getWorkspaceMeta(ws.workspaceId);
-  const hasWorkerContext =
-    catalog.hasPersonalWorkerContext ||
-    Boolean(wsMeta) ||
-    [...workspaceLabelMap.keys()].some((id) => isPersonalWorkerWorkspaceId(id));
+  const hasWorkerContext = hasWorkerWorkspaceContext(
+    catalog,
+    [...workspaceLabelMap.keys()].map((workspaceId) => ({ workspaceId })),
+  );
   const remotePath = wsMeta
     ? formatPersonalWorkerRemotePath(wsMeta.canonicalRoot, ws.cwdRelative)
     : undefined;
