@@ -1089,7 +1089,7 @@ describe('build artifact — transcript entry (#11031)', () => {
     const transcript = readTranscriptBundle();
     expect(transcript).not.toMatch(/["'`]tokenUsage\./);
     expect(transcript).toContain('stats.unavailable');
-    expect(transcript).toContain('Stats are unavailable for this session.');
+    expect(transcript).toContain('Usage is unavailable for this session.');
     const interactive = readPackageJavascript();
     expect(interactive).toContain('tokenUsage.inputWithCacheRate');
     expect(interactive).toContain('Failed to load usage.');
