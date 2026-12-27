@@ -1336,7 +1336,7 @@ export function ChannelsManagerPage({
                 size="sm"
                 variant="outline"
                 onClick={() => {
-                  void reload().then(
+                  void reloadWithErrorClear().then(
                     () => {
                       setDeleteTarget(undefined);
                       setDeleteError(undefined);

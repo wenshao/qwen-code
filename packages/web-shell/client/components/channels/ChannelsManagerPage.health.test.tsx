@@ -1067,6 +1067,70 @@ it('clears card action errors after a successful Retry reload', async () => {
   expect(host.textContent).not.toContain('retry conflict');
 });
 
+it('clears stale card action errors after delete-dialog Reload latest', async () => {
+  const setStartup = vi.fn().mockRejectedValue(new Error('stale action error'));
+  const remove = vi.fn().mockRejectedValue(new Error('delete conflict'));
+  const reload = vi.fn().mockResolvedValue({
+    catalog: [],
+    snapshot: { revision: '2', instances },
+  });
+  channels.mockReturnValue({
+    channels: instances,
+    catalog: [],
+    snapshot: { revision: '1' },
+    setStartup,
+    remove,
+    reload,
+  });
+  render('/a');
+  const openMore = async () => {
+    const more = host.querySelector(
+      '[aria-label="More actions for connected"]',
+    );
+    await act(async () => {
+      more?.dispatchEvent(
+        new MouseEvent('pointerdown', { bubbles: true, button: 0 }),
+      );
+    });
+  };
+  await openMore();
+  await act(async () => {
+    document.querySelector<HTMLElement>('[role="menuitemcheckbox"]')?.click();
+  });
+  expect(host.textContent).toContain('stale action error');
+  await openMore();
+  const deleteItem = document.querySelector<HTMLElement>(
+    '[role="menuitem"][aria-label="Delete connected"]',
+  );
+  expect(deleteItem).not.toBeNull();
+  await act(async () => {
+    deleteItem!.click();
+  });
+  const confirmDelete = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button'),
+  ).find((button) => button.textContent === 'Delete');
+  expect(confirmDelete).toBeDefined();
+  await act(async () => {
+    confirmDelete!.click();
+  });
+  expect(remove).toHaveBeenCalledWith('connected', {
+    expectedRevision: '1',
+  });
+  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(
+    'delete conflict',
+  );
+  const reloadLatest = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button'),
+  ).find((button) => button.textContent === 'Reload latest');
+  expect(reloadLatest).toBeDefined();
+  await act(async () => {
+    reloadLatest!.click();
+  });
+  expect(reload).toHaveBeenCalledTimes(1);
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(host.textContent).not.toContain('stale action error');
+});
+
 it('skips journal reads for untrusted or empty workspaces', () => {
   render('/untrusted');
   expect(events).toHaveBeenLastCalledWith(
