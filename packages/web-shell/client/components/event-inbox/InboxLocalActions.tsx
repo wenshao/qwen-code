@@ -31,7 +31,13 @@ function sameAckMap(
   for (const key of leftKeys) {
     const a = left[key];
     const b = right[key];
-    if (!b || a.fingerprint !== b.fingerprint || a.ackedAt !== b.ackedAt) {
+    if (
+      !b ||
+      a.fingerprint !== b.fingerprint ||
+      a.ackedAt !== b.ackedAt ||
+      a.correlationKey !== b.correlationKey ||
+      a.handledKeys?.join('\0') !== b.handledKeys?.join('\0')
+    ) {
       return false;
     }
   }
@@ -117,10 +123,22 @@ export function useInboxLocalActions() {
         Date.now(),
       );
       if (nextState === state) return {};
+      const enrichedPatch = { ...ackPatch };
+      for (const item of items) {
+        if (item.kind !== 'pr_attention' || !item.prAttention?.reliable)
+          continue;
+        const ack = enrichedPatch[item.id];
+        if (!ack) continue;
+        enrichedPatch[item.id] = {
+          ...ack,
+          correlationKey: item.prAttention.correlationKey,
+          handledKeys: [...item.prAttention.currentKeys],
+        };
+      }
       current.current.engineState = nextState;
       setEngineState(nextState);
-      save(pruneInboxAckMap({ ...map, ...ackPatch }));
-      return ackPatch;
+      save(pruneInboxAckMap({ ...map, ...enrichedPatch }));
+      return enrichedPatch;
     },
     [save, syncFromStore],
   );
