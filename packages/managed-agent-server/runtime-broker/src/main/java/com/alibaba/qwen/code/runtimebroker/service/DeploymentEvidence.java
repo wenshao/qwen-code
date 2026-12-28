@@ -6,6 +6,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Supplier;
 
 /** Local evidence for one host-verified deployment, never a decision about a session. */
 public final class DeploymentEvidence {
@@ -39,6 +40,16 @@ public final class DeploymentEvidence {
         try {
             current = nextVersion > version ? snapshot : null;
             version = Math.max(version, nextVersion);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    <T> T handoff(Supplier<T> send) {
+        lock.lock();
+        try {
+            requireCurrent();
+            return send.get();
         } finally {
             lock.unlock();
         }

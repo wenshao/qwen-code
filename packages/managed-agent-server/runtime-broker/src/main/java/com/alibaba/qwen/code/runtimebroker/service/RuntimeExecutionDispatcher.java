@@ -22,6 +22,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -363,12 +364,13 @@ final class RuntimeExecutionDispatcher {
         AtomicLong invokeStartNanos = new AtomicLong(-1L);
         AtomicLong invokeDoneNanos = new AtomicLong(-1L);
         AtomicBoolean settledSuccessfully = new AtomicBoolean(false);
+        AtomicBoolean refused = new AtomicBoolean();
         CompletionStage<Map<String, Object>> invocation = channel.thenCompose(id -> {
             runtimeWaitMs.compareAndSet(null,
                     phaseTimings.consumeRuntimeWaitMs(executing.getExecutionCallId()));
             invokeStartNanos.set(System.nanoTime());
             return started ? awaitV3Result(context, executing, clock.instant().plus(v3ResultWindow))
-                    : invoke(context, executing, payload, grant, asyncInitialRpcMs);
+                    : invoke(context, executing, payload, grant, asyncInitialRpcMs, refused);
         });
         return invocation
                 .thenCompose(result -> {
@@ -404,10 +406,16 @@ final class RuntimeExecutionDispatcher {
                                 executing.getExecutionCallId(), result);
                         settledSuccessfully.set(true);
                     } catch (RuntimeException exception) {
+                        if (refused.get()) {
+                            throw exception;
+                        }
                         markUnknown(context, executing);
                     }
                     return null;
                 }).thenCompose(ignored -> {
+                    if (refused.get()) {
+                        return CompletableFuture.completedFuture(null);
+                    }
                     if (!RuntimeProviderKinds.SSH_PROCESS.equals(context.binding().getRequest().getProvisionerKind())
                             && !RuntimeProviderKinds.LOCAL_PROCESS.equals(
                                     context.binding().getRequest().getProvisionerKind())
@@ -451,57 +459,78 @@ final class RuntimeExecutionDispatcher {
 
     private CompletionStage<Map<String, Object>> invoke(SessionContext context,
             ToolExecutionRecord executing, Map<String, Object> payload,
-            RuntimePublicationGrant grant, AtomicReference<Long> asyncInitialRpcMs) {
+            RuntimePublicationGrant grant, AtomicReference<Long> asyncInitialRpcMs, AtomicBoolean refused) {
         boolean externalShell = RuntimeExecutionExternalShell.lane(context, executing);
         long rpcStartNanos = System.nanoTime();
-        return RuntimeToolMeasurements.selected(executing.getReference())
-                ? safeStage(() -> transport.executeV4(
-                        context.lease(), context.session(),
-                        dispatchReference(executing),
-                        payload, grant == null ? null : capture(grant)))
-                        .thenCompose(answer -> {
-                            if ("settled".equals(answer.get("state"))
-                                    && answer.get("result") instanceof Map<?, ?> raw) {
-                                @SuppressWarnings("unchecked")
-                                Map<String, Object> result = (Map<String, Object>) raw;
-                                return CompletableFuture.completedFuture(result);
-                            }
-                            asyncInitialRpcMs.compareAndSet(null,
-                                    RuntimeExecutionPhaseTimings.toMillis(
-                                            System.nanoTime() - rpcStartNanos));
-                            return awaitV3Result(context, executing, clock.instant().plus(v3ResultWindow));
-                        })
-                : grant == null
-                ? safeStage(() -> payload == null
-                        ? transport.execute(context.lease(), context.session(), executing.getReference())
-                        : transport.execute(context.lease(), context.session(),
-                                dispatchReference(executing), payload))
-                : safeStage(() -> transport.executeV3(context.lease(), context.session(),
-                        executing.getReference(), payload, capture(grant)))
-                        .handle((answer, error) -> {
-                            if (nonRetryableToolV3(error)) {
-                                throw new CompletionException(unwrap(error));
-                            }
-                            if (error == null && answer != null
-                                    && "settled".equals(answer.get("state"))
-                                    && answer.get("result") instanceof Map<?, ?> result
-                                    && (externalShell
-                                            || "not_started".equals(result.get("executionStatus")))) {
-                                @SuppressWarnings("unchecked")
-                                Map<String, Object> settled = (Map<String, Object>) result;
-                                return settled;
-                            }
-                            if (error == null) {
-                                asyncInitialRpcMs.compareAndSet(null,
-                                        RuntimeExecutionPhaseTimings.toMillis(
-                                                System.nanoTime() - rpcStartNanos));
-                            }
-                            return null;
-                        })
-                        .thenCompose(notStarted -> notStarted != null
-                                ? CompletableFuture.completedFuture(notStarted)
-                                : awaitV3Result(context, executing,
-                                        clock.instant().plus(v3ResultWindow)));
+        boolean measured = RuntimeToolMeasurements.selected(executing.getReference());
+        var reference = measured || grant == null && payload != null
+                ? dispatchReference(executing) : executing.getReference();
+        var capture = grant == null ? null : capture(grant);
+        Supplier<CompletionStage<Map<String, Object>>> send = measured
+                ? () -> transport.executeV4(context.lease(), context.session(), reference, payload, capture)
+                : grant != null
+                ? () -> transport.executeV3(context.lease(), context.session(), reference, payload, capture)
+                : payload == null
+                ? () -> transport.execute(context.lease(), context.session(), reference)
+                : () -> transport.execute(context.lease(), context.session(), reference, payload);
+        DeploymentEvidence evidence = bindingRegistry.deploymentEvidence();
+        CompletionStage<Map<String, Object>> response;
+        try {
+            // Keep transport failures inside the stage: only the local check proves no handoff.
+            response = evidence == null ? safeStage(send) : evidence.handoff(() -> safeStage(send));
+        } catch (RuntimeBrokerException denied) {
+            refused.set(true);
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("executionStatus", "not_started");
+            result.put("responseParts", List.of());
+            if (RuntimeBrokerSupport.isV3Family(reference)) {
+                result.put("capture", null);
+            }
+            result.put("error", Map.of("type", denied.getCode(), "message", denied.getMessage()));
+            return CompletableFuture.completedFuture(result);
+        }
+        if (measured) {
+            return response.thenCompose(answer -> {
+                if ("settled".equals(answer.get("state"))
+                        && answer.get("result") instanceof Map<?, ?> raw) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> result = (Map<String, Object>) raw;
+                    return CompletableFuture.completedFuture(result);
+                }
+                asyncInitialRpcMs.compareAndSet(null,
+                        RuntimeExecutionPhaseTimings.toMillis(
+                                System.nanoTime() - rpcStartNanos));
+                return awaitV3Result(context, executing, clock.instant().plus(v3ResultWindow));
+            });
+        }
+        if (grant == null) {
+            return response;
+        }
+        return response
+                .handle((answer, error) -> {
+                    if (nonRetryableToolV3(error)) {
+                        throw new CompletionException(unwrap(error));
+                    }
+                    if (error == null && answer != null
+                            && "settled".equals(answer.get("state"))
+                            && answer.get("result") instanceof Map<?, ?> result
+                            && (externalShell
+                                    || "not_started".equals(result.get("executionStatus")))) {
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> settled = (Map<String, Object>) result;
+                        return settled;
+                    }
+                    if (error == null) {
+                        asyncInitialRpcMs.compareAndSet(null,
+                                RuntimeExecutionPhaseTimings.toMillis(
+                                        System.nanoTime() - rpcStartNanos));
+                    }
+                    return null;
+                })
+                .thenCompose(notStarted -> notStarted != null
+                        ? CompletableFuture.completedFuture(notStarted)
+                        : awaitV3Result(context, executing,
+                                clock.instant().plus(v3ResultWindow)));
     }
 
     @SuppressWarnings("unchecked")
