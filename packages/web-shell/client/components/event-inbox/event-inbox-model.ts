@@ -353,17 +353,20 @@ export function buildInboxPrAttention(
   session: PrSession,
   summary: OverviewPrSummary,
   ackMap: Readonly<EventInboxAckMap>,
+  previous?: EventInboxEngineState,
 ) {
   const key = prAttentionInboxKey(session, summary);
   const url = normalizePrUrlKey(summary.prUrl ?? '');
   // Keep existing acknowledgements reachable when bindings change order or disappear.
   if (url) {
     const scoped = `${key.id}\0${url}`;
-    const legacy = ackMap[key.id];
+    const legacy = ackMap[key.id] ?? previous?.rawActiveById[key.id];
     if (
       ackMap[scoped] ||
       (!legacy?.fingerprint.startsWith(`pr:${url}:`) &&
-        (legacy || (session.prs?.length ?? 0) > 1))
+        (previous?.rawActiveById[scoped] ||
+          legacy ||
+          (session.prs?.length ?? 0) > 1))
     )
       key.id = scoped;
   }
@@ -752,7 +755,7 @@ export function reconcileEventInbox(
       prevSnap.prSignalKind !== card.prSummary?.kind;
     if (card.hasPrNeedsAction && card.prSummary) {
       for (const summary of inboxPrSummaries(card, card.prSummary)) {
-        const prAttention = buildInboxPrAttention(card, summary, ackMap);
+        const prAttention = buildInboxPrAttention(card, summary, ackMap, prev);
         const bucket = classifyEventInboxItem(prAttention);
         const inInbox =
           bucket === 'needs_action' || bucket === 'needs_confirmation';
@@ -906,7 +909,26 @@ export function reconcileEventInbox(
       });
     }
   }
+  // A shared acknowledgement can outlive the session that wrote it.
+  const covered = new Set(
+    [...byId.values()].map(({ item }) => item.prAttention?.correlationKey),
+  );
+  for (const item of Object.values(nextRawActiveById)) {
+    const key = item.prAttention?.correlationKey;
+    if (!key || covered.has(key) || !prAttentionHandled(item, ackMap)) continue;
+    const owner = Object.entries(ackMap).find(
+      ([, entry]) => entry.correlationKey === key,
+    );
+    if (!owner) continue;
+    covered.add(key);
+    byId.set(item.id, { item, reason: 'acked', resolvedAt: owner[1].ackedAt });
+  }
   for (const entry of [...newlyResolved, ...prev.resolvedItems]) {
+    if (
+      entry.item.prAttention &&
+      covered.has(entry.item.prAttention.correlationKey)
+    )
+      continue;
     if (
       !byId.has(entry.item.id) &&
       !nextRawActiveById[entry.item.id] &&

@@ -14,6 +14,7 @@ import {
   INBOX_ACKS_CHANGED_EVENT,
   isEventAcked,
   pruneInboxAckMap,
+  prAttentionHandled,
   readInboxAckMap,
   writeInboxAckMap,
   type EventInboxAckMap,
@@ -170,9 +171,40 @@ export function useInboxLocalActions() {
     clear,
     restoreButton: (item: EventInboxItem, onRestored?: (id: string) => void) =>
       engineState.rawActiveById[item.id] === item &&
-      isEventAcked(item, ackMap) && (
+      (isEventAcked(item, ackMap) || prAttentionHandled(item, ackMap)) && (
         <RestoreButton
           onRestore={() => {
+            if (
+              item.prAttention?.reliable &&
+              prAttentionHandled(item, ackMap)
+            ) {
+              const currentMap = syncFromStore();
+              const next = { ...currentMap };
+              for (const [id, entry] of Object.entries(ackMap)) {
+                if (
+                  entry.correlationKey === item.prAttention.correlationKey &&
+                  currentMap[id] === entry &&
+                  entry.handledKeys?.some((key) =>
+                    item.prAttention?.currentKeys.includes(key),
+                  )
+                ) {
+                  const remaining = entry.handledKeys.filter(
+                    (key) => !item.prAttention?.currentKeys.includes(key),
+                  );
+                  if (remaining.length)
+                    next[id] = {
+                      ...entry,
+                      handledKeys: remaining,
+                      fingerprint: '',
+                    };
+                  else delete next[id];
+                }
+              }
+              if (prAttentionHandled(item, next)) return;
+              save(next);
+              onRestored?.(item.id);
+              return;
+            }
             const restored = rollbackAck({ [item.id]: ackMap[item.id] });
             if (restored.length > 0) onRestored?.(item.id);
           }}

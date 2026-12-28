@@ -139,6 +139,21 @@ describe('event-inbox-model', () => {
     expect(alerts.filter((i) => matchesSearchQuery(i, '#2'))).toEqual([
       alerts[1],
     ]);
+    const single = reconcileEventInbox(createInitialEventInboxEngineState(), {
+      cards: [{ ...alerts[0].card!, prs: [prs[0]] }],
+      ackMap: {},
+      now: 1,
+    });
+    const expanded = reconcileEventInbox(single, {
+      cards: [card],
+      ackMap: {},
+      now: 2,
+    });
+    const original = single.activeItems.find((i) => i.kind === 'pr_attention')!;
+    expect(expanded.rawActiveById[original.id].fingerprint).toBe(
+      original.fingerprint,
+    );
+    expect(expanded.resolvedItems).toHaveLength(0);
     const second = applyAckToEngineState(first, [alerts[1]], 2);
     const remaining = reconcileEventInbox(second.nextState, {
       cards: [{ ...alerts[1].card!, prs: [prs[1]] }],
