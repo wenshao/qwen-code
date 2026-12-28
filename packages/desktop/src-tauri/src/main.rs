@@ -357,17 +357,9 @@ fn main() {
             WindowEvent::CloseRequested { api, .. } => {
                 save_window_state(app_handle);
                 let state = app_handle.state::<ApplicationState>();
-                let exit_confirmed = state.exit_confirmed.load(Ordering::SeqCst);
-                let daemon_present =
-                    lock(&state.runtime).is_some() || lock(&state.pending_runtime).is_some();
-                let stop_unconfirmed = state.stop_unconfirmed.load(Ordering::SeqCst);
-                if lifecycle_gate::should_prevent_window_close(
-                    exit_confirmed,
-                    daemon_present,
-                    stop_unconfirmed,
-                ) {
+                if prevent_window_close_for_state(&state) {
                     api.prevent_close();
-                    if !exit_confirmed {
+                    if !state.exit_confirmed.load(Ordering::SeqCst) {
                         lifecycle_gate::request_app_exit(app_handle.clone());
                     }
                 }
@@ -376,24 +368,19 @@ fn main() {
         },
         RunEvent::ExitRequested { api, code, .. } => {
             let state = app_handle.state::<ApplicationState>();
-            if code.is_none()
-                && lifecycle_gate::update_commit_blocks_user_exit(
-                    state.exit_confirmed.load(Ordering::SeqCst),
-                    state.update_in_progress.load(Ordering::SeqCst),
-                )
-            {
-                api.prevent_exit();
-                return;
-            }
-            if code.is_none()
-                && !state.exit_confirmed.load(Ordering::SeqCst)
-                && (lock(&state.runtime).is_some()
-                    || lock(&state.pending_runtime).is_some()
-                    || state.stop_unconfirmed.load(Ordering::SeqCst))
-            {
-                api.prevent_exit();
-                lifecycle_gate::request_app_exit(app_handle.clone());
-                return;
+            if code.is_none() {
+                match exit_request_guard(&state) {
+                    ExitRequestGuard::BlockForUpdate => {
+                        api.prevent_exit();
+                        return;
+                    }
+                    ExitRequestGuard::PromptExit => {
+                        api.prevent_exit();
+                        lifecycle_gate::request_app_exit(app_handle.clone());
+                        return;
+                    }
+                    ExitRequestGuard::Allow => {}
+                }
             }
             tray::shutdown(app_handle);
             save_window_state(app_handle);
@@ -1264,6 +1251,39 @@ where
     *slot = Some(runtime);
 }
 
+fn prevent_window_close_for_state(state: &ApplicationState) -> bool {
+    lifecycle_gate::should_prevent_window_close(
+        state.exit_confirmed.load(Ordering::SeqCst),
+        lock(&state.runtime).is_some() || lock(&state.pending_runtime).is_some(),
+        state.stop_unconfirmed.load(Ordering::SeqCst),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExitRequestGuard {
+    Allow,
+    BlockForUpdate,
+    PromptExit,
+}
+
+fn exit_request_guard(state: &ApplicationState) -> ExitRequestGuard {
+    let exit_confirmed = state.exit_confirmed.load(Ordering::SeqCst);
+    if lifecycle_gate::update_commit_blocks_user_exit(
+        exit_confirmed,
+        state.update_in_progress.load(Ordering::SeqCst),
+    ) {
+        ExitRequestGuard::BlockForUpdate
+    } else if !exit_confirmed
+        && (lock(&state.runtime).is_some()
+            || lock(&state.pending_runtime).is_some()
+            || state.stop_unconfirmed.load(Ordering::SeqCst))
+    {
+        ExitRequestGuard::PromptExit
+    } else {
+        ExitRequestGuard::Allow
+    }
+}
+
 fn apply_runtime_stopped<FN, FE, FR>(
     state: &ApplicationState,
     stopped: RuntimeStopped,
@@ -1998,6 +2018,36 @@ mod tests {
         assert_eq!(
             super::lock(&state.runtime).as_ref().map(DesktopRuntime::id),
             Some(9)
+        );
+    }
+
+    #[test]
+    fn window_close_and_exit_request_guards_consult_latch_and_update_flags() {
+        let state = test_application_state();
+        assert!(!super::prevent_window_close_for_state(&state));
+        assert_eq!(
+            super::exit_request_guard(&state),
+            super::ExitRequestGuard::Allow
+        );
+
+        state.stop_unconfirmed.store(true, Ordering::SeqCst);
+        assert!(super::prevent_window_close_for_state(&state));
+        assert_eq!(
+            super::exit_request_guard(&state),
+            super::ExitRequestGuard::PromptExit
+        );
+
+        state.exit_confirmed.store(true, Ordering::SeqCst);
+        assert!(super::prevent_window_close_for_state(&state));
+        assert_eq!(
+            super::exit_request_guard(&state),
+            super::ExitRequestGuard::Allow
+        );
+
+        state.update_in_progress.store(true, Ordering::SeqCst);
+        assert_eq!(
+            super::exit_request_guard(&state),
+            super::ExitRequestGuard::BlockForUpdate
         );
     }
 

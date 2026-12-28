@@ -720,6 +720,120 @@ pub(crate) fn confirm_daemon_action(
         .blocking_show()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ExitPrompt {
+    None,
+    ActiveWorkThreeWay {
+        message: String,
+        confirms_stop_unconfirmed: bool,
+    },
+    ActiveWorkConfirm {
+        message: String,
+        confirms_stop_unconfirmed: bool,
+    },
+    PreviousStopConfirm {
+        message: String,
+    },
+}
+
+impl ExitPrompt {
+    fn confirms_stop_unconfirmed(&self) -> bool {
+        match self {
+            ExitPrompt::None => false,
+            ExitPrompt::ActiveWorkThreeWay {
+                confirms_stop_unconfirmed,
+                ..
+            }
+            | ExitPrompt::ActiveWorkConfirm {
+                confirms_stop_unconfirmed,
+                ..
+            } => *confirms_stop_unconfirmed,
+            ExitPrompt::PreviousStopConfirm { .. } => true,
+        }
+    }
+
+    fn title(&self) -> Option<&'static str> {
+        match self {
+            ExitPrompt::None => None,
+            ExitPrompt::ActiveWorkThreeWay { .. } | ExitPrompt::ActiveWorkConfirm { .. } => {
+                Some("Active tasks in progress")
+            }
+            ExitPrompt::PreviousStopConfirm { .. } => Some("Previous daemon may still be running"),
+        }
+    }
+
+    fn message(&self) -> Option<&str> {
+        match self {
+            ExitPrompt::None => None,
+            ExitPrompt::ActiveWorkThreeWay { message, .. }
+            | ExitPrompt::ActiveWorkConfirm { message, .. }
+            | ExitPrompt::PreviousStopConfirm { message } => Some(message),
+        }
+    }
+}
+
+fn exit_prompt_for(
+    active_work: Option<&ActiveWorkSummary>,
+    can_hide_to_tray: bool,
+    stop_unconfirmed: bool,
+) -> ExitPrompt {
+    let latch_warning = if stop_unconfirmed {
+        format!("\n\n{PREVIOUS_STOP_WARNING}")
+    } else {
+        String::new()
+    };
+    match active_work.filter(|work| work.needs_warning()) {
+        Some(work) if can_hide_to_tray => ExitPrompt::ActiveWorkThreeWay {
+            message: format!(
+                "{}{}",
+                format_active_work_warning(
+                    "Quitting will stop the local daemon and interrupt active turns. You can keep running in the system tray instead.",
+                    work,
+                ),
+                latch_warning,
+            ),
+            confirms_stop_unconfirmed: stop_unconfirmed,
+        },
+        Some(work) => ExitPrompt::ActiveWorkConfirm {
+            message: format!(
+                "{}{}",
+                format_active_work_warning(
+                    "Quitting will stop the local daemon and interrupt active turns.",
+                    work,
+                ),
+                latch_warning,
+            ),
+            confirms_stop_unconfirmed: stop_unconfirmed,
+        },
+        None if stop_unconfirmed => ExitPrompt::PreviousStopConfirm {
+            message: format!(
+                "{PREVIOUS_STOP_WARNING}\n\nQuit anyway and leave any lingering daemon running?"
+            ),
+        },
+        None => ExitPrompt::None,
+    }
+}
+
+fn exit_decision_from_confirm(prompt: &ExitPrompt, confirmed: bool) -> ExitDecision {
+    match prompt {
+        ExitPrompt::None => ExitDecision::QuitAnyway,
+        _ if confirmed => ExitDecision::QuitAnyway,
+        _ => ExitDecision::Cancel,
+    }
+}
+
+fn exit_after_stop_decision(
+    outcome: crate::runtime::GracefulStopOutcome,
+    stop_unconfirmed: bool,
+    prompt: &ExitPrompt,
+) -> bool {
+    exit_stop_verified(
+        outcome,
+        stop_unconfirmed,
+        prompt.confirms_stop_unconfirmed(),
+    )
+}
+
 pub(crate) fn request_app_exit(app: AppHandle) {
     let state = app.state::<ApplicationState>();
     if state.exit_confirmed.load(Ordering::SeqCst) {
@@ -741,20 +855,14 @@ pub(crate) fn request_app_exit(app: AppHandle) {
             .load(Ordering::SeqCst);
         let active_work = probe_app_active_work(&app);
         let can_hide_to_tray = cfg!(target_os = "macos") || tray::is_available(&app);
-        let decision = match active_work {
-            Some(ref work) if work.needs_warning() && can_hide_to_tray => {
-                let mut message = format_active_work_warning(
-                    "Quitting will stop the local daemon and interrupt active turns. You can keep running in the system tray instead.",
-                    work,
-                );
-                if stop_unconfirmed {
-                    message.push_str("\n\n");
-                    message.push_str(PREVIOUS_STOP_WARNING);
-                }
+        let prompt = exit_prompt_for(active_work.as_ref(), can_hide_to_tray, stop_unconfirmed);
+        let decision = match &prompt {
+            ExitPrompt::None => ExitDecision::QuitAnyway,
+            ExitPrompt::ActiveWorkThreeWay { message, .. } => {
                 let result = app
                     .dialog()
                     .message(message)
-                    .title("Active tasks in progress")
+                    .title(prompt.title().unwrap_or_default())
                     .kind(MessageDialogKind::Warning)
                     .buttons(MessageDialogButtons::YesNoCancelCustom(
                         KEEP_RUNNING_IN_TRAY_LABEL.to_string(),
@@ -764,51 +872,20 @@ pub(crate) fn request_app_exit(app: AppHandle) {
                     .blocking_show_with_result();
                 interpret_exit_dialog_result(&result)
             }
-            Some(ref work) if work.needs_warning() => {
-                let mut message = format_active_work_warning(
-                    "Quitting will stop the local daemon and interrupt active turns.",
-                    work,
-                );
-                if stop_unconfirmed {
-                    message.push_str("\n\n");
-                    message.push_str(PREVIOUS_STOP_WARNING);
-                }
+            ExitPrompt::ActiveWorkConfirm { message, .. }
+            | ExitPrompt::PreviousStopConfirm { message } => {
                 let confirmed = app
                     .dialog()
                     .message(message)
-                    .title("Active tasks in progress")
+                    .title(prompt.title().unwrap_or_default())
                     .kind(MessageDialogKind::Warning)
                     .buttons(MessageDialogButtons::OkCancelCustom(
                         QUIT_ANYWAY_LABEL.to_string(),
                         CANCEL_LABEL.to_string(),
                     ))
                     .blocking_show();
-                if confirmed {
-                    ExitDecision::QuitAnyway
-                } else {
-                    ExitDecision::Cancel
-                }
+                exit_decision_from_confirm(&prompt, confirmed)
             }
-            _ if stop_unconfirmed => {
-                let confirmed = app
-                    .dialog()
-                    .message(format!(
-                        "{PREVIOUS_STOP_WARNING}\n\nQuit anyway and leave any lingering daemon running?"
-                    ))
-                    .title("Previous daemon may still be running")
-                    .kind(MessageDialogKind::Warning)
-                    .buttons(MessageDialogButtons::OkCancelCustom(
-                        QUIT_ANYWAY_LABEL.to_string(),
-                        CANCEL_LABEL.to_string(),
-                    ))
-                    .blocking_show();
-                if confirmed {
-                    ExitDecision::QuitAnyway
-                } else {
-                    ExitDecision::Cancel
-                }
-            }
-            _ => ExitDecision::QuitAnyway,
         };
 
         match decision {
@@ -821,14 +898,13 @@ pub(crate) fn request_app_exit(app: AppHandle) {
                 if !claim_commit(&state.exit_confirmed) {
                     return;
                 }
-                let quit_anyway_confirmed = stop_unconfirmed;
                 let was_unconfirmed = stop_unconfirmed;
                 save_window_state(&app);
                 let outcome = stop_runtime_gracefully(&app, DAEMON_GRACEFUL_STOP_TIMEOUT);
-                if !exit_stop_verified(
+                if !exit_after_stop_decision(
                     outcome,
                     was_unconfirmed || state.stop_unconfirmed.load(Ordering::SeqCst),
-                    quit_anyway_confirmed,
+                    &prompt,
                 ) {
                     state.exit_confirmed.store(false, Ordering::SeqCst);
                     crate::mark_stop_unconfirmed(&app);
@@ -1189,6 +1265,82 @@ mod tests {
         assert!(!super::exit_stop_verified(Unverified, false, false));
         assert!(!super::exit_stop_verified(Unverified, false, true));
         assert!(!super::exit_stop_verified(Unverified, true, true));
+    }
+
+    #[test]
+    fn previous_stop_latch_prompt_requires_explicit_quit_confirmation() {
+        let idle = ActiveWorkSummary::default();
+        let prompt = super::exit_prompt_for(Some(&idle), true, true);
+        let message = prompt.message().expect("latch prompt message");
+        assert!(message.contains(super::PREVIOUS_STOP_WARNING));
+        assert_eq!(
+            super::exit_decision_from_confirm(&prompt, true),
+            ExitDecision::QuitAnyway
+        );
+        assert_eq!(
+            super::exit_decision_from_confirm(&prompt, false),
+            ExitDecision::Cancel
+        );
+        assert!(super::exit_after_stop_decision(
+            crate::runtime::GracefulStopOutcome::NoChild,
+            true,
+            &prompt
+        ));
+        assert!(!super::exit_after_stop_decision(
+            crate::runtime::GracefulStopOutcome::Unverified,
+            true,
+            &prompt
+        ));
+        assert!(!super::exit_after_stop_decision(
+            crate::runtime::GracefulStopOutcome::NoChild,
+            true,
+            &super::ExitPrompt::None
+        ));
+
+        let fresh = super::exit_prompt_for(Some(&idle), true, false);
+        assert_eq!(fresh, super::ExitPrompt::None);
+        assert_eq!(
+            super::exit_decision_from_confirm(&fresh, false),
+            ExitDecision::QuitAnyway
+        );
+        assert!(super::exit_after_stop_decision(
+            crate::runtime::GracefulStopOutcome::NoChild,
+            false,
+            &fresh
+        ));
+
+        let active = ActiveWorkSummary {
+            active_count: 1,
+            active_titles: vec!["Running task".to_string()],
+            probe_incomplete: false,
+        };
+        let active_tray = super::exit_prompt_for(Some(&active), true, true);
+        assert!(matches!(
+            &active_tray,
+            super::ExitPrompt::ActiveWorkThreeWay { message, confirms_stop_unconfirmed: true }
+                if message.contains(super::PREVIOUS_STOP_WARNING)
+                    && message.contains("Running task")
+        ));
+        let active_confirm = super::exit_prompt_for(Some(&active), false, true);
+        assert!(matches!(
+            &active_confirm,
+            super::ExitPrompt::ActiveWorkConfirm { message, confirms_stop_unconfirmed: true }
+                if message.contains(super::PREVIOUS_STOP_WARNING)
+        ));
+        assert_eq!(
+            super::exit_decision_from_confirm(&active_confirm, true),
+            ExitDecision::QuitAnyway
+        );
+        assert_eq!(
+            super::exit_decision_from_confirm(&active_confirm, false),
+            ExitDecision::Cancel
+        );
+        assert!(!super::exit_prompt_for(Some(&active), true, false).confirms_stop_unconfirmed());
+        assert!(!super::exit_after_stop_decision(
+            crate::runtime::GracefulStopOutcome::NoChild,
+            true,
+            &super::exit_prompt_for(Some(&active), true, false)
+        ));
     }
 
     type RecordingMockDaemon = (
