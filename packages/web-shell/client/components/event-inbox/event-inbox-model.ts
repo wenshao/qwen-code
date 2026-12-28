@@ -330,11 +330,43 @@ export interface SessionPrEventInboxAckTarget {
   handledKeys?: readonly string[];
 }
 
+type PrSession = SessionIdentity & Pick<SessionCard, 'prs'>;
+
+export function inboxPrSummaries(
+  session: PrSession,
+  primary?: OverviewPrSummary,
+) {
+  if (primary && (session.prs?.length ?? 0) <= 1) return [primary];
+  const summaries: OverviewPrSummary[] = [];
+  for (const pr of session.prs ?? []) {
+    if (pr.state !== 'open') continue;
+    const { hasPrNeedsAction, prSummary } = deriveSessionPrSummary(
+      session.sessionId,
+      [pr],
+    );
+    if (hasPrNeedsAction && prSummary) summaries.push(prSummary);
+  }
+  return summaries;
+}
+
 export function buildInboxPrAttention(
-  session: SessionIdentity,
+  session: PrSession,
   summary: OverviewPrSummary,
+  ackMap: Readonly<EventInboxAckMap>,
 ) {
   const key = prAttentionInboxKey(session, summary);
+  const url = normalizePrUrlKey(summary.prUrl ?? '');
+  // Keep existing acknowledgements reachable when bindings change order or disappear.
+  if (url) {
+    const scoped = `${key.id}\0${url}`;
+    const legacy = ackMap[key.id];
+    if (
+      ackMap[scoped] ||
+      (!legacy?.fingerprint.startsWith(`pr:${url}:`) &&
+        (legacy || (session.prs?.length ?? 0) > 1))
+    )
+      key.id = scoped;
+  }
   return {
     ...key,
     kind: 'pr_attention' as const,
@@ -376,9 +408,12 @@ export function resolveSessionPrEventInboxAckTarget(
     expectedHeadSha?: string;
   },
 ): SessionPrEventInboxAckTarget | null {
+  const target = options?.prUrl && normalizePrUrlKey(options.prUrl);
   const { hasPrNeedsAction, prSummary } = deriveSessionPrSummary(
     session.sessionId,
-    session.prs,
+    target
+      ? session.prs?.filter((pr) => normalizePrUrlKey(pr.url) === target)
+      : session.prs,
   );
   if (!prSummary) return null;
   if (options?.prUrl) {
@@ -397,7 +432,11 @@ export function resolveSessionPrEventInboxAckTarget(
     workspaceCwd: session.workspaceCwd ?? '',
   };
   const attention = hasPrNeedsAction
-    ? buildInboxPrAttention(identity, prSummary)
+    ? buildInboxPrAttention(
+        { ...identity, prs: session.prs },
+        prSummary,
+        readInboxAckMap(),
+      )
     : undefined;
   const key =
     attention ??
@@ -476,16 +515,31 @@ export function compareEventInboxItems(
   if (left.occurredAt !== right.occurredAt) {
     return right.occurredAt - left.occurredAt;
   }
+  if (
+    left.kind === 'pr_attention' &&
+    right.kind === 'pr_attention' &&
+    left.entityKey === right.entityKey
+  ) {
+    return 0; // Preserve binding order for tied signals, independent of repository names.
+  }
   return left.id.localeCompare(right.id);
 }
 
 export function isEventAcked(
-  item: Pick<EventInboxItem, 'id' | 'ackable' | 'fingerprint'>,
+  item: Pick<EventInboxItem, 'id' | 'ackable' | 'fingerprint' | 'prAttention'>,
   ackMap: Readonly<EventInboxAckMap>,
 ): boolean {
   if (!item.ackable) return false;
   const entry = ackMap[item.id];
-  return entry !== undefined && entry.fingerprint === item.fingerprint;
+  return (
+    entry !== undefined &&
+    (entry.fingerprint === item.fingerprint ||
+      (!!item.prAttention?.reliable &&
+        entry.correlationKey === item.prAttention.correlationKey &&
+        item.prAttention.currentKeys.every((key) =>
+          entry.handledKeys?.includes(key),
+        )))
+  );
 }
 
 export interface ReconcileEventInboxInput {
@@ -697,22 +751,27 @@ export function reconcileEventInbox(
       prevSnap !== undefined &&
       prevSnap.prSignalKind !== card.prSummary?.kind;
     if (card.hasPrNeedsAction && card.prSummary) {
-      const prAttention = buildInboxPrAttention(card, card.prSummary);
-      const bucket = classifyEventInboxItem(prAttention);
-      const inInbox =
-        bucket === 'needs_action' || bucket === 'needs_confirmation';
-      upsertEvent({
-        ...prAttention,
-        severity: bucket === 'needs_action' ? 'p1' : 'p2',
-        inInbox,
-        ackable: inInbox,
-        occurredAt: prSignalChanged ? now : cardTimestamp,
-        isLiveEdge: prSignalChanged,
-        occurrences: 1,
-        previousPrSignal: prSignalChanged ? prevSnap?.prSignalKind : undefined,
-        card,
-        parentLabel,
-      });
+      for (const summary of inboxPrSummaries(card, card.prSummary)) {
+        const prAttention = buildInboxPrAttention(card, summary, ackMap);
+        const bucket = classifyEventInboxItem(prAttention);
+        const inInbox =
+          bucket === 'needs_action' || bucket === 'needs_confirmation';
+        upsertEvent({
+          ...prAttention,
+          severity: bucket === 'needs_action' ? 'p1' : 'p2',
+          inInbox,
+          ackable: inInbox,
+          occurredAt: prSignalChanged ? now : cardTimestamp,
+          isLiveEdge: prSignalChanged,
+          occurrences: 1,
+          previousPrSignal: prSignalChanged
+            ? prevSnap?.prSignalKind
+            : undefined,
+          card:
+            summary === card.prSummary ? card : { ...card, prSummary: summary },
+          parentLabel,
+        });
+      }
     } else if (card.hasPrMergedPendingCleanup && card.prSummary) {
       upsertEvent({
         id: makeEventInboxId(entityKey, 'pr_merged_cleanup'),
@@ -998,6 +1057,12 @@ export function matchesSearchQuery(
       );
     }
     for (const pr of item.card.prs ?? []) {
+      if (
+        item.kind === 'pr_attention' &&
+        item.card.prSummary?.prUrl &&
+        pr.url !== item.card.prSummary.prUrl
+      )
+        continue;
       haystacks.push(`#${pr.number}`, pr.url, pr.headRefName ?? '');
     }
   }

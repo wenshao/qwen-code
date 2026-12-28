@@ -11,6 +11,7 @@ import {
   applyAckToEngineState,
   createInitialEventInboxEngineState,
   makeEventInboxId,
+  matchesSearchQuery,
   readInboxAckMap,
   reconcileEventInbox,
   selectTabItems,
@@ -105,6 +106,70 @@ describe('event-inbox-model', () => {
     expect(selectTabItems(after, 'inbox')).toMatchObject([{ severity: 'p1' }]);
   });
 
+  it('keeps a sibling failure visible when the first binding is already handled', () => {
+    const prs = [1, 2].map((number) => ({
+      number,
+      url: `https://github.com/org/repo/pull/${number}`,
+      state: 'open' as const,
+      activity: {
+        observedAt: '2026-12-25T10:00:00Z',
+        checks: 'failing' as const,
+      },
+    }));
+    const card = makeCard({
+      prs,
+      hasPrNeedsAction: true,
+      prSummary: {
+        prNumber: 1,
+        prUrl: prs[0].url,
+        kind: 'failingCi',
+        needsAction: true,
+        mergedPendingCleanup: false,
+      },
+    });
+    const first = reconcileEventInbox(createInitialEventInboxEngineState(), {
+      cards: [card],
+      ackMap: {},
+      now: 1,
+    });
+    const alerts = selectTabItems(first, 'inbox').filter(
+      (i) => i.kind === 'pr_attention',
+    );
+    expect(alerts.map((i) => i.card?.prSummary?.prNumber)).toEqual([1, 2]);
+    expect(alerts.filter((i) => matchesSearchQuery(i, '#2'))).toEqual([
+      alerts[1],
+    ]);
+    const second = applyAckToEngineState(first, [alerts[1]], 2);
+    const remaining = reconcileEventInbox(second.nextState, {
+      cards: [{ ...alerts[1].card!, prs: [prs[1]] }],
+      ackMap: second.ackPatch,
+      now: 3,
+    });
+    expect(
+      remaining.resolvedItems.find((entry) => entry.item.id === alerts[1].id)
+        ?.reason,
+    ).toBe('acked');
+    expect(remaining.activeItems.some((i) => i.kind === 'pr_attention')).toBe(
+      false,
+    );
+    const { ackPatch, nextState } = applyAckToEngineState(
+      first,
+      [alerts[0]],
+      2,
+    );
+    const next = reconcileEventInbox(nextState, {
+      cards: [card],
+      ackMap: ackPatch,
+      now: 3,
+    });
+    expect(
+      next.activeItems
+        .filter((i) => i.kind === 'pr_attention')
+        .map((i) => i.card?.prSummary?.prNumber),
+    ).toEqual([2]);
+    expect(next.resolvedItems[0].item.card?.prSummary?.prNumber).toBe(1);
+  });
+
   it('suppresses only handled PR reason keys across sessions and wakes on replacements', () => {
     const pr = {
       kind: 'failingCi' as const,
@@ -140,6 +205,17 @@ describe('event-inbox-model', () => {
     expect(
       quiet.activeItems.filter((entry) => entry.kind === 'pr_attention'),
     ).toHaveLength(0);
+    const reduced = reconcileEventInbox(quiet, {
+      cards: cards.map((card) => ({
+        ...card,
+        prSummary: { ...pr, attentionKeys: ['review:r-1'] },
+      })),
+      ackMap: ack,
+      now: 4,
+    });
+    expect(reduced.resolvedItems).toMatchObject([
+      { reason: 'acked', resolvedAt: 2 },
+    ]);
     const newProblem = reconcileEventInbox(quiet, {
       cards: cards.map((card) => ({
         ...card,

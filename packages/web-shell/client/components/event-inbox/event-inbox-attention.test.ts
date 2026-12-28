@@ -537,6 +537,31 @@ describe('case wake context and sidebar badge parity', () => {
     }
   });
 
+  it('counts the second binding even when the first has a handled baseline', () => {
+    const row = prSession('action');
+    const first = row.prs![0];
+    const second = {
+      ...first,
+      number: 78,
+      url: 'https://github.com/org/repo/pull/78',
+    };
+    const sessions = [{ ...row, prs: [first, second] }];
+    expect(deriveEventInboxAttentionCount({ sessions, ackMap: {} })).toBe(2);
+    expect(
+      deriveEventInboxAttentionCount({
+        sessions,
+        ackMap: {
+          other: {
+            fingerprint: 'prior',
+            ackedAt: 1,
+            correlationKey: '["/repo/alpha","pr","github.com/org/repo#77"]',
+            handledKeys: ['ci:run-1'],
+          },
+        },
+      }),
+    ).toBe(1);
+  });
+
   it('prioritizes an unresolved thread on another PR over a waiting review', () => {
     const row = prSession('waiting');
     const [first] = row.prs!;

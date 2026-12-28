@@ -11,10 +11,7 @@ import type {
   DaemonStatusReportIssue,
 } from '@qwen-code/sdk/daemon';
 import { getSessionCatalogStore } from '../../session-catalog/session-catalog-store.js';
-import {
-  deriveSessionPrSummary,
-  getSessionIdentity,
-} from '../overview/overview-model.js';
+import { getSessionIdentity } from '../overview/overview-model.js';
 import {
   prKeyToPrUrl,
   type IndexedAutofixPrWatch,
@@ -24,6 +21,7 @@ import {
   ACK_STORAGE_KEY,
   INBOX_ACKS_CHANGED_EVENT,
   buildInboxPrAttention,
+  inboxPrSummaries,
   buildPrAttentionCorrelationKey,
   prAttentionHandled,
   daemonIssueInboxKey,
@@ -167,12 +165,8 @@ export function deriveEventInboxAttention({
       (!workspaces ||
         workspaces.some((ws) => ws.trusted && ws.cwd === session.workspaceCwd))
     ) {
-      const { hasPrNeedsAction, prSummary } = deriveSessionPrSummary(
-        session.sessionId,
-        session.prs,
-      );
-      if (hasPrNeedsAction && prSummary) {
-        const item = buildInboxPrAttention(session, prSummary);
+      for (const prSummary of inboxPrSummaries(session)) {
+        const item = buildInboxPrAttention(session, prSummary, ackMap);
         if (
           classifyEventInboxItem(item) === 'needs_action' &&
           !isEventAcked({ ...item, ackable: true }, ackMap) &&
