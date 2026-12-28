@@ -16,6 +16,7 @@ export function derivePrAttention(
   intervalMs: number,
   review?: GitHubPullRequestCommentActivity['attentionReview'],
   ciKey?: string,
+  commentsSkipped = false,
 ): PrAttention | undefined {
   const { headSha, observedAt, detailObservedAt, commentsObservedAt } = current;
   if (!headSha || !observedAt || !detailObservedAt || current.state !== 'open')
@@ -59,12 +60,36 @@ export function derivePrAttention(
   }
   function incomplete(kind: Reason['kind']) {
     const last = old(kind);
-    if (last?.state === 'action') reasons.push(last);
+    if (
+      kind === 'review' &&
+      (last?.state === 'waiting' || last?.evidence === 'recheck_requested')
+    ) {
+      record(
+        kind,
+        'unknown',
+        prior?.headSha === headSha ? 'recheck_requested' : 'incomplete',
+      );
+    } else if (last?.state === 'action') reasons.push(last);
     else record(kind, 'unknown', 'incomplete');
   }
 
   const lastReview = old('review');
-  if (current.reviewDecision === 'changes_requested' || sample?.requestKey) {
+  // A matched remarks fingerprint revalidates the last sample without a query.
+  const reuseComments =
+    commentsSkipped &&
+    !review &&
+    prior?.complete &&
+    prior.headSha === headSha &&
+    !!commentsObservedAt &&
+    previous?.commentsObservedAt === commentsObservedAt &&
+    previous?.reviewDecision === current.reviewDecision &&
+    previous?.unresolvedReviewThreads === current.unresolvedReviewThreads &&
+    !current.unresolvedReviewThreadsTruncated;
+  if (reuseComments && lastReview) reasons.push(lastReview);
+  else if (
+    current.reviewDecision === 'changes_requested' ||
+    sample?.requestKey
+  ) {
     const sameRequest = lastReview && lastReview.key === sample?.requestKey;
     // Only a request observed after this head was already known can cover it.
     const confirmed =
@@ -73,16 +98,10 @@ export function derivePrAttention(
       sample?.rerequestedAt &&
       sample.rerequestedAt <= Date.parse(observedAt) &&
       (lastReview.state === 'waiting' ||
+        lastReview.evidence === 'recheck_requested' ||
         sample.rerequestedAt > Date.parse(prior!.observedAt));
     if (!sample?.requestKey && lastReview) {
-      if (
-        !review &&
-        fresh &&
-        previous?.headSha === headSha &&
-        lastReview.state === 'waiting'
-      )
-        reasons.push(lastReview);
-      else incomplete('review');
+      incomplete('review');
     } else if (
       sample?.targetsCurrentHead === false &&
       completeThreads &&
@@ -109,14 +128,18 @@ export function derivePrAttention(
       record(
         'review',
         'action',
-        'changes_requested',
+        confirmed && sample?.targetsCurrentHead === false
+          ? 'recheck_requested'
+          : 'changes_requested',
         sample?.requestKey ?? 'review',
       );
   } else if (sample?.noRequests) record('review', 'cleared', 'review_resolved');
   else if (lastReview || previous?.reviewDecision === 'changes_requested')
     incomplete('review');
 
-  if (current.unresolvedReviewThreads)
+  const lastThread = old('thread');
+  if (reuseComments && lastThread) reasons.push(lastThread);
+  else if (current.unresolvedReviewThreads)
     record(
       'thread',
       'action',
@@ -133,9 +156,20 @@ export function derivePrAttention(
   else if (old('thread') || previous?.unresolvedReviewThreads)
     incomplete('thread');
 
-  if (current.checks === 'failing')
-    record('ci', 'action', 'checks_failed', ciKey ?? 'ci');
-  else if (old('ci') || previous?.checks === 'failing') {
+  if (current.checks === 'failing') {
+    const sameFailure =
+      previous?.headSha === headSha &&
+      previous.checks === 'failing' &&
+      previous.failingChecksTotal === current.failingChecksTotal &&
+      JSON.stringify(previous.failingChecks) ===
+        JSON.stringify(current.failingChecks);
+    record(
+      'ci',
+      'action',
+      'checks_failed',
+      ciKey ?? (sameFailure ? old('ci')?.key : undefined) ?? 'ci',
+    );
+  } else if (old('ci') || previous?.checks === 'failing') {
     if (current.checks === 'passing') record('ci', 'cleared', 'checks_passed');
     else if (current.checks === 'pending' && old('ci')?.state !== 'cleared')
       record('ci', 'waiting', 'checks_pending');
@@ -165,8 +199,8 @@ export function derivePrAttention(
     ).toISOString(),
     complete:
       detailExpiry > Date.parse(observedAt) &&
-      completeThreads &&
-      !!(sample?.requestKey || sample?.noRequests) &&
+      (reuseComments ||
+        (completeThreads && !!(sample?.requestKey || sample?.noRequests))) &&
       current.mergeableObserved !== 'unknown' &&
       !!current.mergeableObserved &&
       !!current.mergeStateStatus &&
