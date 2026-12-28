@@ -761,15 +761,6 @@ impl ExitPrompt {
             ExitPrompt::PreviousStopConfirm { .. } => Some("Previous daemon may still be running"),
         }
     }
-
-    fn message(&self) -> Option<&str> {
-        match self {
-            ExitPrompt::None => None,
-            ExitPrompt::ActiveWorkThreeWay { message, .. }
-            | ExitPrompt::ActiveWorkConfirm { message, .. }
-            | ExitPrompt::PreviousStopConfirm { message } => Some(message),
-        }
-    }
 }
 
 fn exit_prompt_for(
@@ -1271,7 +1262,9 @@ mod tests {
     fn previous_stop_latch_prompt_requires_explicit_quit_confirmation() {
         let idle = ActiveWorkSummary::default();
         let prompt = super::exit_prompt_for(Some(&idle), true, true);
-        let message = prompt.message().expect("latch prompt message");
+        let super::ExitPrompt::PreviousStopConfirm { message } = &prompt else {
+            panic!("expected previous-stop confirmation prompt");
+        };
         assert!(message.contains(super::PREVIOUS_STOP_WARNING));
         assert_eq!(
             super::exit_decision_from_confirm(&prompt, true),
