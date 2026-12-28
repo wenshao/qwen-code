@@ -1363,10 +1363,14 @@ export function EventInboxPanel({
     () =>
       showingAgent
         ? engineState.activeItems.filter((item) =>
-            manualAttention.eventIds.has(item.id),
+            item.prAttention
+              ? manualAttention.prAlerts?.get(
+                  item.prAttention.correlationKey,
+                ) === item.entityKey
+              : manualAttention.eventIds.has(item.id),
           )
         : [],
-    [engineState.activeItems, manualAttention.eventIds, showingAgent],
+    [engineState.activeItems, manualAttention, showingAgent],
   );
   const prAlerts = useMemo(
     () =>

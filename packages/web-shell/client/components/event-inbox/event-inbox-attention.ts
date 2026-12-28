@@ -119,6 +119,7 @@ export function deriveEventInboxAttention({
   const eventIds = new Set<string>();
   const counted = new Set<string>();
   const prKeys = new Set<string>();
+  const prAlerts = new Map<string, string>();
   const countedPrCases = new Set<string>();
   function recordPr(key: string, cwd: string, url?: string) {
     prKeys.add(key);
@@ -178,6 +179,7 @@ export function deriveEventInboxAttention({
             session.workspaceCwd,
             prSummary.prUrl,
           );
+          prAlerts.set(item.prAttention.correlationKey, item.entityKey);
           eventIds.add(item.id);
         }
       }
@@ -215,6 +217,7 @@ export function deriveEventInboxAttention({
   }
   return {
     eventIds,
+    ...(prAlerts.size ? { prAlerts } : {}),
     prWatchCount,
     count: eventIds.size + prWatchCount,
     ...(countedPrCases.size ? { countedPrCases } : {}),

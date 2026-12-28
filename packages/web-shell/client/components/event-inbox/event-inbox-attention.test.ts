@@ -547,6 +547,12 @@ describe('case wake context and sidebar badge parity', () => {
     };
     const sessions = [{ ...row, prs: [first, second] }];
     expect(deriveEventInboxAttentionCount({ sessions, ackMap: {} })).toBe(2);
+    const original = deriveEventInboxAttention({ sessions: [row], ackMap: {} });
+    const expanded = deriveEventInboxAttention({ sessions, ackMap: {} });
+    expect(original.prAlerts?.size).toBe(1);
+    expect(expanded.prAlerts?.size).toBe(2);
+    for (const [key, owner] of original.prAlerts!)
+      expect(expanded.prAlerts?.get(key)).toBe(owner);
     expect(
       deriveEventInboxAttentionCount({
         sessions,
