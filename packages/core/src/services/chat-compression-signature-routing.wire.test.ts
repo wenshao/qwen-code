@@ -316,6 +316,20 @@ describe('cold compression signature routing (wire-aware)', () => {
     expect(
       slimmedResponses.slimmedHistory[0]!.parts![0]!.thoughtSignature,
     ).toBe(responsesEncryptedPart.thoughtSignature);
+
+    const slimmedResponsesFn = slimCompactionInput(
+      [content('model', fnPart)],
+      undefined,
+      {
+        stripUnsignedThoughts: true,
+        targetAuthType: AuthType.USE_OPENAI_RESPONSES,
+      },
+    );
+    expect(slimmedResponsesFn.stats.unsentThoughtSignaturesDropped).toBe(1);
+    expect(slimmedResponsesFn.slimmedHistory[0]!.parts).toHaveLength(1);
+    const keptResponsesFn = slimmedResponsesFn.slimmedHistory[0]!.parts![0]!;
+    expect(keptResponsesFn.functionCall?.name).toBe('read_file');
+    expect(keptResponsesFn.thoughtSignature).toBeUndefined();
   });
 
   it('matches the Responses converter plaintext-reasoning replay per dialect', () => {
@@ -403,6 +417,10 @@ describe('cold compression signature routing (wire-aware)', () => {
     expect(slimmed.stats.thoughtSignaturesStripped).toBe(0);
     expect(slimmed.stats.unsentThoughtSignaturesDropped).toBe(1);
     expect(slimmed.stats.thoughtsStripped).toBe(0);
+    expect(slimmed.slimmedHistory[0]!.parts).toHaveLength(1);
+    const keptFn = slimmed.slimmedHistory[0]!.parts![0]!;
+    expect(keptFn.functionCall?.name).toBe('read_file');
+    expect(keptFn.thoughtSignature).toBeUndefined();
   });
 
   it('does not count a wire-silent empty-text thought as reduced after its unsent signature is stripped', () => {

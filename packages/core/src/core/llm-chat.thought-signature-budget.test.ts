@@ -346,9 +346,9 @@ describe('LlmChat thoughtSignature wire-aware budgeting', () => {
   it.each([
     {
       name: 'prompt+total without candidates',
-      usageMetadata: { promptTokenCount: 25_000, totalTokenCount: 35_000 },
-      min: 8_000,
-      max: 15_000,
+      usageMetadata: { promptTokenCount: 25_000, totalTokenCount: 50_000 },
+      min: 4_500,
+      max: 5_500,
     },
     {
       name: 'prompt only',
@@ -356,9 +356,16 @@ describe('LlmChat thoughtSignature wire-aware budgeting', () => {
       min: 8_000,
       max: 15_000,
     },
+    {
+      name: 'total only on Anthropic',
+      usageMetadata: { totalTokenCount: 21_000 },
+      min: 8_000,
+      max: 15_000,
+      authType: AuthType.USE_ANTHROPIC,
+    },
   ])(
     'pins prompt-fresh/output-omitted recovery budget for $name',
-    async ({ usageMetadata, min, max }) => {
+    async ({ usageMetadata, min, max, authType = AuthType.USE_OPENAI }) => {
       const capturedMaxOutputs: Array<number | undefined> = [];
       let callCount = 0;
       const generateContentStream = vi.fn(
@@ -394,7 +401,7 @@ describe('LlmChat thoughtSignature wire-aware budgeting', () => {
       );
       const { config } = makeChatConfig({
         model: 'gpt-6.3-astra',
-        authType: AuthType.USE_OPENAI,
+        authType,
         generateContentStream,
       });
       const chat = new LlmChat(config, {}, []);

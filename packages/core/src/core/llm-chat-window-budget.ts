@@ -20,8 +20,8 @@ import {
   isThoughtSignatureSentOnWire,
 } from '../services/compactionInputSlimming.js';
 import {
-  resolveResponsesReasoningReplay,
   resolveResponsesWireDialect,
+  type ResponsesWireDialect,
 } from './openaiResponsesContentGenerator/responses-dialect.js';
 import { AuthType } from '../utils/auth-type.js';
 import type { ContextLengthExceededInfo } from '../utils/contextLengthError.js';
@@ -197,10 +197,15 @@ export function hasReportedPromptUsage(
   chunk: GenerateContentResponse,
 ): boolean {
   const promptTokens = chunk.usageMetadata?.promptTokenCount;
-  return (
+  const hasUsablePrompt =
     typeof promptTokens === 'number' &&
     Number.isFinite(promptTokens) &&
-    promptTokens > 0
+    promptTokens >= 0;
+  const reported = hasUsablePrompt
+    ? promptTokens
+    : chunk.usageMetadata?.totalTokenCount;
+  return (
+    typeof reported === 'number' && Number.isFinite(reported) && reported > 0
   );
 }
 
@@ -216,7 +221,7 @@ function estimateResponseOutputTokens(
   authType?: AuthType,
   baseUrl?: string,
 ): LastAssistantOutputEstimate {
-  const dialect =
+  const dialect: ResponsesWireDialect | undefined =
     authType === AuthType.USE_OPENAI_RESPONSES
       ? resolveResponsesWireDialect(baseUrl)
       : undefined;
@@ -232,9 +237,7 @@ function estimateResponseOutputTokens(
         : undefined;
     const signatureSent =
       signature !== undefined &&
-      (dialect
-        ? resolveResponsesReasoningReplay(part, dialect).mode !== 'none'
-        : isThoughtSignatureSentOnWire(part, authType));
+      isThoughtSignatureSentOnWire(part, authType, baseUrl, dialect);
     let conservativePart = part;
     if (hasSignature) {
       const { thoughtSignature: _signature, ...rest } = part;

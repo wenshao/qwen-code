@@ -26,6 +26,7 @@ import { isResponsesReasoningSignature } from '../utils/thoughtUtils.js';
 import {
   resolveResponsesReasoningReplay,
   resolveResponsesWireDialect,
+  type ResponsesWireDialect,
 } from '../core/openaiResponsesContentGenerator/responses-dialect.js';
 
 export { getFunctionResponseParts };
@@ -255,6 +256,7 @@ export function isThoughtSignatureSentOnWire(
   part: Part,
   authType?: AuthType,
   baseUrl?: string,
+  dialect?: ResponsesWireDialect,
 ): boolean {
   if (
     typeof part.thoughtSignature !== 'string' ||
@@ -275,7 +277,7 @@ export function isThoughtSignatureSentOnWire(
       return (
         resolveResponsesReasoningReplay(
           part,
-          resolveResponsesWireDialect(baseUrl),
+          dialect ?? resolveResponsesWireDialect(baseUrl),
         ).mode !== 'none'
       );
     case AuthType.USE_ANTHROPIC:
