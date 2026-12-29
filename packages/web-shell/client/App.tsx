@@ -666,6 +666,10 @@ import { GoalsDialog } from './components/dialogs/GoalsDialog';
 import { AutofixPrWatchesDialog } from './components/dialogs/AutofixPrWatchesDialog';
 import * as prPanel from './components/pr-panel/use-pr-panel-integration';
 import {
+  PrDependencyContext,
+  dependencyScope,
+} from './components/pr-panel/pr-dependency-context';
+import {
   AutofixPrContext,
   type AutofixPrContextValue,
   type AutofixPrInSessionRequest,
@@ -29137,6 +29141,7 @@ export function App({
               split panes, subagent detail, drawer) — no toggle remains. */}
           <CompactModeContext.Provider value={true}>
           <AutofixPrContext.Provider value={autofixPrContextValue}>
+          <PrDependencyContext.Provider value={!managedMode && mainView === 'chat' && !isDisabled && activeWorkspaceTrusted && activeWorkspaceCwd === connection.workspaceCwd ? dependencyScope(connection, currentSessionSummary, sessionActions.sendPrompt) : null}>
           <prPanel.PrPanelIntegrationProvider value={prPanelIntegration}>
           <WorkspaceRuntimeContext.Provider value={workspace}>
           <SessionSourceNavigation.Provider value={resolveSessionSource}>
@@ -32863,6 +32868,7 @@ export function App({
         </SessionSourceNavigation.Provider>
         </WorkspaceRuntimeContext.Provider>
         </prPanel.PrPanelIntegrationProvider>
+        </PrDependencyContext.Provider>
         </AutofixPrContext.Provider>
         </CompactModeContext.Provider>
         </WebShellPortalRootContext.Provider>
