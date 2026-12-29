@@ -1,0 +1,74 @@
+D23 PR #22936 pr-ui-verify evidence summary
+Head commit: ea1cb035fe68b930cb5be9084f57e2bbe83d59a3
+Base branch: main
+OpenAPI: info.version=1.184.3, bytes=987402 (<1048576, no duplicate keys); additive-only over main 1.184.1
+Managed surface: 336 routes, METHOD template sha256=25e2a41588cebd3662b459a46eeba0eee334503a15bff31ca5355be6f24b8504
+exec jar: qwen-managed-agent-server-0.1.0-alpha-exec.jar sha256=de5c744049948f359920820b8cc4a2cd92c00c25e331effa2d002490d0fbb5d0 (rebuilt offline from exact head via mvn -pl server -am package -DskipTests)
+dist/cli.js sha256: 336c11b631752b82704389734e41dcd71c6a2bbe7de52fb283e983e00ca376ca (npm run build && npm run bundle on exact head; real worker spawned via node dist/cli.js managed-runtime-bootstrap)
+Environment: macOS arm64, JDK 21 (/opt/homebrew/opt/openjdk@21), Spring Boot exec Tomcat on 127.0.0.1 ephemeral loopback port, Signed HMAC auth (X-Qwen-Signature HMAC-SHA256 over method/path/tenant/actor/timestamp/body sha256), H2 file DB + Flyway managed schema, real git worktrees seeded in a separate process (D23Seed with SHUTDOWN before server start).
+Two server arms: prod (no WorkspaceGitCommands bean -> zero dispatch) and stub (test-double WorkspaceGitCommands bean).
+Result: ALL REAL-ENV CHECKS PASSED: 61 (EXIT=0). Both server process groups stopped in finally; post-run ps check showed 0 D23RealServer/D23Seed/managed-runtime-bootstrap processes.
+real-env.log sha256=537150309e2bae5893c498685f47b5affffde8f2c01006bcbd3f27b2b74c4b50
+
+61 passing check labels:
+01. unsigned request refused 401 with no-store
+02. prod no-executor preview -> 409 no-store and id echo
+03. prod no-executor refs -> 409 no-store and id echo
+04. prod no-executor stage -> 409 no-store and id echo
+05. prod no-executor unstage -> 409 no-store and id echo
+06. prod no-executor commit -> 409 no-store and id echo
+07. prod no-executor createBranch -> 409 no-store and id echo
+08. prod no-executor switchBranch -> 409 no-store and id echo
+09. prod no-executor addRemote -> 409 no-store and id echo
+10. prod no-executor setRemote -> 409 no-store and id echo
+11. prod no-executor removeRemote -> 409 no-store and id echo
+12. prod no-executor cloneStart -> 409 no-store and id echo
+13. prod no-executor cloneStatus -> 409 no-store and id echo
+14. prod no-executor cloneCancel -> 409 no-store and id echo
+15. prod no-executor cloneRetry -> 409 no-store and id echo
+16. zero command dispatch on production server
+17. bad input 400: duplicate key
+18. bad input 400: trailing JSON
+19. bad input 400: null body
+20. bad input 400: mixed locator
+21. bad input 400: spoofed actor field
+22. G6 changes sent to mutate route refused 400
+23. 1024-code-point cwdRelative with emoji accepted to admission over real socket
+24. 1025-code-point cwdRelative refused 400 over real socket
+25. 128-code-point clone name (129 UTF-16 units) reaches admission over real socket
+26. 129-code-point clone name refused 400 over real socket
+27. 1024-code-point stage path (1025 UTF-16 units) reaches admission over real socket
+28. 1025-code-point stage path refused 400 over real socket
+29. 1024-code-point unstage path (1025 UTF-16 units) reaches admission over real socket
+30. 1025-code-point unstage path refused 400 over real socket
+31. UTF-16LE BOM body refused 400 over real socket
+32. UTF-8 BOM tolerated and reaches admission
+33. clone unsafe name refused: '.'
+34. clone unsafe name refused: '..'
+35. clone unsafe name refused: '.git'
+36. clone unsafe name refused: '.GIT'
+37. clone unsafe name refused: 'a/b'
+38. clone unsafe name refused: 'a\\b'
+39. clone URL repo .. refused 400 over real socket
+40. non-canonical cwdRelative ./services/api refused 400 over real socket
+41. branch name a..b refused 400 over real socket
+42. clone name trailing space .git  refused 400 over real socket
+43. unvalidated requestId never echoed
+44. exact 2MiB vs +1 byte on real socket: inspect
+45. exact 2MiB vs +1 byte on real socket: mutate
+46. exact 2MiB vs +1 byte on real socket: clone
+47. application/vnd.api+json accepted by mapping
+48. missing Content-Type reaches admission without 415
+49. read capabilities discovers gitRead and gitInspect on real backend
+50. G6 changes over real HTTP + real git worktree + Node worker
+51. G6 patch over real HTTP returns real diff
+52. stale snapshot refused 409 conflict on real change
+53. refresh snapshot recovers G6 patch with new change
+54. client-supplied scopeVersion refused 400
+55. cross-tenant signed request hidden from Session
+56. stranger actor hidden from Session worktree
+57. stub executor receives trusted tenant/actor over real HTTP and returns 200
+58. refs with dotted remote company.com passes real HTTP result check
+59. cloneStart stub 200
+60. jobId mismatch result refused 503 without leaking data
+61. cloneRetry accepts successor jobId
