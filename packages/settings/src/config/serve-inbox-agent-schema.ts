@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { REASONING_EFFORT_TIERS } from '@qwen-code/qwen-code-core/core/reasoning-effort.js';
+import type { ReasoningEffort } from '@qwen-code/qwen-code-core/core/reasoning-effort.js';
 import { z } from 'zod';
 import type { SettingDefinition } from './settingsSchema.js';
 
@@ -69,11 +71,40 @@ export const INBOX_AGENT_SESSION_STRATEGIES = [
   'new_per_case',
 ] as const;
 export const INBOX_AGENT_ARCHIVE_MODES = ['never', 'on_completion'] as const;
+export const INBOX_AGENT_MODEL_POOL_COST_TIERS = ['flash', 'high'] as const;
+
+const inboxAgentReasoningEffortSchema = z.enum([...REASONING_EFFORT_TIERS] as [
+  ReasoningEffort,
+  ...ReasoningEffort[],
+]);
 
 const id = z
   .string()
   .min(1)
   .refine((s) => s.trim().length > 0 && !/\p{Cc}/u.test(s));
+export const inboxAgentModelPoolMemberSchema = z.strictObject({
+  modelServiceId: id,
+  reasoningEffort: inboxAgentReasoningEffortSchema.optional(),
+  enabled: z.boolean(),
+});
+export const inboxAgentModelPoolSchema = z
+  .strictObject({
+    id,
+    name: id,
+    purpose: id,
+    costTier: z.enum(INBOX_AGENT_MODEL_POOL_COST_TIERS),
+    members: z.array(inboxAgentModelPoolMemberSchema).min(1),
+  })
+  .refine((pool) => pool.members.some((member) => member.enabled))
+  .refine(
+    (pool) =>
+      new Set(
+        pool.members.map(
+          (member) =>
+            `${member.modelServiceId}\u0000${member.reasoningEffort ?? ''}`,
+        ),
+      ).size === pool.members.length,
+  );
 export const inboxAgentModeSchema = z.enum(INBOX_AGENT_MODES);
 const mode = inboxAgentModeSchema;
 export const inboxAgentEventKindSchema = z.enum(INBOX_AGENT_EVENT_KINDS);
@@ -123,6 +154,7 @@ export const inboxAgentSettingsSchema = z
     workspaceIds: z.array(id),
     modelServiceId: id.optional(),
     executionModelServiceId: id.optional(),
+    modelPools: z.array(inboxAgentModelPoolSchema).min(1).optional(),
     instructions: z.string(),
     session: z.strictObject({
       strategy: z.enum(INBOX_AGENT_SESSION_STRATEGIES),
@@ -143,7 +175,12 @@ export const inboxAgentSettingsSchema = z
     policies: z.array(policy),
     learning: inboxAgentLearningSchema.optional(),
   })
-  .refine((s) => s.mode === 'off' || s.modelServiceId !== undefined)
+  .refine(
+    (s) =>
+      s.mode === 'off' ||
+      s.modelServiceId !== undefined ||
+      (s.modelPools?.length ?? 0) > 0,
+  )
   .refine(
     (s) => new Set(s.policies.map((p) => p.id)).size === s.policies.length,
   )
@@ -153,7 +190,12 @@ export const inboxAgentSettingsSchema = z
       s.knowledge.every((k) => allowed.has(k.workspaceId)) &&
       s.policies.every((p) => p.workspaceIds.every((w) => allowed.has(w)))
     );
-  });
+  })
+  .refine(
+    (s) =>
+      !s.modelPools ||
+      new Set(s.modelPools.map((pool) => pool.id)).size === s.modelPools.length,
+  );
 
 export type InboxAgentMode = z.infer<typeof inboxAgentModeSchema>;
 export type InboxAgentEventKind = z.infer<typeof inboxAgentEventKindSchema>;
@@ -163,6 +205,12 @@ export type InboxAgentAction = z.infer<typeof inboxAgentActionSchema>;
 export type InboxAgentLearningSettings = z.infer<
   typeof inboxAgentLearningSchema
 >;
+export type InboxAgentModelPoolMember = z.infer<
+  typeof inboxAgentModelPoolMemberSchema
+>;
+export type InboxAgentModelPool = z.infer<typeof inboxAgentModelPoolSchema>;
+export type InboxAgentModelPoolCostTier =
+  (typeof INBOX_AGENT_MODEL_POOL_COST_TIERS)[number];
 export type InboxAgentSettings = z.infer<typeof inboxAgentSettingsSchema>;
 export type InboxAgentPolicy = z.infer<typeof policy>;
 
