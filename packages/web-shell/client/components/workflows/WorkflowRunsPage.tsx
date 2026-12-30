@@ -148,6 +148,9 @@ export function WorkflowRunsPage({
 
   useEffect(() => {
     void reload();
+    return () => {
+      reloadGenerationRef.current += 1;
+    };
   }, [reload]);
 
   useEffect(() => {
