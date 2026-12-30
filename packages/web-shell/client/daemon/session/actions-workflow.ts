@@ -8,7 +8,10 @@ import type {
   DaemonWorkflowActionInput,
 } from '@qwen-code/sdk/daemon';
 import type { AddDaemonSessionNotice, DaemonConnectionState } from './types.js';
-import type { WorkflowStartError } from './workflow-start-error.js';
+import {
+  WorkflowStartUnsupportedError,
+  type WorkflowStartError,
+} from './workflow-start-error.js';
 
 export function savedWorkflowNotice(
   addNotice: AddDaemonSessionNotice,
@@ -39,13 +42,17 @@ export function startSavedWorkflow(
       ? commands.workflowToolFeatures
       : undefined;
   if (args !== undefined && features?.runSavedArgs !== true) {
-    throw new Error('This session does not support saved workflow arguments');
+    throw new WorkflowStartUnsupportedError(
+      'This session does not support saved workflow arguments',
+    );
   }
   if (
     budget !== undefined &&
     (features?.runSavedBudget !== true || features.runSavedArgs !== true)
   ) {
-    throw new Error('This session does not support saved workflow budgets');
+    throw new WorkflowStartUnsupportedError(
+      'This session does not support saved workflow budgets',
+    );
   }
   const input = {
     ...(args !== undefined ? { args } : {}),

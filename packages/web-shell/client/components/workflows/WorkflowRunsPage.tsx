@@ -112,6 +112,9 @@ export function WorkflowRunsPage({
         void actions.refreshCommands().catch(() => {});
         const nextSnapshot = await actions.getWorkflowTasks({
           forceRefresh: fresh,
+          isCurrent: () =>
+            reloadGenerationRef.current === generation &&
+            activeSessionIdRef.current === sessionId,
         });
         if (
           reloadGenerationRef.current !== generation ||
