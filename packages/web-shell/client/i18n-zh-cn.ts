@@ -3081,6 +3081,7 @@ export const ZH: Messages = {
   'sidebar.manageWorkspaces': '管理工作区…',
   'sidebar.collapseAllWorkspaces': '收起所有工作区',
   'sidebar.expandAllWorkspaces': '展开所有工作区',
+  'sidebar.otherWorkspaces': (v) => `其他工作区（${v?.count ?? 0}）`,
   'sidebar.workspaceOrderError': '无法加载或保存工作区顺序，请刷新后重试。',
   'sidebar.workspaceReadOnly': '只读',
   'sidebar.workspaceTrustToOpen': '信任此工作区后才能打开会话。',

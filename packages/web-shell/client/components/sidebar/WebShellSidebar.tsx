@@ -2939,8 +2939,11 @@ export function WebShellSidebar({
       ),
     [projectWorkspaces, projectExpanded, secondaryWorkspaceExpanded],
   );
+  const [expandedOtherScope, setExpandedOtherScope] = useState<string>();
+  const othersExpanded = expandedOtherScope === workspaceOrderScope;
   const toggleAllWorkspaces = () => {
     const expanded = !anyWorkspaceExpanded;
+    setExpandedOtherScope(expanded ? workspaceOrderScope : undefined);
     setWorkspaceExpansionRequest({ scope: workspaceOrderScope, expanded });
     setSecondaryWorkspaceExpanded(
       Object.fromEntries(
@@ -9598,6 +9601,32 @@ export function WebShellSidebar({
       }
     },
   });
+  const quietWorkspaces =
+    renderedProjectWorkspaces.length > 3 &&
+    workspaceFilter === 'all' &&
+    sessionSource === 'default' &&
+    !searchOpen &&
+    !selectionMode &&
+    !workspaceDrag &&
+    !editingSessionIdentity
+      ? priority.selectQuietWorkspaceCwds(
+          renderedProjectWorkspaces,
+          secondaryActiveQueries,
+          secondaryActiveSnapshots,
+          new Set([
+            ...activePriorityWorkspaceCwds,
+            ...pinnedSessions.map(getSessionWorkspaceCwd),
+            ...(actionQueue?.rows.map((row) => row.workspaceCwd) ?? []),
+            ...(creations?.rows.map((row) => row.workspaceCwd) ?? []),
+            renderedProjectWorkspaces.find(
+              (ws) => ws.id === openWorkspaceMenuId,
+            )?.cwd,
+          ]),
+          isSessionUnread,
+          activityNow,
+          attentionVisibleSinceRef.current,
+        )
+      : undefined;
   const sidebarTree = (
     <>
       {searchOpen && searchEnabled && (
@@ -10966,7 +10995,19 @@ export function WebShellSidebar({
                 >
                   {!hideProjectHeader && <WorkspaceHostHeading />}
                   <div className={styles.workspacePicker}>
-                    <div className={styles.workspaceList}>
+                    <div
+                      className={styles.workspaceList}
+                      onDragEnterCapture={(event) => {
+                        if (
+                          quietWorkspaces?.size &&
+                          event.dataTransfer.types?.includes(
+                            'application/x-qwen-session-move',
+                          )
+                        ) {
+                          setExpandedOtherScope(workspaceOrderScope);
+                        }
+                      }}
+                    >
                       {activityDateMode && (
                         <ActivityDateSessions
                           key={activityOperationScope}
@@ -10988,6 +11029,9 @@ export function WebShellSidebar({
                         <div
                           key={ws.id}
                           data-sidebar-workspace={ws.cwd}
+                          hidden={
+                            !othersExpanded && quietWorkspaces?.has(ws.cwd)
+                          }
                           className={cx(
                             workspaceDrag?.cwd !== ws.cwd &&
                               workspaceDrag?.targetCwd === ws.cwd &&
@@ -11681,6 +11725,19 @@ export function WebShellSidebar({
                           ) : null}
                         </div>
                       ))}
+                      {quietWorkspaces && quietWorkspaces.size > 0 && (
+                        <SidebarSectionHeader
+                          label={t('sidebar.otherWorkspaces', {
+                            count: quietWorkspaces.size,
+                          })}
+                          expanded={othersExpanded}
+                          onToggle={() =>
+                            setExpandedOtherScope(
+                              othersExpanded ? undefined : workspaceOrderScope,
+                            )
+                          }
+                        />
+                      )}
                     </div>
                   </div>
                 </div>

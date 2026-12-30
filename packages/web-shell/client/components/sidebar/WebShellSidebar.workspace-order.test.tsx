@@ -12,6 +12,7 @@ import {
   installSidebarDomShims,
   resolveWebShellSessions,
 } from '../../test/sidebarHarness';
+import type { SessionCatalogSnapshot } from '../../session-catalog/session-catalog-store';
 import { readWorkspaceOrder, writeWorkspaceOrder } from './workspaceOrder';
 import { readWorkspaceFilter } from './SessionSortMenu';
 import {
@@ -117,9 +118,19 @@ vi.mock('../../session-catalog/session-catalog-hooks', () => ({
     error: undefined,
     reload: vi.fn().mockResolvedValue({ sessions: [] }),
   }),
-  useSessionCatalogQueries: () => [],
+  useSessionCatalogQueries: (
+    _client: unknown,
+    queries: { workspaceCwd: string; options: { group?: string } }[],
+  ) =>
+    catalogs.size && queries[0]?.options.group !== 'pinned'
+      ? queries.map(
+          ({ workspaceCwd }) =>
+            catalogs.get(workspaceCwd) ?? { loading: false, stale: false },
+        )
+      : [],
 }));
 
+const catalogs = new Map<string, SessionCatalogSnapshot>();
 const { I18nProvider } = await import('../../i18n');
 const { WebShellSidebar } = await import('./WebShellSidebar');
 
@@ -314,6 +325,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  catalogs.clear();
   act(() => {
     root.unmount();
   });
@@ -322,6 +334,76 @@ afterEach(() => {
 });
 
 describe('WebShellSidebar workspace order', () => {
+  it('folds quiet projects in place without losing filter or selection targets', async () => {
+    const extra = ['quiet', 'unknown'].map((id) => ({
+      ...capabilities.workspaces[1],
+      id,
+      cwd: `/tmp/${id}`,
+    }));
+    connection.capabilities = workspace.capabilities = {
+      ...capabilities,
+      workspaces: [...capabilities.workspaces, ...extra],
+    };
+    catalogs.set('/tmp/quiet', {
+      page: { sessions: [] },
+      updatedAt: Date.now(),
+      loading: false,
+      stale: false,
+    });
+    renderSidebar();
+    await flushSidebar();
+    const row = () =>
+      container.querySelector<HTMLElement>(
+        '[data-sidebar-workspace="/tmp/quiet"]',
+      );
+    const toggle = () =>
+      Array.from(container.querySelectorAll('button')).find(
+        (button) => button.textContent === 'Other workspaces (1)',
+      );
+    expect(toggle()?.getAttribute('aria-expanded')).toBe('false');
+    expect(row()?.hidden).toBe(true);
+    expect(
+      container.querySelector<HTMLElement>(
+        '[data-sidebar-workspace="/tmp/unknown"]',
+      )?.hidden,
+    ).toBe(false);
+    act(() => toggle()!.click());
+    expect(row()?.hidden).toBe(false);
+    expect(workspaceOrderInDom().slice(-2)).toEqual([
+      '/tmp/quiet',
+      '/tmp/unknown',
+    ]);
+    act(() => toggle()!.click());
+    expect(row()?.hidden).toBe(true);
+    const select = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Select sessions"]',
+    )!;
+    act(() => select.click());
+    expect(row()?.hidden).toBe(false);
+    act(() => select.click());
+    expect(row()?.hidden).toBe(true);
+    const drag = new Event('dragenter', { bubbles: true });
+    Object.defineProperty(drag, 'dataTransfer', {
+      value: { types: ['application/x-qwen-session-move'] },
+    });
+    act(() => {
+      workspaceRows()[0].dispatchEvent(drag);
+    });
+    expect(row()?.hidden).toBe(false);
+    act(() => toggle()!.click());
+    expect(row()?.hidden).toBe(true);
+    connection.workspaceCwd = '/tmp/quiet';
+    renderSidebar();
+    expect(row()?.hidden).toBe(false);
+    connection.workspaceCwd = '/tmp/project';
+    renderSidebar();
+    expect(row()?.hidden).toBe(true);
+    await selectWorkspaceFilter('quiet');
+    expect(row()?.hidden).toBe(false);
+    expect(workspaceOrderInDom()).toEqual(['/tmp/quiet']);
+    expect(workspace.client.setWorkspaceOrder).not.toHaveBeenCalled();
+  });
+
   it('filters workspace sections and restores the default display options', async () => {
     renderSidebar();
     await flushSidebar();

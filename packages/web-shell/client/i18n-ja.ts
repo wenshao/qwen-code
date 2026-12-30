@@ -3123,6 +3123,8 @@ ${v.url}`
   'sidebar.manageWorkspaces': 'ワークスペースを管理…',
   'sidebar.collapseAllWorkspaces': 'すべてのワークスペースを折りたたむ',
   'sidebar.expandAllWorkspaces': 'すべてのワークスペースを展開',
+  'sidebar.otherWorkspaces': (v) =>
+    `その他のワークスペース（${v?.count ?? 0}）`,
   'sidebar.workspaceOrderError':
     'ワークスペースの並び順を読み込みまたは保存できませんでした。再読み込みして、もう一度お試しください。',
   'sidebar.workspaceReadOnly': '読み取り専用',
