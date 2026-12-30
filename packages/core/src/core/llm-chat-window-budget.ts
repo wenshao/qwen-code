@@ -352,7 +352,7 @@ export function computeRecoveryPromptEstimate(options: {
         recoveryUserContent,
         lastPromptTokenCount,
         lastPromptTokenCountIncludesOutput
-          ? 0
+          ? lastAssistantOutput.sentSignatureTokens
           : lastAssistantOutput.conservative,
         imageTokenEstimate,
         true,

@@ -94,5 +94,34 @@ describe('computeRecoveryPromptEstimate prompt-only usage', () => {
     expect(clampOutputTokensToWindow(64_000, 65_536, result)).toBeGreaterThan(
       5_000,
     );
+
+    const signedOutput = {
+      text: 'r'.repeat(8_000),
+      thought: true as const,
+      thoughtSignature: `gAAAAAB${'g'.repeat(40_000)}`,
+    };
+    const signatureTokens = Math.ceil(signedOutput.thoughtSignature.length / 4);
+    const withSentSignature = computeRecoveryPromptEstimate({
+      recoveryUserContent,
+      lastResponseReportedUsage: true,
+      lastPromptTokenCount: 45_000,
+      lastOutputTokenCount: 0,
+      imageTokenEstimate: 1_200,
+      authType: AuthType.USE_ANTHROPIC,
+      lastResponseOutputParts: [signedOutput],
+      lastPromptTokenCountIncludesOutput: true,
+      getRecoveryContents: () => [],
+    });
+    expect(withSentSignature).toBe(
+      estimatePromptTokens(
+        [],
+        recoveryUserContent,
+        45_000,
+        signatureTokens,
+        1_200,
+        true,
+        AuthType.USE_ANTHROPIC,
+      ),
+    );
   });
 });
