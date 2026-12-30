@@ -7,7 +7,25 @@ import type {
   DaemonSessionClient,
   DaemonWorkflowActionInput,
 } from '@qwen-code/sdk/daemon';
-import type { DaemonConnectionState } from './types.js';
+import type { AddDaemonSessionNotice, DaemonConnectionState } from './types.js';
+import type { WorkflowStartError } from './workflow-start-error.js';
+
+export function savedWorkflowNotice(
+  addNotice: AddDaemonSessionNotice,
+  message: string,
+  workflowStartError?: WorkflowStartError,
+): AddDaemonSessionNotice {
+  return ({ severity, category, operation, code, recoverable }) =>
+    addNotice({
+      severity,
+      category,
+      operation,
+      code,
+      recoverable,
+      message,
+      ...(workflowStartError && { workflowStartError }),
+    });
+}
 
 export function startSavedWorkflow(
   session: DaemonSessionClient,

@@ -75,6 +75,7 @@ import {
   isSystemOverloadedError,
 } from './httpErrors.js';
 import { buildWorktreeGitLockedNoticeOverride } from './worktree-lock-error.js';
+import { classifyWorkflowStartError } from './workflow-start-error.js';
 import { buildWorktreeRestoreIntegrityNoticeOverride } from './worktree-restore-error.js';
 import { noteLocalOnlyRefusal } from './local-only-approvals.js';
 import { retainTranscriptTooLarge } from './transcript-too-large.js';
@@ -144,7 +145,7 @@ import {
 } from '../timing.js';
 import { createGoalStageSessionActions } from './actions-goal-stages.js';
 import { createTeamSessionActions } from './actions-team.js';
-import { startSavedWorkflow } from './actions-workflow.js';
+import { savedWorkflowNotice, startSavedWorkflow } from './actions-workflow.js';
 import { createSwarmSessionActions } from './actions-swarm.js';
 import { isTransientSessionReadError } from '../../utils/sessionErrors.js';
 import {
@@ -994,21 +995,6 @@ export function createDaemonSessionActions({
     noticeOwner = session;
     return addNotice;
   };
-
-  function savedWorkflowNotice(
-    session: DaemonSessionClient,
-    message: string,
-  ): AddDaemonSessionNotice {
-    return ({ severity, category, operation, code, recoverable }) =>
-      noticeForSession(session)({
-        severity,
-        category,
-        operation,
-        code,
-        recoverable,
-        message,
-      });
-  }
 
   function clearActiveSessionState(retainedPrompt?: ActivePrompt) {
     clearLiveJournalRepair();
@@ -4703,9 +4689,14 @@ export function createDaemonSessionActions({
         );
         return { started: changed, ...result };
       } catch (error) {
+        const kind = classifyWorkflowStartError(error);
+        const message =
+          kind === 'startTimeout' || kind === 'startUnknown'
+            ? 'Could not confirm the start. Refresh and check Running and History before starting again.'
+            : 'Run saved workflow failed';
         throw dispatchActionError(
-          savedWorkflowNotice(session, 'Run saved workflow failed'),
-          'Run saved workflow failed',
+          savedWorkflowNotice(noticeForSession(session), message, kind),
+          message,
           error,
           'run_saved_workflow',
         );
@@ -4727,7 +4718,10 @@ export function createDaemonSessionActions({
         return status.workflow;
       } catch (error) {
         throw dispatchActionError(
-          savedWorkflowNotice(session, 'Read saved workflow failed'),
+          savedWorkflowNotice(
+            noticeForSession(session),
+            'Read saved workflow failed',
+          ),
           'Read saved workflow failed',
           error,
           'read_saved_workflow',

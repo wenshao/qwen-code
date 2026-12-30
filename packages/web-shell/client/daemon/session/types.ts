@@ -88,6 +88,7 @@ import type {
 } from '@qwen-code/sdk/daemon';
 import type { TranscriptTooLargeInfo } from './transcript-too-large.js';
 import type { DaemonConnectionRetryStatus } from './retry-status.js';
+import type { WorkflowStartError } from './workflow-start-error.js';
 
 export type DaemonConnectionStatus =
   | 'idle'
@@ -507,6 +508,7 @@ export interface DaemonSessionNotice {
   message: string;
   debugMessage?: string;
   recoverable?: boolean;
+  workflowStartError?: WorkflowStartError;
   gitLock?: {
     stale: boolean;
     lockPath: string;

@@ -18,6 +18,10 @@ import {
   PlusIcon,
   RefreshCwIcon,
 } from 'lucide-react';
+import {
+  classifyWorkflowStartError,
+  type WorkflowStartError,
+} from '../../daemon/session/workflow-start-error';
 import type { OpenSubagentDetails } from '../../subagentDetailsContext';
 import { useI18n } from '../../i18n';
 import { formatRuntime } from '../../utils/formatRuntime';
@@ -28,11 +32,7 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../ui/tabs';
 import { WorkflowRunPreview } from './WorkflowRunPreview';
-import {
-  classifyWorkflowStartError,
-  WorkflowStartAlert,
-  type WorkflowStartError,
-} from './WorkflowStartAlert';
+import { WorkflowStartAlert } from './WorkflowStartAlert';
 import styles from './WorkflowRunsPage.module.css';
 
 type WorkflowTab = 'saved' | 'active' | 'history';
@@ -69,6 +69,8 @@ export function WorkflowRunsPage({
   const actions = useActions();
   const connection = useConnection();
   const [tab, setTab] = useState<WorkflowTab>('saved');
+  const savedTabRef = useRef<HTMLButtonElement>(null);
+  const runningTabRef = useRef<HTMLButtonElement>(null);
   const [snapshot, setSnapshot] =
     useState<DaemonSessionWorkflowTasksStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -269,6 +271,11 @@ export function WorkflowRunsPage({
     onWorkflowRunStarted?.();
   }, [onWorkflowRunStarted]);
 
+  useEffect(() => {
+    // The dialog cannot restore focus to its disabled Run button.
+    if (startingName !== null) savedTabRef.current?.focus();
+  }, [startingName]);
+
   const runSavedWorkflow = useCallback(
     async (
       workflow: SavedWorkflow,
@@ -296,6 +303,9 @@ export function WorkflowRunsPage({
           return;
         }
         handleWorkflowRunStarted();
+        if (document.activeElement === savedTabRef.current) {
+          runningTabRef.current?.focus();
+        }
         await reload(true);
       } catch (error: unknown) {
         if (isCurrent()) setStartError(classifyWorkflowStartError(error));
@@ -315,12 +325,12 @@ export function WorkflowRunsPage({
       >
         <div className={styles.toolbar}>
           <TabsList variant="line">
-            <TabsTrigger value="saved">
+            <TabsTrigger ref={savedTabRef} value="saved">
               <FileCode2Icon data-icon="inline-start" />
               {t('workflowRuns.saved')}
               <Badge variant="secondary">{savedWorkflows.length}</Badge>
             </TabsTrigger>
-            <TabsTrigger value="active">
+            <TabsTrigger ref={runningTabRef} value="active">
               <CirclePlayIcon data-icon="inline-start" />
               {t('workflowRuns.active')}
               <Badge variant="secondary">{counts.active}</Badge>
@@ -363,10 +373,10 @@ export function WorkflowRunsPage({
         ) : (
           snapshot && (
             <>
+              {startError && snapshot.sessionId === connection.sessionId && (
+                <WorkflowStartAlert error={startError} />
+              )}
               <TabsContent value="saved" className={styles.content}>
-                {startError && snapshot.sessionId === connection.sessionId && (
-                  <WorkflowStartAlert error={startError} />
-                )}
                 {savedWorkflows.length === 0 ? (
                   <div className={styles.savedEmpty}>
                     <FileCode2Icon aria-hidden="true" />
