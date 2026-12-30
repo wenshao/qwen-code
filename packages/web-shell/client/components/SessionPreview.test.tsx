@@ -17,6 +17,8 @@ import {
   type McpAppGeneratedUiInvalidation,
   type McpAppGeneratedUiOwner,
 } from '../mcpAppHostContext';
+import { WorkspaceRuntimeContext } from '../utils/workspace-context';
+import type { DaemonWorkspaceContextValue } from '../daemon/workspace/types';
 import { MessageList } from './MessageList';
 import { SessionPreview } from './SessionPreview';
 import { restoreTurnFolds, type SessionSnapshot } from './session-reading';
@@ -137,6 +139,7 @@ function Chat({
 describe('switching with a read-only preview', () => {
   let root: Root;
   let container: HTMLDivElement;
+  let runtime: DaemonWorkspaceContextValue | undefined;
   const show = (
     id: string,
     rows: Message[] = [],
@@ -155,7 +158,9 @@ describe('switching with a read-only preview', () => {
       root.render(
         <I18nProvider language="en">
           <McpAppGeneratedUiOwnerContext.Provider value={{ ...owner, scopeId }}>
-            <Chat connection={connection} rows={rows} hasMore={hasMore} />
+            <WorkspaceRuntimeContext.Provider value={runtime}>
+              <Chat connection={connection} rows={rows} hasMore={hasMore} />
+            </WorkspaceRuntimeContext.Provider>
           </McpAppGeneratedUiOwnerContext.Provider>
         </I18nProvider>,
       ),
@@ -174,6 +179,7 @@ describe('switching with a read-only preview', () => {
     root = createRoot(container);
   });
   afterEach(() => {
+    runtime = undefined;
     act(() => root.unmount());
     container.remove();
     vi.restoreAllMocks();
@@ -266,6 +272,42 @@ describe('switching with a read-only preview', () => {
     show('new', [], { sessionId: undefined, status: 'idle' });
     show('a');
     expect(preview()?.textContent).toContain('previous');
+  });
+
+  it('restores a pagehide anchor after remount without persisting the message', () => {
+    sessionStorage.clear();
+    runtime = {
+      baseUrl: 'https://daemon.example',
+      capabilities: { workspaces: [{ cwd: '/project', trusted: true }] },
+    } as unknown as DaemonWorkspaceContextValue;
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(300);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(
+      function (this: HTMLElement) {
+        const list = this.closest<HTMLElement>('[data-web-shell-message-list]');
+        return new DOMRect(
+          0,
+          this.dataset.index ? -list!.scrollTop : 0,
+          500,
+          100,
+        );
+      },
+    );
+    const list = () =>
+      container.querySelector<HTMLElement>('[data-web-shell-message-list]')!;
+    show('a', [message('private text')]);
+    list().scrollTop = 35;
+    window.dispatchEvent(new Event('pagehide'));
+    expect(sessionStorage.length).toBe(1);
+    expect(JSON.stringify(sessionStorage)).not.toMatch(
+      /private text|project|daemon.example/,
+    );
+    act(() => root.render(null));
+    show('a', [message('private text', 'renumbered')]);
+    expect(list().scrollTop).toBe(35);
+    act(() => root.render(null));
+    runtime = { ...runtime, baseUrl: 'https://other.example' };
+    show('a', [message('private text')]);
+    expect(list().scrollTop).not.toBe(35);
   });
 
   it('waits for the earlier page and matches the row after block ids shift', () => {

@@ -20,6 +20,7 @@ import {
 import { useI18n } from '../i18n.js';
 import { useMessagesFromBlocks } from '../hooks/useMessages.js';
 import { getComposerDraftStorageKey } from '../hooks/useComposerCore.js';
+import { useOptionalWorkspaceRuntime } from '../utils/workspace-context.js';
 import {
   extractPendingPermission,
   isAskUserPermissionBlock,
@@ -48,6 +49,7 @@ export interface DaemonChatControllerFromStateOptions {
     DaemonConnectionState,
     | 'sessionId'
     | 'workspaceCwd'
+    | 'sessionContext'
     | 'capabilities'
     | 'loadingTranscript'
     | 'missingSession'
@@ -214,7 +216,23 @@ function useDaemonChatControllerCore({
     controller: SessionChatController;
   } | null>(null);
 
-  if (!controllerRef.current || controllerRef.current.sessionId !== sessionId) {
+  const runtime = useOptionalWorkspaceRuntime();
+  const context = connection.sessionContext;
+  const cwd =
+    context?.kind === 'workspace'
+      ? context.cwd
+      : context
+        ? undefined
+        : connection.workspaceCwd;
+  const storageKey =
+    runtime && sessionId && !cwd && context?.kind !== 'standalone'
+      ? ''
+      : (getComposerDraftStorageKey(sessionId, cwd, runtime) ?? '');
+  if (
+    !controllerRef.current ||
+    controllerRef.current.sessionId !== sessionId ||
+    controllerRef.current.controller.storageKey !== storageKey
+  ) {
     answeredRef.current = new Set();
     prevPendingRef.current = new Set();
     const boundSessionId = sessionId ?? '';
@@ -222,8 +240,7 @@ function useDaemonChatControllerCore({
       sessionId,
       controller: createDaemonChatController({
         sessionId: boundSessionId,
-        storageKey:
-          getComposerDraftStorageKey(sessionId, connection.workspaceCwd) ?? '',
+        storageKey,
         get messages() {
           return factsRef.current.getMessages
             ? factsRef.current.getMessages()

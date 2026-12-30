@@ -8250,6 +8250,7 @@ export function WebShellSidebar({
     setStandaloneRefreshKey((value) => value + 1);
   }, []);
   const visits = useSessionVisits(workspace.client, connection, {
+    daemon: workspace,
     active: daemonAvailable && currentSessionActive && !sessionTransitioning,
     workspaces: projectWorkspaces,
     primaryWorkspaceCwd,

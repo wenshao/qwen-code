@@ -8,6 +8,8 @@ import {
 } from '../utils/composerTag';
 import { hasCodexReference, normalizeDraftTags } from './composer-codex-tags';
 import { findComposerDraftSession } from './composer-draft-session';
+import type { DaemonWorkspaceContextValue } from '../daemon/workspace/types';
+import { sessionRestoreScope } from './session-restore';
 
 const SESSION_DRAFT_STORAGE_PREFIX = 'qwen-web-shell-session-draft:';
 const PENDING_TASK_DRAFT_STORAGE_PREFIX = 'qwen-web-shell-pending-task-draft:';
@@ -16,7 +18,12 @@ export const REFERENCE_DRAFT_PREFIX = '\0qwen-file-draft:1:';
 export function getComposerDraftStorageKey(
   sessionId: string | undefined,
   workspaceCwd: string | undefined,
+  runtime?: DaemonWorkspaceContextValue,
 ): string | undefined {
+  if (sessionId && runtime) {
+    const scope = sessionRestoreScope(runtime, workspaceCwd, sessionId);
+    return scope && `${SESSION_DRAFT_STORAGE_PREFIX}v2:${scope}`;
+  }
   if (sessionId) {
     return `${SESSION_DRAFT_STORAGE_PREFIX}${encodeURIComponent(sessionId)}`;
   }
