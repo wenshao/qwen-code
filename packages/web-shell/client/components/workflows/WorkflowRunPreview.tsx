@@ -47,7 +47,9 @@ export function WorkflowRunPreview({ workflow, startingName, onRun }: Props) {
       size="sm"
       disabled={startingName !== null}
       aria-label={t('workflowRuns.runNamed', { name: workflow.name })}
-      onClick={enabled || !sessionId ? undefined : () => onRun(sessionId)}
+      onClick={
+        enabled || open || !sessionId ? undefined : () => onRun(sessionId)
+      }
     >
       {starting ? (
         <RefreshCwIcon className="animate-spin" data-icon="inline-start" />
