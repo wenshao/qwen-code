@@ -8,6 +8,11 @@ import { useEffect, useRef, useState } from 'react';
 import type { Terminal } from '@xterm/xterm';
 import { Button } from '../ui/button';
 import { TerminalToolbar } from './TerminalToolbar';
+import {
+  TerminalSelection,
+  TerminalPreview,
+  type TerminalBridge,
+} from './TerminalAi';
 import { useWorkspace } from '@qwen-code/web-shell/daemon-react-sdk';
 import { usePresetId } from '../../themeContext';
 import { presets } from '../../themes/presets';
@@ -34,6 +39,8 @@ interface TerminalPanelProps {
   active?: boolean;
   enabled?: boolean;
   onRestart?: (id: string) => void;
+  onUnavailable?: (id: string, unavailable: boolean) => void;
+  bridge?: TerminalBridge;
 }
 
 const releaseCallbacks = new Map<string, () => void>();
@@ -136,6 +143,8 @@ export function TerminalPanel({
   active = true,
   enabled = true,
   onRestart,
+  onUnavailable,
+  bridge,
 }: TerminalPanelProps) {
   const [status, setStatus] = useState<
     | 'connecting'
@@ -154,6 +163,11 @@ export function TerminalPanel({
   const { t } = useI18n();
   const availability = useDaemonAvailabilityController();
   const runtime = useTerminalRuntime(enabled, runtimeAttempt);
+  useEffect(() => {
+    if (runtime === 'failed' || status === 'failed' || status === 'exited')
+      onUnavailable?.(terminalId, true);
+    else if (status === 'connected') onUnavailable?.(terminalId, false);
+  }, [onUnavailable, runtime, status, terminalId]);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const surfaceRef = useRef<TerminalSurface | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
@@ -383,6 +397,7 @@ export function TerminalPanel({
         reconnectTimer = undefined;
       }
       cancelAnimationFrame(connectFrame);
+      setTerm(null);
       surface.dispose();
       if (
         !releaseRequested ||
@@ -416,6 +431,7 @@ export function TerminalPanel({
     <div
       data-web-terminal
       style={{
+        position: 'relative',
         display: 'flex',
         flexDirection: 'column',
         height: '100%',
@@ -480,6 +496,32 @@ export function TerminalPanel({
           </div>
         )}
       </div>
+      {active &&
+        bridge &&
+        (bridge.command !== undefined ? (
+          <TerminalPreview
+            key={bridge.command}
+            bridge={bridge}
+            term={status === 'connected' ? term : null}
+            fill={(text) => {
+              const ws = wsRef.current;
+              const surface = surfaceRef.current;
+              if (
+                !term ||
+                !surface ||
+                surface.ended ||
+                surface.terminal !== term ||
+                ws?.readyState !== WebSocket.OPEN
+              )
+                return false;
+              ws.send(new TextEncoder().encode(text));
+              surface.focus();
+              return true;
+            }}
+          />
+        ) : (
+          term && <TerminalSelection term={term} composer={bridge.composer} />
+        ))}
     </div>
   );
 }

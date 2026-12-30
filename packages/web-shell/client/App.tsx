@@ -336,6 +336,10 @@ import type {
   PendingQuestion,
 } from './chat-core/contract';
 import { ChatSurface } from './chat-core/ChatSurface';
+import {
+  TerminalTargets,
+  useTerminalAi,
+} from './components/terminal/TerminalAi';
 import type { TableComposer } from './components/table-selection/TableSelectionAction';
 import {
   isAnalysisTarget,
@@ -6467,7 +6471,7 @@ export function App({
     setArtifactPanelTabs((tabs) =>
       tabs.map((tab) =>
         tab.kind === 'terminal' && tab.id === oldId
-          ? { ...tab, id, initialized: true }
+          ? { ...tab, id, initialized: true, unavailable: false }
           : tab,
       ),
     );
@@ -8210,6 +8214,7 @@ export function App({
   const {
     createTerminalTab,
     renameTerminalTab,
+    setTerminalUnavailable,
     openTerminalTab,
     canCloseTabs,
   } = useTerminalTabs({
@@ -28397,9 +28402,28 @@ export function App({
     deviceLabel: t('localFiles.device'),
     baseProviders: composerAtProviders,
   });
+  const terminalAi = useTerminalAi(
+    webTerminalAvailable &&
+      tableComposer?.enabled &&
+      !dialogOpen &&
+      !artifactPanelRestoring &&
+      artifactPanelRestoredSessionKeyRef.current === panelStateKey
+      ? { ...tableComposer, reveal: revealPanelComposer }
+      : undefined,
+    panelWorkspaceCwd,
+    artifactPanelTabs,
+    activeArtifactPanelTabId ?? undefined,
+    createTerminalTab,
+    (id) => {
+      selectArtifactPanelTab(id);
+      setArtifactPanelOpen(true);
+    },
+  );
   // Shared by the drawer and docked render sites below; only the genuine
   // per-variant props (variant / panelWidth) stay at each site.
   const artifactPanelSharedProps = {
+    terminalBridge: terminalAi.panel,
+    onTerminalUnavailable: setTerminalUnavailable,
     tableComposer:
       tableComposer &&
       workspaceContextActive &&
@@ -31452,6 +31476,7 @@ export function App({
                   )}
                   <WebShellCustomizationProvider value={mainChatCustomization}>
                     <McpAppVisibilityContext.Provider value={chatActive && !showMissingSessionState}>
+                      <TerminalTargets.Provider value={terminalAi.menu}>
                       <ChatSurface
                         controller={mainSurfaceController}
                         tableComposer={tableComposer}
@@ -32624,6 +32649,7 @@ export function App({
                           </>
                         }
                       />
+                      </TerminalTargets.Provider>
                     </McpAppVisibilityContext.Provider>
                   </WebShellCustomizationProvider>
                 </div>
