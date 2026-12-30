@@ -12,7 +12,11 @@ import type {
 import type { DaemonConnectionState } from '../../daemon/session/types';
 import { isSessionCatalogDeleted } from '../../session-catalog/session-catalog-store';
 import { isPermanentlyMissingSessionError } from './SessionTreeControls';
-import type { SessionVisit } from './session-visits';
+
+interface SessionVisit {
+  sessionId: string;
+  workspaceCwd?: string;
+}
 
 interface History {
   client: DaemonClient;
