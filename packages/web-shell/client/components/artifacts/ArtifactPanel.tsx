@@ -207,6 +207,11 @@ import type {
   TerminalLinkActions,
 } from '../terminal/TerminalLinks';
 import { TerminalPanel } from '../terminal/TerminalPanel';
+import {
+  TerminalResources,
+  type TerminalScope,
+  useTerminalManager,
+} from './TerminalResources';
 import { DaemonConnectionBanner } from '../DaemonConnectionBanner';
 import { WebPreviewPanel } from '../preview/WebPreviewPanel';
 import { SavedWebPreview } from '../preview/SavedWebPreview';
@@ -604,6 +609,7 @@ interface ArtifactPanelProps {
   onOpenChangeOverview?: () => void;
   /** Open an interactive terminal tab in this panel (shown as an empty-state action). */
   onOpenTerminal?: () => void;
+  terminalScope?: TerminalScope;
   onCreateTerminal?: () => void;
   onRenameTerminal?: (id: string, title: string) => void;
   onRestartTerminal?: (id: string) => void;
@@ -892,6 +898,7 @@ export function ArtifactPanel({
   changeOverviewAvailable = false,
   onOpenChangeOverview,
   onOpenTerminal,
+  terminalScope,
   onCreateTerminal,
   onRenameTerminal,
   onRestartTerminal,
@@ -963,6 +970,7 @@ export function ArtifactPanel({
   onToggleFullscreen,
 }: ArtifactPanelProps) {
   const { t } = useI18n();
+  const manager = useTerminalManager(terminalScope);
   const workspace = useWorkspace();
   const filesOwner = resolveArtifactWorkspaceOwner(
     workspace.capabilities,
@@ -1265,6 +1273,7 @@ export function ArtifactPanel({
           },
         ]
       : []),
+    ...(manager.item ? [manager.item] : []),
     ...(activeTab?.kind === 'terminal' && onRenameTerminal
       ? [
           {
@@ -1655,6 +1664,11 @@ export function ArtifactPanel({
             >
               <TerminalPanel
                 terminalId={tab.id}
+                onManage={
+                  tab.workspaceCwd === workspaceCwd
+                    ? manager.item?.onSelect
+                    : undefined
+                }
                 onRestart={onRestartTerminal}
                 onUnavailable={onTerminalUnavailable}
                 bridge={
@@ -2128,7 +2142,19 @@ export function ArtifactPanel({
     </RightPanelShell>
   );
   return (
-    <TableComposerProvider value={panelComposer}>{panel}</TableComposerProvider>
+    <TableComposerProvider value={panelComposer}>
+      {panel}
+      {terminalScope && manager.open && (
+        <TerminalResources
+          key={`${terminalScope.cwd}\0${terminalScope.sessionId ?? ''}`}
+          scope={terminalScope}
+          tabs={tabs}
+          onSelect={onSelectTab}
+          onClose={onCloseTab}
+          dismiss={manager.dismiss}
+        />
+      )}
+    </TableComposerProvider>
   );
 }
 
