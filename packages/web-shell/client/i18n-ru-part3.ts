@@ -922,6 +922,8 @@ export const RU_PART3: Record<
   'sidebar.filterAll': 'Все',
   'sidebar.restoreDefaults': 'Сбросить настройки',
   'sidebar.recentSessions': 'Недавние',
+  'sidebar.visitBack': 'Назад к предыдущей сессии',
+  'sidebar.visitForward': 'Вперёд к следующей сессии',
   'sidebar.continueWork': 'Продолжить работу',
   'sidebar.recentActivity': 'Недавняя активность',
   'sidebar.standalonePinUnavailable':

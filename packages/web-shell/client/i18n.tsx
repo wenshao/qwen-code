@@ -3174,6 +3174,8 @@ Write the explanation as a self-contained single-file HTML (inline CSS, no exter
   'sidebar.filterAll': 'All',
   'sidebar.restoreDefaults': 'Restore defaults',
   'sidebar.recentSessions': 'Recent',
+  'sidebar.visitBack': 'Back to previous session',
+  'sidebar.visitForward': 'Forward to next session',
   'sidebar.continueWork': 'Resume',
   'sidebar.recentActivity': 'Recent activity',
   'sidebar.standalonePinUnavailable':

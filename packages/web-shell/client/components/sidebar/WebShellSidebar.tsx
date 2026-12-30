@@ -405,6 +405,8 @@ import {
 import { StandaloneRecents } from './StandaloneRecents';
 import { RecentSessions } from './RecentSessions';
 import { useSessionVisits } from './session-visits';
+import { useVisitNavigation } from './use-visit-navigation';
+import { VisitNavigation } from './VisitNavigation';
 import { ActivityDateSessions } from './ActivityDateSessions';
 import { useSidebarWorkingFold } from './WebShellSidebarWorkingFold';
 import {
@@ -8250,6 +8252,28 @@ export function WebShellSidebar({
     primaryWorkspaceCwd,
     includeStandalone: standaloneSessionsVisible,
   });
+  const visitNavigation = useVisitNavigation(workspace.client, connection, {
+    active:
+      daemonAvailable &&
+      currentSessionActive &&
+      !sessionTransitioning &&
+      sessionContent === undefined,
+    workspaces: projectWorkspaces,
+    primaryWorkspaceCwd,
+    onWorkspace: onLoadSession,
+    onStandalone: standaloneSessionsVisible
+      ? handleLoadStandaloneSession
+      : undefined,
+    onNavigate: () => {
+      setPendingRecentCreation(null);
+      setSelectedSessionRow(null);
+      setHomePreviewOpen(false);
+      setCollapsedSessionsOpen(false);
+    },
+    onError: (error) => {
+      if (!isAbortError(error)) onError(error, t('sidebar.switchFailed'));
+    },
+  });
   const [visitSlot, setVisitSlot] = useState<HTMLDivElement | null>(null);
   const renderRecent = (
     adapter?: (session: DaemonSessionSummary) => StandaloneSessionRowAdapter,
@@ -10584,6 +10608,11 @@ export function WebShellSidebar({
                       );
                     }}
                   />
+                )}
+              {!sectionView &&
+                !selectionMode &&
+                sessionContent === undefined && (
+                  <VisitNavigation {...visitNavigation} />
                 )}
               <div ref={setVisitSlot} className="contents" />
               {!channelNavigationEnabled &&

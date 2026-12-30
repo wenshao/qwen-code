@@ -3100,6 +3100,8 @@ ${v.url}`
   'sidebar.filterAll': 'すべて',
   'sidebar.restoreDefaults': 'デフォルトに戻す',
   'sidebar.recentSessions': '最近',
+  'sidebar.visitBack': '前のセッションに戻る',
+  'sidebar.visitForward': '次のセッションに進む',
   'sidebar.continueWork': '作業を再開',
   'sidebar.recentActivity': '最近のアクティビティ',
   'sidebar.standalonePinUnavailable':

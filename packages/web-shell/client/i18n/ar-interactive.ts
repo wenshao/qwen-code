@@ -2400,6 +2400,8 @@ export const AR_INTERACTIVE_MESSAGES: Record<string, ArMessageValue> = {
   'sidebar.filterAll': 'الكل',
   'sidebar.restoreDefaults': 'استعادة الافتراضيات',
   'sidebar.recentSessions': 'الأخيرة',
+  'sidebar.visitBack': 'الرجوع إلى الجلسة السابقة',
+  'sidebar.visitForward': 'التقدم إلى الجلسة التالية',
   'sidebar.continueWork': 'متابعة العمل',
   'sidebar.recentActivity': 'النشاط الأخير',
   'sidebar.standalonePinUnavailable':
