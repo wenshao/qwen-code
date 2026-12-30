@@ -6396,7 +6396,11 @@ describe('Gemini Client (client.ts)', () => {
 
       await turn(SendMessageType.UserQuery, 'hi', 'prompt-mc-clear-1');
 
-      expect(setHistory).toHaveBeenCalledWith(expect.any(Array), ['mc-call-0']);
+      expect(setHistory).toHaveBeenCalledWith(
+        expect.any(Array),
+        ['mc-call-0'],
+        { reconcileSkills: true },
+      );
       expect(clear).not.toHaveBeenCalled();
       expect(markReadEvictedFromHistory).toHaveBeenCalledTimes(1);
     });
@@ -7556,6 +7560,7 @@ describe('Gemini Client (client.ts)', () => {
           ...compactedHistory,
         ],
         undefined,
+        { reconcileSkills: true },
       );
       expect(client['lastDeliveredMemoryTreeRevision']).toBeUndefined();
     });
