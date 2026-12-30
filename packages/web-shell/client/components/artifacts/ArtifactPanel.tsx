@@ -202,6 +202,10 @@ import {
 import type { SwarmPanelTabData } from '../swarm/swarm-tab-persistence';
 import type { SessionWorkflowProjection } from '../workflow/session-workflow-model';
 import type { TerminalBridge } from '../terminal/TerminalAi';
+import type {
+  FilePreviewLocation,
+  TerminalLinkActions,
+} from '../terminal/TerminalLinks';
 import { TerminalPanel } from '../terminal/TerminalPanel';
 import { DaemonConnectionBanner } from '../DaemonConnectionBanner';
 import { WebPreviewPanel } from '../preview/WebPreviewPanel';
@@ -321,6 +325,7 @@ export type ArtifactPanelTab =
       kind: 'file';
       title: string;
       previewVersion?: number;
+      location?: FilePreviewLocation;
       workspacePath: string;
       workspaceCwd?: string;
       workspaceId?: string;
@@ -617,6 +622,7 @@ interface ArtifactPanelProps {
   onReferenceFile?: (path: string) => void;
   tableComposer?: TableComposer;
   terminalBridge?: TerminalBridge;
+  terminalLinks?: TerminalLinkActions;
   onOpenWebPreview?: () => void;
   onWebPreviewChange?: (tabId: string, state: WebPreviewState) => void;
   onInsertPreviewContext?: (text: string) => void;
@@ -897,6 +903,7 @@ export function ArtifactPanel({
   onReferenceFile,
   tableComposer,
   terminalBridge,
+  terminalLinks,
   onOpenWebPreview,
   onWebPreviewChange,
   onInsertPreviewContext,
@@ -1656,6 +1663,11 @@ export function ArtifactPanel({
                     ? terminalBridge
                     : undefined
                 }
+                links={
+                  tab.workspaceCwd === terminalLinks?.cwd
+                    ? terminalLinks
+                    : undefined
+                }
                 cwd={tab.workspaceCwd ?? workspaceCwd}
                 active={tab.id === activeTab?.id}
                 enabled={tab.initialized !== false}
@@ -1873,6 +1885,7 @@ export function ArtifactPanel({
               <WorkspaceFilePreview
                 key={activeTab.id}
                 workspacePath={activeTab.workspacePath}
+                location={activeTab.location}
                 artifactVersion={String(activeTab.previewVersion ?? 0)}
                 workspaceActions={activeWorkspaceActions!}
                 previewContent={activeTab.previewContent}
@@ -1886,6 +1899,7 @@ export function ArtifactPanel({
                 }
                 previewKind={
                   sourceHtmlPreview ||
+                  activeTab.location ||
                   (activeTab.previewOnly &&
                     !attachmentPreview &&
                     !isDelimitedTableFile(
@@ -4779,9 +4793,11 @@ function WorkspaceFilePreview({
   previewOnly,
   showDownloadBar,
   onLoadError,
+  location,
   sourceRenderer,
   downloadName,
 }: {
+  location?: FilePreviewLocation;
   sourceRenderer?: (content: string) => ReactNode;
   downloadName?: string;
   workspacePath: string;
@@ -4971,7 +4987,11 @@ function WorkspaceFilePreview({
         )}
       />
     ) : (
-      <FileArtifactPreview {...commonProps} sourceRenderer={sourceRenderer} />
+      <FileArtifactPreview
+        {...commonProps}
+        location={location}
+        sourceRenderer={sourceRenderer}
+      />
     );
   if (showDownloadBar && !previewOnly && workspaceActions) {
     return (
@@ -5432,8 +5452,10 @@ function FileArtifactPreview({
   previewContent,
   previewOnly,
   onLoadError,
+  location,
   sourceRenderer,
 }: {
+  location?: FilePreviewLocation;
   sourceRenderer?: (content: string) => ReactNode;
   workspacePath: string;
   artifactVersion?: string;
@@ -5475,8 +5497,16 @@ function FileArtifactPreview({
       setRenderError(err instanceof Error ? err.message : String(err));
       return undefined;
     }
+    if (location && location.line <= view.state.doc.lines) {
+      const line = view.state.doc.line(location.line);
+      const anchor = Math.min(line.to, line.from + (location.column ?? 1) - 1);
+      view.dispatch({
+        selection: { anchor },
+        effects: EditorView.scrollIntoView(anchor, { y: 'center' }),
+      });
+    }
     return () => view.destroy();
-  }, [content, sourceRenderer]);
+  }, [content, sourceRenderer, location]);
 
   const { t } = useI18n();
   return (

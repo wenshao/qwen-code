@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { TerminalLinkActions } from './TerminalLinks';
 import type { Terminal } from '@xterm/xterm';
 import { Button } from '../ui/button';
 import { TerminalToolbar } from './TerminalToolbar';
@@ -41,6 +42,7 @@ interface TerminalPanelProps {
   onRestart?: (id: string) => void;
   onUnavailable?: (id: string, unavailable: boolean) => void;
   bridge?: TerminalBridge;
+  links?: TerminalLinkActions;
 }
 
 const releaseCallbacks = new Map<string, () => void>();
@@ -145,6 +147,7 @@ export function TerminalPanel({
   onRestart,
   onUnavailable,
   bridge,
+  links,
 }: TerminalPanelProps) {
   const [status, setStatus] = useState<
     | 'connecting'
@@ -158,6 +161,11 @@ export function TerminalPanel({
   const [attempt, setAttempt] = useState(0);
   const [runtimeAttempt, setRuntimeAttempt] = useState(0);
   const [term, setTerm] = useState<Terminal | null>(null);
+  useLayoutEffect(() => {
+    // OSC 8 can hide a different destination behind the selected text. Never
+    // let xterm's default handler navigate outside the preview policy.
+    if (term) term.options.linkHandler = { activate() {} };
+  }, [term]);
   const theme = presets[usePresetId()].terminal;
   const { baseUrl } = useWorkspace();
   const { t } = useI18n();
@@ -484,6 +492,7 @@ export function TerminalPanel({
       )}
       <div
         ref={containerRef}
+        data-vaul-no-drag
         style={{
           flex: 1,
           overflow: 'hidden',
@@ -497,8 +506,8 @@ export function TerminalPanel({
         )}
       </div>
       {active &&
-        bridge &&
-        (bridge.command !== undefined ? (
+        (bridge || links) &&
+        (bridge?.command !== undefined ? (
           <TerminalPreview
             key={bridge.command}
             bridge={bridge}
@@ -520,7 +529,13 @@ export function TerminalPanel({
             }}
           />
         ) : (
-          term && <TerminalSelection term={term} composer={bridge.composer} />
+          term && (
+            <TerminalSelection
+              term={term}
+              composer={bridge?.composer}
+              links={links}
+            />
+          )
         ))}
     </div>
   );
