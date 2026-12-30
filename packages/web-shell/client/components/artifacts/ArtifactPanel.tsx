@@ -201,6 +201,7 @@ import {
 } from '../swarm/SwarmPanelTabHost';
 import type { SwarmPanelTabData } from '../swarm/swarm-tab-persistence';
 import type { SessionWorkflowProjection } from '../workflow/session-workflow-model';
+import type { TerminalBridge } from '../terminal/TerminalAi';
 import { TerminalPanel } from '../terminal/TerminalPanel';
 import { DaemonConnectionBanner } from '../DaemonConnectionBanner';
 import { WebPreviewPanel } from '../preview/WebPreviewPanel';
@@ -448,6 +449,7 @@ export type ArtifactPanelTab =
       workspaceCwd?: string;
       initialized?: boolean;
       selectedAt?: number;
+      unavailable?: boolean;
     }
   | {
       id: string;
@@ -600,6 +602,7 @@ interface ArtifactPanelProps {
   onCreateTerminal?: () => void;
   onRenameTerminal?: (id: string, title: string) => void;
   onRestartTerminal?: (id: string) => void;
+  onTerminalUnavailable?: (id: string, unavailable: boolean) => void;
   /** Open this session's trajectory tab (shown as an empty-state action). */
   onOpenTrajectory?: () => void;
   /**
@@ -613,6 +616,7 @@ interface ArtifactPanelProps {
   onOpenFiles?: () => void;
   onReferenceFile?: (path: string) => void;
   tableComposer?: TableComposer;
+  terminalBridge?: TerminalBridge;
   onOpenWebPreview?: () => void;
   onWebPreviewChange?: (tabId: string, state: WebPreviewState) => void;
   onInsertPreviewContext?: (text: string) => void;
@@ -885,12 +889,14 @@ export function ArtifactPanel({
   onCreateTerminal,
   onRenameTerminal,
   onRestartTerminal,
+  onTerminalUnavailable,
   onOpenTrajectory,
   trajectoryTabId,
   trajectoryNavigation,
   onOpenFiles,
   onReferenceFile,
   tableComposer,
+  terminalBridge,
   onOpenWebPreview,
   onWebPreviewChange,
   onInsertPreviewContext,
@@ -1643,6 +1649,13 @@ export function ArtifactPanel({
               <TerminalPanel
                 terminalId={tab.id}
                 onRestart={onRestartTerminal}
+                onUnavailable={onTerminalUnavailable}
+                bridge={
+                  tab.id === activeTab?.id &&
+                  tab.workspaceCwd === terminalBridge?.cwd
+                    ? terminalBridge
+                    : undefined
+                }
                 cwd={tab.workspaceCwd ?? workspaceCwd}
                 active={tab.id === activeTab?.id}
                 enabled={tab.initialized !== false}
