@@ -786,6 +786,10 @@ export function SessionDetailsContent({
   const backgroundSuffix = session.hasRunningBackgroundTasks
     ? ` · ${t('background.running')}`
     : '';
+  const idleStatus =
+    session.clientCount == null
+      ? t('sessionsOverview.status.idle')
+      : `${t('sessionsOverview.status.idle')} · ${t('sidebar.clients', { count: session.clientCount })}`;
   const status = session.isWaitingForPermission
     ? `${t('sessionsOverview.status.needsApproval')}${backgroundSuffix}`
     : session.isWaitingForUserQuestion
@@ -802,7 +806,9 @@ export function SessionDetailsContent({
                 ? t('sidebar.activeWork')
                 : session.activeWorkState === 'unknown'
                   ? t('sidebar.activityUnknown')
-                  : `${t('sessionsOverview.status.idle')} · ${t('sidebar.clients', { count: session.clientCount ?? 0 })}`;
+                  : session.needsContinuation && !session.backgroundTurn
+                    ? t('sidebar.continuationNeeded')
+                    : idleStatus;
   const statusIconKind = suppressStatusDot
     ? null
     : resolveSidebarSessionStatus(session, completedUnread);
@@ -889,6 +895,35 @@ export function SessionDetailsContent({
           <span>{t('sidebar.archivedAtLabel', { time: archivedAtText })}</span>
         </div>
       )}
+      <div className={styles.sessionDetailsRow}>
+        {statusIconKind ? (
+          <span className={styles.sessionDetailsStatusDot} aria-hidden="true">
+            <SessionStatusIcon kind={statusIconKind} decorative />
+          </span>
+        ) : (
+          <RadioTowerIcon aria-hidden="true" />
+        )}
+        {/* An override replaces the line but must keep naming hidden
+            background work: the row hides that dot in these states. */}
+        <span className="!whitespace-normal font-medium text-foreground [overflow-wrap:anywhere]">
+          {statusLabel ? `${statusLabel}${backgroundSuffix}` : status}
+          {!readOnly &&
+            !session.artifactCountPending &&
+            session.artifactCount != null &&
+            session.artifactCount > 0 &&
+            ` · ${t('chatHeader.openArtifacts', { count: session.artifactCount })}`}
+        </span>
+        {bgStatus.concurrentBackground && !waiting && (
+          <span
+            className={`${styles.sessionBackgroundTag} ${styles.sessionBackgroundTagConcurrent}`}
+            data-web-shell-session-details-concurrent-bg=""
+            aria-hidden="true"
+          >
+            <TerminalIcon size={10} aria-hidden="true" />
+            <span>{t(getSidebarBackgroundTagKeys('concurrent').shortKey)}</span>
+          </span>
+        )}
+      </div>
       {!readOnly && <SessionProgress session={session} />}
       {splitTimeBasis ? (
         <div
@@ -1129,30 +1164,6 @@ export function SessionDetailsContent({
           </div>
         );
       })}
-      <div className={styles.sessionDetailsRow}>
-        {statusIconKind ? (
-          <span className={styles.sessionDetailsStatusDot} aria-hidden="true">
-            <SessionStatusIcon kind={statusIconKind} decorative />
-          </span>
-        ) : (
-          <RadioTowerIcon aria-hidden="true" />
-        )}
-        {/* An override replaces the line but must keep naming hidden
-            background work: the row hides that dot in these states. */}
-        <span>
-          {statusLabel ? `${statusLabel}${backgroundSuffix}` : status}
-        </span>
-        {bgStatus.concurrentBackground && !waiting && (
-          <span
-            className={`${styles.sessionBackgroundTag} ${styles.sessionBackgroundTagConcurrent}`}
-            data-web-shell-session-details-concurrent-bg=""
-            aria-hidden="true"
-          >
-            <TerminalIcon size={10} aria-hidden="true" />
-            <span>{t(getSidebarBackgroundTagKeys('concurrent').shortKey)}</span>
-          </span>
-        )}
-      </div>
       {backgroundOnly && !splitTimeBasis && !waiting && (
         <div
           className={styles.sessionDetailsRow}
@@ -1539,6 +1550,25 @@ export function SessionDetailsTooltip({
             anchorRef.current = node;
           }}
           asChild
+          onFocus={(event) => {
+            if (
+              event.target === event.currentTarget &&
+              event.currentTarget.matches(':focus-visible')
+            ) {
+              openAfterDelay();
+            }
+          }}
+          onBlur={(event) => {
+            if (
+              event.target === event.currentTarget &&
+              !contentRef.current?.contains(event.relatedTarget)
+            ) {
+              dismissForNavigation();
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') cancelOpenTimer();
+          }}
           onPointerEnter={(event) => {
             if (event.pointerType === 'touch') return;
             pointerInsideRef.current = true;
