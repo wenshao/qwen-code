@@ -221,6 +221,7 @@ function groupHeader(label: string): HTMLButtonElement {
 
 beforeEach(() => {
   window.localStorage.clear();
+  window.sessionStorage.clear();
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container.appendChild(document.createElement('div')));

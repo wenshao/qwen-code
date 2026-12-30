@@ -10,7 +10,12 @@ import {
   type DaemonClient,
   type DaemonSessionSummary,
 } from '@qwen-code/sdk/daemon';
-import { sessionMatchesGitQuery, sessionMatchesSource } from './sessionSearch';
+import {
+  exactSessionMatch,
+  prioritizeExactMatches,
+  sessionMatchesGitQuery,
+  sessionMatchesSource,
+} from './sessionSearch';
 import { rememberSessionDisplayName } from '../../session-catalog/session-catalog-store';
 
 export interface SessionSearchEntry {
@@ -600,7 +605,12 @@ export function useSessionSearch({
       );
     });
   return {
-    entries,
+    entries: needle
+      ? prioritizeExactMatches(
+          entries,
+          ({ session }) => exactSessionMatch(session, needle) !== undefined,
+        )
+      : entries,
     loading: current?.loading ?? Boolean(client),
     failed: current?.failed ?? false,
     progress: current?.progress,

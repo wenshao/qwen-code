@@ -16,6 +16,7 @@ import { SESSION_LIST_PAGE_SIZE } from '../../constants/sessions';
 import type { SessionSort } from './session-display-options';
 import {
   activityNeedsAttention,
+  activityState,
   isActivityEligible,
   type ActivityPreferences,
 } from './activity-model';
@@ -208,6 +209,62 @@ export function shouldShowWorkspaceSessionsSkeleton({
     loading ||
     (liveStateEnabled && liveStateAvailable && catalogRequestsEnabled)
   );
+}
+
+export function selectQuietWorkspaceCwds(
+  ordered: readonly DaemonWorkspaceCapability[],
+  queries: readonly SessionCatalogQuery[],
+  snapshots: readonly SessionCatalogSnapshot[],
+  keep: ReadonlySet<string | undefined>,
+  unread: (session: DaemonSessionSummary) => boolean,
+  now: number,
+  visibleSince: number,
+): Set<string> {
+  const quiet = new Set<string>();
+  const byCwd = new Map(
+    queries.map((query, i) => [query.workspaceCwd, snapshots[i]]),
+  );
+  const cutoff = now - 7 * 24 * 60 * 60 * 1000;
+  for (const { cwd, primary, trusted } of ordered.slice(3)) {
+    if (primary || !trusted || keep.has(cwd)) continue;
+    const snapshot = byCwd.get(cwd);
+    const page = snapshot?.page;
+    if (
+      !page ||
+      snapshot.error ||
+      snapshot.stale ||
+      page.liveMergeFailed ||
+      page.nextCursor !== undefined ||
+      page.truncated ||
+      Math.max(snapshot.updatedAt ?? 0, snapshot.liveStateAppliedAt ?? 0) <
+        Math.max(1, visibleSince)
+    )
+      continue;
+    if (
+      page.sessions.every(
+        (session) =>
+          session.workspaceCwd === cwd &&
+          !session.isPinned &&
+          !session.needsContinuation &&
+          !session.pendingPromptCount &&
+          !session.pendingInteractionCount &&
+          !session.retryStatus &&
+          session.activeWorkState !== 'unknown' &&
+          session.activeWorkState !== 'unsupported' &&
+          activityState({
+            key: session.sessionId,
+            session,
+            unread: unread(session),
+          }) === 'idle' &&
+          Date.parse(session.recencyAt ?? session.updatedAt ?? '') < cutoff &&
+          (!session.lastUserPromptAt ||
+            Date.parse(session.lastUserPromptAt) < cutoff) &&
+          (!session.groupSortAt || Date.parse(session.groupSortAt) < cutoff),
+      )
+    )
+      quiet.add(cwd);
+  }
+  return quiet;
 }
 
 export interface LoadedActivityAttentionInput {

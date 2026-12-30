@@ -10,6 +10,8 @@ import type React from 'react';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { I18nProvider } from '../i18n';
+import { ComposerWorkspaceProvider } from './useComposerWorkspace';
+import type { DaemonWorkspaceContextValue } from '../daemon/workspace/types';
 import { WebShellPortalRootContext } from '../portalRoot';
 import {
   getComposerDraftStorageKey,
@@ -34,6 +36,7 @@ const originalMaxTouchPoints = Object.getOwnPropertyDescriptor(
   'maxTouchPoints',
 );
 let container: HTMLDivElement | null = null;
+let runtime: DaemonWorkspaceContextValue | undefined;
 let root: Root | null = null;
 let latest: UseComposerCoreReturn | null = null;
 
@@ -213,30 +216,32 @@ async function mount({
   const render = () => {
     const content = (
       <WebShellPortalRootContext.Provider value={null}>
-        <I18nProvider language="en">
-          <Harness
-            composerInput={currentComposerInput}
-            composerInputVersion={
-              currentComposerInput ? currentComposerInputVersion : undefined
-            }
-            onSubmit={onSubmit}
-            prepareSubmit={prepareSubmit}
-            onInputTextChange={onInputTextChange}
-            commands={currentCommands}
-            skills={currentSkills}
-            allowEmptySlashMenu={currentAllowEmptySlashMenu}
-            disabled={currentDisabled}
-            dialogOpen={currentDialogOpen}
-            sessionId={currentSessionId}
-            atWorkspaceCwd={currentWorkspaceCwd}
-            expanded={currentExpanded}
-            shellModeEnabled={shellModeEnabled}
-            persistFileReferences={persistFileReferences}
-            attachmentsEnabled={currentAttachmentsEnabled}
-            followupState={currentFollowupState}
-            onAcceptFollowup={onAcceptFollowup}
-          />
-        </I18nProvider>
+        <ComposerWorkspaceProvider value={runtime}>
+          <I18nProvider language="en">
+            <Harness
+              composerInput={currentComposerInput}
+              composerInputVersion={
+                currentComposerInput ? currentComposerInputVersion : undefined
+              }
+              onSubmit={onSubmit}
+              prepareSubmit={prepareSubmit}
+              onInputTextChange={onInputTextChange}
+              commands={currentCommands}
+              skills={currentSkills}
+              allowEmptySlashMenu={currentAllowEmptySlashMenu}
+              disabled={currentDisabled}
+              dialogOpen={currentDialogOpen}
+              sessionId={currentSessionId}
+              atWorkspaceCwd={currentWorkspaceCwd}
+              expanded={currentExpanded}
+              shellModeEnabled={shellModeEnabled}
+              persistFileReferences={persistFileReferences}
+              attachmentsEnabled={currentAttachmentsEnabled}
+              followupState={currentFollowupState}
+              onAcceptFollowup={onAcceptFollowup}
+            />
+          </I18nProvider>
+        </ComposerWorkspaceProvider>
       </WebShellPortalRootContext.Provider>
     );
     root!.render(
@@ -310,6 +315,7 @@ function typeText(text: string) {
 }
 
 afterEach(() => {
+  runtime = undefined;
   act(() => root?.unmount());
   container?.remove();
   localStorage.removeItem('qwen-web-shell-history');
@@ -495,6 +501,42 @@ describe('mobile pending draft handoff across workspace switches', () => {
       'carry past an empty record',
     );
     expect(localStorage.getItem(pendingKey('/work/a'))).toBeNull();
+  });
+
+  it('restores same-id drafts only in their own workspace without submitting', async () => {
+    mockTouchDevice();
+    runtime = {
+      baseUrl: 'https://daemon.example',
+      client: { workspaceByCwd: () => ({}) },
+      actions: {},
+      capabilities: {
+        workspaces: ['/work/a', '/work/b'].map((cwd) => ({
+          cwd,
+          trusted: true,
+        })),
+      },
+    } as unknown as DaemonWorkspaceContextValue;
+    const { switchSession, onSubmit } = await mount({
+      sessionId: 'same',
+      atWorkspaceCwd: '/work/a',
+    });
+    typeText('only A');
+    switchSession('same', '/work/b');
+    expect(latest!.getText()).toBe('');
+    typeText('only B');
+    switchSession('same', '/work/a');
+    expect(latest!.getText()).toBe('only A');
+    runtime = { ...runtime, baseUrl: 'https://other.example' };
+    switchSession('same', '/work/a');
+    expect(latest!.getText()).toBe('');
+    runtime = {
+      ...runtime,
+      baseUrl: 'https://daemon.example',
+      capabilities: undefined,
+    };
+    switchSession('same', '/work/a');
+    expect(latest!.getText()).toBe('');
+    expect(onSubmit).not.toHaveBeenCalled();
   });
 
   it('flushes an unsent mobile textarea draft immediately on pagehide', async () => {

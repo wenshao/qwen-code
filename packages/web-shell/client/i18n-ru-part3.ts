@@ -922,6 +922,8 @@ export const RU_PART3: Record<
   'sidebar.filterAll': 'Все',
   'sidebar.restoreDefaults': 'Сбросить настройки',
   'sidebar.recentSessions': 'Недавние',
+  'sidebar.visitBack': 'Назад к предыдущей сессии',
+  'sidebar.visitForward': 'Вперёд к следующей сессии',
   'sidebar.continueWork': 'Продолжить работу',
   'sidebar.recentActivity': 'Недавняя активность',
   'sidebar.standalonePinUnavailable':
@@ -943,6 +945,7 @@ export const RU_PART3: Record<
   'sidebar.manageWorkspaces': 'Управление рабочими областями…',
   'sidebar.collapseAllWorkspaces': 'Свернуть все рабочие области',
   'sidebar.expandAllWorkspaces': 'Развернуть все рабочие области',
+  'sidebar.otherWorkspaces': (v) => `Другие рабочие области (${v?.count ?? 0})`,
   'sidebar.workspaceOrderError':
     'Не удалось загрузить или сохранить порядок рабочих областей. Обновите и повторите.',
   'sidebar.workspaceReadOnly': 'только чтение',

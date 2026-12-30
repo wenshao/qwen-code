@@ -11,7 +11,12 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DaemonClient } from '@qwen-code/sdk/daemon';
 import { markSessionCatalogDeleted } from '../../session-catalog/session-catalog-store';
 import { RecentSessions } from './RecentSessions';
-import { useSessionVisits, type SessionVisit } from './session-visits';
+import { useSessionVisits } from './session-visits';
+
+interface SessionVisit {
+  sessionId: string;
+  workspaceCwd?: string;
+}
 
 vi.mock('../../i18n', () => ({ useI18n: () => ({ t: (key: string) => key }) }));
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
@@ -26,6 +31,7 @@ let container: HTMLDivElement;
 let client: DaemonClient;
 let list: ReturnType<typeof vi.fn>;
 let refreshKey: number;
+let daemon: { baseUrl: string; token: string } | undefined;
 
 function Sidebar({
   visit,
@@ -51,7 +57,7 @@ function Sidebar({
         ? { kind: 'workspace', cwd: visit.workspaceCwd }
         : { kind: 'standalone' },
     },
-    { active: true, workspaces, includeStandalone: true },
+    { active: true, workspaces, includeStandalone: true, daemon },
   );
   return (
     <RecentSessions
@@ -88,6 +94,8 @@ async function render(visit?: SessionVisit, selection = false, trusted = true) {
 
 beforeEach(() => {
   window.localStorage.clear();
+  sessionStorage.clear();
+  daemon = undefined;
   container = document.createElement('div');
   root = createRoot(container);
   list = vi.fn().mockResolvedValue({
@@ -102,6 +110,37 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   vi.restoreAllMocks();
+});
+
+it('restores only current catalog matches in the same tab and daemon scope', async () => {
+  daemon = { baseUrl: 'https://daemon.example/private', token: 'credential' };
+  await render(one);
+  await render(two);
+  await act(async () => root.render(null));
+  client = { ...client } as DaemonClient;
+  expect(await render()).toEqual(['/two:0', '/one:0']);
+  expect(JSON.stringify(sessionStorage)).not.toMatch(
+    /daemon.example|credential|\/one|\/two|"0"/,
+  );
+  expect(await render(undefined, false, false)).toEqual(['/one:0']);
+  daemon = { ...daemon, token: 'different' };
+  await render();
+  expect(container.textContent).not.toContain('sidebar.continueWork');
+});
+
+it('ignores malformed tab data and continues in memory when writes fail', async () => {
+  daemon = { baseUrl: 'https://daemon.example', token: 'credential' };
+  await render(one);
+  await act(async () => root.render(null));
+  const key = Object.keys(sessionStorage).find((k) =>
+    k.startsWith('qwen.sidebar.visits:'),
+  )!;
+  sessionStorage.setItem(key, '{');
+  vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new Error('blocked');
+  });
+  expect(await render(two)).toEqual(['/two:0']);
+  expect(await render(one)).toEqual(['/one:0', '/two:0']);
 });
 
 const one = { sessionId: '0', workspaceCwd: '/one' };

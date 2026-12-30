@@ -20,6 +20,8 @@ import type {
   SessionSnapshot,
 } from '../components/session-reading';
 import { McpAppGeneratedUiOwnerContext } from '../mcpAppHostContext';
+import { useOptionalWorkspaceRuntime } from '../utils/workspace-context';
+import { restoreDigest, sessionRestoreScope } from './session-restore';
 
 const MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
@@ -76,6 +78,57 @@ export class RecentSessions {
   }
 }
 
+function readAnchor(key: string): SessionSnapshot | undefined {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+    if (
+      !saved ||
+      typeof saved.record !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(saved.record) ||
+      !Number.isFinite(saved.offset) ||
+      Math.abs(saved.offset) > 1_000_000 ||
+      !Number.isFinite(saved.height) ||
+      saved.height <= 0 ||
+      saved.height > 100_000
+    )
+      return;
+    return {
+      messages: [],
+      position: {
+        folds: new Map(),
+        anchor: {
+          key: '',
+          recordDigest: saved.record,
+          offset: saved.offset,
+          height: saved.height,
+        },
+      },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function saveAnchor(key: string, snapshot?: SessionSnapshot) {
+  const anchor = snapshot?.position.anchor;
+  try {
+    if (anchor?.recordId) {
+      sessionStorage.setItem(
+        key,
+        JSON.stringify({
+          record: restoreDigest(anchor.recordId),
+          offset: anchor.offset,
+          height: anchor.height,
+        }),
+      );
+    } else {
+      sessionStorage.removeItem(key);
+    }
+  } catch {
+    // The in-memory preview remains available.
+  }
+}
+
 export function useRecentSession(
   connection: DaemonConnectionState,
   blocks: readonly DaemonTranscriptBlock[],
@@ -88,17 +141,34 @@ export function useRecentSession(
   const cache = useMemo(() => new RecentSessions(scopeId), [scopeId]);
   const { sessionId, workspaceCwd, sessionContext, status, loadingTranscript } =
     connection;
-  const context = JSON.stringify([sessionContext?.kind, workspaceCwd]);
+  const runtime = useOptionalWorkspaceRuntime();
+  const cwd =
+    sessionContext?.kind === 'workspace'
+      ? sessionContext.cwd
+      : sessionContext
+        ? undefined
+        : workspaceCwd;
+  const scope =
+    runtime && sessionId && (cwd || sessionContext?.kind === 'standalone')
+      ? sessionRestoreScope(runtime, cwd, sessionId)
+      : undefined;
+  const key = scope && `qwen.reading:v1:${scope}`;
+  const canRestore = !connection.missingSession && (!runtime || !!scope);
+  const context = JSON.stringify([sessionContext?.kind, cwd, scope]);
   const [, refresh] = useReducer((n: number) => n + 1, 0);
   const visit = useMemo(() => {
-    if (!cache.scopeId || !sessionId) return undefined;
-    const preview = cache.get(sessionId, context);
+    if (!cache.scopeId || !sessionId || !canRestore) return undefined;
+    const preview =
+      cache.get(sessionId, context) ?? (key ? readAnchor(key) : undefined);
     const reading: SessionReading = {
       initial: preview?.position,
-      save: (snapshot) => cache.save(sessionId, context, snapshot),
+      save: (snapshot) => {
+        cache.save(sessionId, context, snapshot);
+        if (key) saveAnchor(key, snapshot);
+      },
     };
     return { reading, preview, pages: 0 };
-  }, [cache, context, sessionId]);
+  }, [cache, context, sessionId, key, canRestore]);
 
   useLayoutEffect(
     () =>
@@ -114,24 +184,32 @@ export function useRecentSession(
         cache.forget(event.sessionId);
         if (visit && (!event.sessionId || event.sessionId === sessionId)) {
           // A terminal event can arrive before React unmounts the outgoing list.
+          if (key) saveAnchor(key);
           visit.reading.save = undefined;
           visit.preview = undefined;
           refresh();
         }
       }),
-    [cache, visit, sessionId, subscribe],
+    [cache, visit, sessionId, subscribe, key],
   );
 
   const ready = status === 'connected' && !loadingTranscript;
-  const record = visit?.preview?.position.anchor?.recordId;
+  const anchor = visit?.preview?.position.anchor;
   const needsHistory =
     ready &&
-    record &&
+    visit &&
+    (anchor?.recordId || anchor?.recordDigest) &&
     history.hasMore &&
     !history.capacityReached &&
     !history.paginationError &&
     blocks.length > 0 &&
-    !blocks.some((block) => block.sourceRecordIds?.includes(record)) &&
+    !blocks.some((block) =>
+      block.sourceRecordIds?.some((record) =>
+        anchor.recordDigest
+          ? restoreDigest(record) === anchor.recordDigest
+          : record === anchor.recordId,
+      ),
+    ) &&
     (history.loading || visit.pages < WEB_SHELL_HISTORICAL_MAX_PAGES);
   useEffect(() => {
     if (!needsHistory || history.loading || !visit) return;

@@ -3100,6 +3100,8 @@ ${v.url}`
   'sidebar.filterAll': 'すべて',
   'sidebar.restoreDefaults': 'デフォルトに戻す',
   'sidebar.recentSessions': '最近',
+  'sidebar.visitBack': '前のセッションに戻る',
+  'sidebar.visitForward': '次のセッションに進む',
   'sidebar.continueWork': '作業を再開',
   'sidebar.recentActivity': '最近のアクティビティ',
   'sidebar.standalonePinUnavailable':
@@ -3121,6 +3123,8 @@ ${v.url}`
   'sidebar.manageWorkspaces': 'ワークスペースを管理…',
   'sidebar.collapseAllWorkspaces': 'すべてのワークスペースを折りたたむ',
   'sidebar.expandAllWorkspaces': 'すべてのワークスペースを展開',
+  'sidebar.otherWorkspaces': (v) =>
+    `その他のワークスペース（${v?.count ?? 0}）`,
   'sidebar.workspaceOrderError':
     'ワークスペースの並び順を読み込みまたは保存できませんでした。再読み込みして、もう一度お試しください。',
   'sidebar.workspaceReadOnly': '読み取り専用',

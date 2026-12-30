@@ -30,7 +30,7 @@ import {
   writeWorkspaceExpanded,
 } from './workspaceExpansion';
 import { SessionList } from './SessionList';
-import type { SessionVisit } from './session-visits';
+import { restoreDigest } from '../../hooks/session-restore';
 import type { SessionSort } from './SessionSortMenu';
 import { sessionFamilyEntries } from './session-family-time';
 import {
@@ -537,7 +537,7 @@ async function readBatchedWorkspacePages(
 }
 
 interface RecentSessionsProps {
-  visits?: readonly SessionVisit[];
+  visits?: readonly string[];
   visitSlot?: HTMLDivElement | null;
   sortBy?: SessionSort;
   groupByParent?: boolean;
@@ -1041,10 +1041,8 @@ export function RecentSessions({
               ? previous.entries.filter(
                   ({ workspaceCwd, session }) =>
                     partial.has(workspaceCwd) &&
-                    currentVisits.some(
-                      (visit) =>
-                        visit.workspaceCwd === workspaceCwd &&
-                        visit.sessionId === session.sessionId,
+                    currentVisits.includes(
+                      restoreDigest(workspaceCwd, session.sessionId),
                     ) &&
                     !allEntries.some(
                       (entry) =>
@@ -1182,14 +1180,20 @@ export function RecentSessions({
     key: JSON.stringify([entry.workspaceCwd, entry.session.sessionId]),
     node: renderSession(entry, isAmbiguousEntry(entry)),
   });
+  const visitEntries = useMemo(() => {
+    const matches = new Map<string, RecentSessionEntry>();
+    if (visits.length) {
+      for (const entry of rawEntries) {
+        const id = restoreDigest(entry.workspaceCwd, entry.session.sessionId);
+        if (visits.includes(id)) matches.set(id, entry);
+      }
+    }
+    return matches;
+  }, [rawEntries, visits]);
   const visitRows =
     expanded && !selectionMode
-      ? visits.flatMap(({ sessionId, workspaceCwd }) => {
-          const entry = rawEntries.find(
-            (item) =>
-              item.workspaceCwd === workspaceCwd &&
-              item.session.sessionId === sessionId,
-          );
+      ? visits.flatMap((id) => {
+          const entry = visitEntries.get(id);
           if (
             !entry ||
             !inScope(entry) ||

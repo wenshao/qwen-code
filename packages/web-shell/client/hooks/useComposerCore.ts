@@ -1395,9 +1395,18 @@ export function useComposerCore(
       ? undefined
       : legacyShellHistoryStorageKey;
   // A continuation must not consume or overwrite the workspace's ordinary draft.
-  const composerDraftStorageKey = continuationDraft
-    ? undefined
-    : getComposerDraftStorageKey(sessionId, storageScopeKey);
+  const composerDraftStorageKey =
+    continuationDraft ||
+    (workspace &&
+      sessionId &&
+      !atWorkspaceCwd &&
+      composerScopeKey !== 'standalone')
+      ? undefined
+      : getComposerDraftStorageKey(
+          sessionId,
+          sessionId ? atWorkspaceCwd : storageScopeKey,
+          workspace,
+        );
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   // Mobile textarea backend (#5958). When active, no EditorView is ever

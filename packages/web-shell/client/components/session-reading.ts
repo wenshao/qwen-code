@@ -6,13 +6,20 @@
 
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import type { Message } from '../adapters/types';
+import { restoreDigest } from '../hooks/session-restore';
 
 const TAIL_MESSAGES = 16;
 const READING_MESSAGES = 24;
 const LEADING_MESSAGES = 4;
 
 interface ReadingPosition {
-  anchor?: { key: string; recordId?: string; offset: number; height: number };
+  anchor?: {
+    key: string;
+    recordId?: string;
+    recordDigest?: string;
+    offset: number;
+    height: number;
+  };
   folds: ReadonlyMap<string, boolean>;
 }
 
@@ -105,19 +112,29 @@ export function useSessionReading(
   });
   useLayoutEffect(() => {
     const list = container.current;
-    return () => {
+    const savePosition = () => {
       const current = latest.current;
       const save = current.reading?.save;
       if (save && current.messages.length && list?.clientHeight) {
         save(capture(list, current.messages, current.overrides));
       }
     };
+    window.addEventListener('pagehide', savePosition);
+    return () => {
+      window.removeEventListener('pagehide', savePosition);
+      savePosition();
+    };
   }, [container]);
 
   const [target] = useState(() => {
     const anchor = reading?.initial?.anchor;
     if (!anchor) return;
-    const message = messages.find((m) => identity(m) === anchor.key);
+    const message = messages.find((m) =>
+      anchor.recordDigest
+        ? m.sourceRecordIds?.[0] &&
+          restoreDigest(m.sourceRecordIds[0]) === anchor.recordDigest
+        : identity(m) === anchor.key,
+    );
     if (!message) return;
     const index = rowForMessage(message.id);
     if (index < 0) return;

@@ -2400,6 +2400,8 @@ export const AR_INTERACTIVE_MESSAGES: Record<string, ArMessageValue> = {
   'sidebar.filterAll': 'الكل',
   'sidebar.restoreDefaults': 'استعادة الافتراضيات',
   'sidebar.recentSessions': 'الأخيرة',
+  'sidebar.visitBack': 'الرجوع إلى الجلسة السابقة',
+  'sidebar.visitForward': 'التقدم إلى الجلسة التالية',
   'sidebar.continueWork': 'متابعة العمل',
   'sidebar.recentActivity': 'النشاط الأخير',
   'sidebar.standalonePinUnavailable':
@@ -2421,6 +2423,7 @@ export const AR_INTERACTIVE_MESSAGES: Record<string, ArMessageValue> = {
   'sidebar.manageWorkspaces': 'إدارة مساحات العمل…',
   'sidebar.collapseAllWorkspaces': 'طي جميع مساحات العمل',
   'sidebar.expandAllWorkspaces': 'توسيع جميع مساحات العمل',
+  'sidebar.otherWorkspaces': (v) => `مساحات عمل أخرى (${v?.count ?? 0})`,
   'sidebar.workspaceOrderError':
     'تعذر تحميل ترتيب مساحات العمل أو حفظه. أعد التحميل وحاول مرة أخرى.',
   'sidebar.workspaceReadOnly': 'للقراءة فقط',

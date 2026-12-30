@@ -3174,6 +3174,8 @@ Write the explanation as a self-contained single-file HTML (inline CSS, no exter
   'sidebar.filterAll': 'All',
   'sidebar.restoreDefaults': 'Restore defaults',
   'sidebar.recentSessions': 'Recent',
+  'sidebar.visitBack': 'Back to previous session',
+  'sidebar.visitForward': 'Forward to next session',
   'sidebar.continueWork': 'Resume',
   'sidebar.recentActivity': 'Recent activity',
   'sidebar.standalonePinUnavailable':
@@ -3195,6 +3197,7 @@ Write the explanation as a self-contained single-file HTML (inline CSS, no exter
   'sidebar.manageWorkspaces': 'Manage workspaces…',
   'sidebar.collapseAllWorkspaces': 'Collapse all workspaces',
   'sidebar.expandAllWorkspaces': 'Expand all workspaces',
+  'sidebar.otherWorkspaces': (v) => `Other workspaces (${v?.count ?? 0})`,
   'sidebar.workspaceOrderError':
     'Could not load or save workspace order. Reload and try again.',
   'sidebar.workspaceReadOnly': 'read-only',

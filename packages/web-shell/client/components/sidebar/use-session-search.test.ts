@@ -101,6 +101,42 @@ afterEach(async () => {
 });
 
 describe('useSessionSearch', () => {
+  it('promotes exact switch targets before and after content hits arrive', async () => {
+    const initialSessions = [
+      { ...session('same'), displayName: 'around 42', updatedAt: '2026-03-01' },
+      { ...session('same', '/b'), displayName: '42' },
+      { ...session('pr'), prs: [{ number: 42, url: '/42' }] },
+      { ...session('branch'), branch: { name: '42', baseBranch: 'main' } },
+      {
+        ...session('tree'),
+        worktree: { branch: 'other', slug: '42', path: '/wt' },
+      },
+      session('42-id'),
+      session('mid-42'),
+      session('42-hidden', '/untrusted'),
+    ];
+    searchWorkspaceSessions.mockResolvedValueOnce({
+      results: [
+        {
+          session: { ...session('body'), updatedAt: '2026-04-01' },
+          snippet: 'found 42',
+        },
+      ],
+    });
+    await render({ query: ' 42 ', initialSessions });
+    const ids = () =>
+      result.entries.map(
+        ({ session, workspaceCwd }) => `${workspaceCwd}:${session.sessionId}`,
+      );
+    const exact = ['/b:same', '/a:pr', '/a:branch', '/a:tree', '/a:42-id'];
+    expect(ids()).toEqual([...exact, '/a:same', '/a:mid-42']);
+    await advance();
+    expect(ids()).toEqual([...exact, '/a:body', '/a:same', '/a:mid-42']);
+    expect(result.entries[5]?.snippet).toBe('found 42');
+    await render({ query: '42', initialSessions, scope: 'current' });
+    expect(ids()).not.toContain('/b:same');
+  });
+
   it.each([true, false])(
     'uses the SDK route for qualified=%s',
     async (qualified) => {

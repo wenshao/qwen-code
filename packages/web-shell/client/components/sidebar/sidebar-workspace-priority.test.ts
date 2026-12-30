@@ -20,6 +20,7 @@ import {
   hasLoadedSidebarActivityAttention,
   orderLiveStateWorkspaceCwds,
   selectSecondaryPinnedWorkspaceCwds,
+  selectQuietWorkspaceCwds,
   shouldLoadPrimaryPinnedFallback,
   shouldShowWorkspaceSessionsSkeleton,
 } from './sidebar-workspace-priority';
@@ -91,6 +92,62 @@ const expectAttention = (
   overrides: Partial<Parameters<typeof hasLoadedSidebarActivityAttention>[0]>,
 ) => expect(attention(overrides)).toBe(expected);
 describe('sidebar-workspace-priority', () => {
+  it('only folds confirmed quiet projects beyond the working set, matching query order', () => {
+    const now = Date.now();
+    const old = '2020-01-01T00:00:00Z';
+    const snapshots = new Map<string, SessionCatalogSnapshot>();
+    const add = (
+      cwd: string,
+      extra: Partial<DaemonSessionSummary> = {},
+      snapshot: Partial<SessionCatalogSnapshot> = {},
+    ) => {
+      snapshots.set(
+        cwd,
+        freshSnap(
+          [makeSession('same-id', cwd, { updatedAt: old, ...extra })],
+          snapshot,
+        )[0],
+      );
+    };
+    for (const cwd of [
+      'first',
+      'second',
+      'third',
+      'current',
+      'quiet',
+      'unread',
+      'primary',
+    ])
+      add(cwd);
+    add('pinned', { isPinned: true });
+    add('recent', { updatedAt: new Date(now).toISOString() });
+    add('running', { hasRunningBackgroundTasks: true });
+    add('approval', { isWaitingForPermission: true });
+    add('question', { isWaitingForUserQuestion: true });
+    add('resume', { needsContinuation: true });
+    add('unknown', { updatedAt: undefined });
+    add('bad', { updatedAt: 'invalid' });
+    add('error', {}, { error: new Error() });
+    add('stale', {}, { stale: true });
+    add('expired', {}, { updatedAt: 1 });
+    add('partial', {}, emptySnapshot({ nextCursor: 'more' }));
+    add('truncated', {}, emptySnapshot({ truncated: true }));
+    add('failed', {}, emptySnapshot({ liveMergeFailed: true }));
+    add('empty', {}, emptySnapshot());
+    const projects = [...snapshots.keys(), 'missing'].map((cwd) =>
+      makeWorkspace(cwd, cwd, cwd === 'primary'),
+    );
+    const quiet = selectQuietWorkspaceCwds(
+      projects,
+      queriesFor(...[...snapshots.keys()].reverse()),
+      [...snapshots.values()].reverse(),
+      new Set(['current']),
+      (s) => s.workspaceCwd === 'unread',
+      now,
+      2,
+    );
+    expect([...quiet]).toEqual(['quiet', 'empty']);
+  });
   afterEach(() => {
     window.localStorage.clear();
   });
