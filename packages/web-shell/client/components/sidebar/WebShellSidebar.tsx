@@ -231,11 +231,12 @@ import type { SessionStackInfo } from './session-stack';
 import type { ManagedWorkspaceImportSidebarActions } from '../managed/useLocalWorkspaceManagedImport';
 import { deriveSidebarStacks } from './session-stack-map';
 import { WorkspaceMenu, type WorkspaceMenuActions } from './WorkspaceMenu';
+import { moveWorkspace, orderWorkspaces } from './workspaceOrder';
 import {
-  moveWorkspace,
-  orderWorkspaces,
-  reorderWorkspace,
-} from './workspaceOrder';
+  WorkspaceList,
+  WorkspaceListItem,
+  type WorkspaceDrag,
+} from './WorkspaceList';
 import { useWorkspaceOrder } from './useWorkspaceOrder';
 import { WorkspaceRenameDialog } from './WorkspaceRenameDialog';
 import {
@@ -2257,11 +2258,9 @@ export function WebShellSidebar({
   useEffect(() => {
     if (workspaceExpansionRequest) setWorkspaceExpansionRequest(undefined);
   }, [workspaceExpansionRequest]);
-  const [workspaceDrag, setWorkspaceDrag] = useState<{
-    cwd: string;
-    targetCwd?: string;
-    after: boolean;
-  } | null>(null);
+  const [workspaceDrag, setWorkspaceDrag] = useState<WorkspaceDrag | null>(
+    null,
+  );
   const workspaceDragStartRef = useRef<
     | {
         timer: number;
@@ -10996,18 +10995,14 @@ export function WebShellSidebar({
                 >
                   {!hideProjectHeader && <WorkspaceHostHeading />}
                   <div className={styles.workspacePicker}>
-                    <div
-                      className={styles.workspaceList}
-                      onDragEnterCapture={(event) => {
-                        if (
-                          quietWorkspaces?.size &&
-                          event.dataTransfer.types?.includes(
-                            'application/x-qwen-session-move',
-                          )
-                        ) {
-                          setExpandedOtherScope(workspaceOrderScope);
-                        }
-                      }}
+                    <WorkspaceList
+                      quietCount={quietWorkspaces?.size ?? 0}
+                      expanded={othersExpanded}
+                      onExpandedChange={(expanded) =>
+                        setExpandedOtherScope(
+                          expanded ? workspaceOrderScope : undefined,
+                        )
+                      }
                     >
                       {activityDateMode && (
                         <ActivityDateSessions
@@ -11027,69 +11022,17 @@ export function WebShellSidebar({
                         />
                       )}
                       {renderedProjectWorkspaces.map((ws) => (
-                        <div
+                        <WorkspaceListItem
                           key={ws.id}
-                          data-sidebar-workspace={ws.cwd}
+                          cwd={ws.cwd}
                           hidden={
                             !othersExpanded && quietWorkspaces?.has(ws.cwd)
                           }
-                          className={cx(
-                            workspaceDrag?.cwd !== ws.cwd &&
-                              workspaceDrag?.targetCwd === ws.cwd &&
-                              (workspaceDrag.after
-                                ? styles.workspaceDropAfter
-                                : styles.workspaceDropBefore),
-                          )}
-                          onDragOver={(event) => {
-                            if (!workspaceDrag || !canReorderWorkspaces) return;
-                            event.preventDefault();
-                            event.dataTransfer.dropEffect = 'move';
-                            const bounds =
-                              event.currentTarget.getBoundingClientRect();
-                            const after =
-                              event.clientY > bounds.top + bounds.height / 2;
-                            if (
-                              workspaceDrag.targetCwd !== ws.cwd ||
-                              workspaceDrag.after !== after
-                            ) {
-                              setWorkspaceDrag({
-                                ...workspaceDrag,
-                                targetCwd: ws.cwd,
-                                after,
-                              });
-                            }
-                          }}
-                          onDragLeave={(event) => {
-                            if (
-                              event.relatedTarget instanceof Node &&
-                              event.currentTarget.contains(event.relatedTarget)
-                            ) {
-                              return;
-                            }
-                            if (workspaceDrag?.targetCwd !== ws.cwd) return;
-                            setWorkspaceDrag({
-                              ...workspaceDrag,
-                              targetCwd: undefined,
-                            });
-                          }}
-                          onDrop={(event) => {
-                            if (!workspaceDrag || !canReorderWorkspaces) return;
-                            event.preventDefault();
-                            const bounds =
-                              event.currentTarget.getBoundingClientRect();
-                            const next = reorderWorkspace(
-                              orderedProjectWorkspaces.map(
-                                (entry) => entry.cwd,
-                              ),
-                              workspaceDrag.cwd,
-                              ws.cwd,
-                              event.clientY > bounds.top + bounds.height / 2,
-                            );
-                            if (next) {
-                              void saveOrder(next);
-                            }
-                            setWorkspaceDrag(null);
-                          }}
+                          drag={workspaceDrag}
+                          setDrag={setWorkspaceDrag}
+                          canReorder={canReorderWorkspaces}
+                          workspaces={orderedProjectWorkspaces}
+                          saveOrder={saveOrder}
                         >
                           <WorkspaceSection
                             sortBy={requestSort}
@@ -11724,22 +11667,9 @@ export function WebShellSidebar({
                               {body}
                             </SessionList>
                           ) : null}
-                        </div>
+                        </WorkspaceListItem>
                       ))}
-                      {quietWorkspaces && quietWorkspaces.size > 0 && (
-                        <SidebarSectionHeader
-                          label={t('sidebar.otherWorkspaces', {
-                            count: quietWorkspaces.size,
-                          })}
-                          expanded={othersExpanded}
-                          onToggle={() =>
-                            setExpandedOtherScope(
-                              othersExpanded ? undefined : workspaceOrderScope,
-                            )
-                          }
-                        />
-                      )}
-                    </div>
+                    </WorkspaceList>
                   </div>
                 </div>
                 {!hideProjectHeader && workspaceFilter === 'all' && (
