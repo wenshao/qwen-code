@@ -2711,6 +2711,7 @@ export function registerSessionRoutes(
           baseBranch?: string;
         }
       | undefined;
+    let checkoutDecision: string | undefined;
     let originalBranch: string | undefined;
     let originalHeadCommit: string | undefined;
     let worktreeBaseCommit: string | undefined;
@@ -3115,7 +3116,14 @@ export function registerSessionRoutes(
         // Standby worktrees only serve the default detached-at-HEAD flow:
         // an explicit baseRef must not carry dirty state, and an explicit
         // branch name cannot come from the pool's slug-derived branch.
+        const { lazy, refusal: lazyRefusal } = wtInit.resolveLazyRequest(
+          wtReq,
+          runtime,
+          worktreeRootParsed.isDefault,
+          source,
+        );
         const canUseStandby =
+          !lazy &&
           worktreeStandbyPools !== undefined &&
           worktreeStandbyPools.size > 0 &&
           runtime.trusted &&
@@ -3133,13 +3141,18 @@ export function registerSessionRoutes(
           : null;
         const wtResult = claimed
           ? { success: true as const, ...claimed }
-          : await wtService.createUserWorktree(slug, createBaseRef, {
-              carryDirtyState,
-              detached: createOptions.branch === undefined,
-              ...(createOptions.branch !== undefined
-                ? { branchName: createOptions.branch }
-                : {}),
-            });
+          : await wtService.createUserWorktree(
+              slug,
+              lazy ? worktreeBaseCommit : createBaseRef,
+              {
+                ...(lazy ? { lazy: true } : {}),
+                carryDirtyState,
+                detached: createOptions.branch === undefined,
+                ...(createOptions.branch !== undefined
+                  ? { branchName: createOptions.branch }
+                  : {}),
+              },
+            );
         if (!wtResult.success || !wtResult.worktree) {
           wtInit.retireUnusedWorktreePreheat(runtime.bridge, coldPreheatHandle);
           if (
@@ -3162,6 +3175,11 @@ export function registerSessionRoutes(
           res.status(500).json({ error, code: 'worktree_create_failed' });
           return;
         }
+        checkoutDecision = wtInit.readWorktreeCheckoutDecision(
+          wtReq['lazy'] === true,
+          wtResult,
+          lazyRefusal,
+        );
         worktreeMeta = {
           slug,
           path: wtResult.worktree.path,
@@ -3363,6 +3381,7 @@ export function registerSessionRoutes(
         );
       };
       if (daemonLog) {
+        wtInit.logLazyCheckout(daemonLog, checkoutDecision, session.sessionId);
         daemonLog.info(
           session.attached ? 'session attached' : 'session spawned',
           { sessionId: session.sessionId, clientId: session.clientId },
@@ -4377,9 +4396,7 @@ export function registerSessionRoutes(
           const sessionService = createWorkspaceRuntimeSessionService(runtime);
           await runtime.waitForBranchWorktreeRecovery?.();
           runtime.generationGuard?.assertOpen();
-          if (runtime.bridge.getSessionSummary(sessionId).hasActivePrompt) {
-            throw new BranchWhilePromptActiveError(sessionId);
-          }
+          wtInit.assertSessionBranchIdle(runtime.bridge, sessionId);
           const snapshot =
             runtime.bridge.getSessionExecutionSnapshot(sessionId);
           const base = await resolveBranchWorktreeBaseCheckout({
@@ -4427,6 +4444,7 @@ export function registerSessionRoutes(
               let worktreeCreated = false;
               let markerCreated = false;
               let mutationDispatched = false;
+              let branchFence: wtInit.BranchRouteFence | undefined;
               let published: BridgePersistedBranchedSession | undefined;
               let restored: BridgeBranchedSession | undefined;
               const worktreeService = new GitWorktreeService(base.repoTop, {
@@ -4591,6 +4609,15 @@ export function registerSessionRoutes(
                   );
                   return;
                 }
+                branchFence = await wtInit.armBranchWorktreeBaseFence({
+                  runtime,
+                  sessionId,
+                  sessionService,
+                  base,
+                  worktreeRoot: branchWorktreeRoot.normalized,
+                  res,
+                });
+                if (!branchFence) return;
                 journal = await createBranchWorktreeJournal({
                   journalPath,
                   targetSessionId,
@@ -4727,6 +4754,7 @@ export function registerSessionRoutes(
                 );
                 runtime.generationGuard?.assertOpen();
                 mutationDispatched = true;
+                branchFence?.releaseBarrier();
                 published = (await runtime.bridge.branchSession(
                   sessionId,
                   {
@@ -4906,6 +4934,7 @@ export function registerSessionRoutes(
                 }
                 return;
               } finally {
+                branchFence?.release();
                 reservation?.release();
               }
             },
