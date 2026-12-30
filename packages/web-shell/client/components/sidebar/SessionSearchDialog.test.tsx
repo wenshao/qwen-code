@@ -175,6 +175,39 @@ it('navigates results and opens the selected workspace even when IDs collide', a
   }
 });
 
+it('shows the exact PR beside the transcript and opens its workspace', async () => {
+  const entry = search.entries[1]!;
+  entry.session.prs = [{ number: 42, url: '/42' }];
+  entry.snippet = 'mentions #42';
+  search.entries = [entry];
+  await render();
+  await type('#42');
+  const selected = portal.querySelector(
+    '[role="option"][aria-selected="true"]',
+  );
+  expect(selected?.textContent).toContain('PR #42');
+  expect(selected?.textContent).toContain('mentions #42');
+  await key('Enter');
+  expect(props.onSelect).toHaveBeenCalledWith(entry);
+});
+
+it('promotes managed ID prefixes over substring hits for Enter', async () => {
+  search.entries = [];
+  const onSelect = vi.fn();
+  await render({
+    managedCandidates: [
+      { title: 'about abc', sessionId: 'other', onSelect: vi.fn() },
+      { title: 'Target', sessionId: 'abc-123', onSelect },
+    ],
+  });
+  await type('ABC');
+  expect(
+    portal.querySelector('[aria-selected="true"][role="option"]')?.textContent,
+  ).toContain('abc-123');
+  await key('Enter');
+  expect(onSelect).toHaveBeenCalledOnce();
+});
+
 it('leaves modified arrow keys to the text input', async () => {
   await render();
   expect((await key('ArrowDown', { shiftKey: true })).defaultPrevented).toBe(

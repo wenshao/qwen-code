@@ -7,6 +7,37 @@
 import type { DaemonSessionSummary } from '@qwen-code/sdk/daemon';
 import { isWebShellSessionSource } from '../../constants/sessions';
 
+function matchesNumber(number: number, query: string): boolean {
+  return query === String(number) || query === `#${number}`;
+}
+
+export function exactSessionMatch(
+  session: DaemonSessionSummary,
+  query: string,
+): 'title' | 'pr' | 'branch' | 'worktree' | 'id' | undefined {
+  if (!query) return undefined;
+  if (session.displayName?.trim().toLowerCase() === query) return 'title';
+  if (session.prs?.some((pr) => matchesNumber(pr.number, query))) return 'pr';
+  if (
+    session.branch?.name.toLowerCase() === query ||
+    session.worktree?.branch?.toLowerCase() === query
+  )
+    return 'branch';
+  if (session.worktree?.slug.toLowerCase() === query) return 'worktree';
+  if (session.sessionId.toLowerCase().startsWith(query)) return 'id';
+  return undefined;
+}
+
+export function prioritizeExactMatches<T>(
+  items: T[],
+  exact: (item: T) => boolean,
+): T[] {
+  const first: T[] = [];
+  const rest: T[] = [];
+  for (const item of items) (exact(item) ? first : rest).push(item);
+  return first.concat(rest);
+}
+
 // Sidebar search matches git context beyond the label: PR number and the
 // numbers of the issues a bound PR closes (with or without '#'), branch name,
 // and worktree slug. `query` must already be lowercased.
@@ -14,11 +45,9 @@ export function sessionMatchesGitQuery(
   session: DaemonSessionSummary,
   query: string,
 ): boolean {
-  const matchesNumber = (number: number): boolean =>
-    query === String(number) || query === `#${number}`;
   for (const pr of session.prs ?? []) {
-    if (matchesNumber(pr.number)) return true;
-    if ((pr.issues ?? []).some((issue) => matchesNumber(issue.number))) {
+    if (matchesNumber(pr.number, query)) return true;
+    if ((pr.issues ?? []).some((issue) => matchesNumber(issue.number, query))) {
       return true;
     }
   }

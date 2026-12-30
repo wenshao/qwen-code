@@ -7,6 +7,7 @@
 import { describe, it, expect } from 'vitest';
 import type { DaemonSessionSummary } from '@qwen-code/sdk/daemon';
 import {
+  exactSessionMatch,
   mergeSessionContentHits,
   sessionMatchesGitQuery,
   sessionMatchesSource,
@@ -21,6 +22,29 @@ function session(
     ...overrides,
   };
 }
+
+describe('exactSessionMatch', () => {
+  it('distinguishes a bound PR from a linked issue and partial numbers', () => {
+    const row = session({
+      prs: [{ number: 123, url: '/123', issues: [{ number: 7, url: '/7' }] }],
+    });
+    expect(exactSessionMatch(row, '#123')).toBe('pr');
+    expect(exactSessionMatch(row, '#7')).toBeUndefined();
+    expect(exactSessionMatch(row, '12')).toBeUndefined();
+  });
+
+  it('folds case without promoting partial branches or empty queries', () => {
+    const row = session({
+      displayName: '  Title ',
+      worktree: { branch: 'Fix/CI', slug: 'Tree', path: '/wt' },
+    });
+    expect(exactSessionMatch(row, 'title')).toBe('title');
+    expect(exactSessionMatch(row, 'fix/ci')).toBe('branch');
+    expect(exactSessionMatch(row, 'tree')).toBe('worktree');
+    expect(exactSessionMatch(row, 'ci')).toBeUndefined();
+    expect(exactSessionMatch(row, '')).toBeUndefined();
+  });
+});
 
 describe('sessionMatchesGitQuery', () => {
   it('matches any bound PR number with and without #', () => {

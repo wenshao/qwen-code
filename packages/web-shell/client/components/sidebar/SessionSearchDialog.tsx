@@ -28,7 +28,9 @@ import { useThemePresets } from '../../themeContext';
 import { isItemVisible } from '../../settings';
 import { useListboxKeyboard } from '../../hooks/useListboxKeyboard';
 import { SearchDialogShell } from '../../sidebar-core/SearchDialogShell';
+import { exactSessionMatch, prioritizeExactMatches } from './sessionSearch';
 import {
+  foldManagedSearchCase,
   matchesManagedSearchQuery,
   type ManagedSidebarSearchCandidate,
 } from '../managed/managed-sidebar-bridge';
@@ -292,6 +294,27 @@ export function SessionSearchDialog({
   const trimmed = query.trim();
   const normalizedQuery = trimmed.toLowerCase();
 
+  function matchDetail(session: SearchEntry['session']) {
+    switch (exactSessionMatch(session, normalizedQuery)) {
+      case 'pr':
+        return `PR #${trimmed.replace(/^#/, '')}`;
+      case 'branch': {
+        const name = session.branch?.name;
+        const branch =
+          name?.toLowerCase() === normalizedQuery
+            ? name
+            : session.worktree?.branch;
+        return `${t('environment.branch')} ${branch}`;
+      }
+      case 'worktree':
+        return `Worktree ${session.worktree?.slug}`;
+      case 'id':
+        return `${t('about.sessionId')} ${session.sessionId}`;
+      default:
+        return undefined;
+    }
+  }
+
   const managedEntries = useMemo(() => {
     if (!managedCandidates?.length || !includeManaged) return [];
     const scoped =
@@ -302,11 +325,16 @@ export function SessionSearchDialog({
               : !candidate.workspaceId,
           )
         : managedCandidates;
-    return trimmed
-      ? scoped.filter((candidate) =>
-          matchesManagedSearchQuery(candidate, trimmed),
-        )
-      : scoped.slice(0, 20);
+    if (!trimmed) return scoped.slice(0, 20);
+    const needle = foldManagedSearchCase(trimmed);
+    return prioritizeExactMatches(
+      scoped.filter((candidate) =>
+        matchesManagedSearchQuery(candidate, trimmed),
+      ),
+      ({ title, sessionId }) =>
+        foldManagedSearchCase(title.trim()) === needle ||
+        foldManagedSearchCase(sessionId).startsWith(needle),
+    );
   }, [
     activeManagedWorkspaceId,
     includeManaged,
@@ -1103,6 +1131,7 @@ export function SessionSearchDialog({
                   const title =
                     entry.session.displayName?.trim() ||
                     t('sidebar.untitledSession');
+                  const detail = matchDetail(entry.session);
                   const workspaceName = entry.workspaceCwd
                     ? options.workspaces.find(
                         (workspace) => workspace.cwd === entry.workspaceCwd,
@@ -1140,6 +1169,11 @@ export function SessionSearchDialog({
                         <div className="truncate text-sm text-foreground">
                           <Match text={title} query={trimmed} />
                         </div>
+                        {detail && (
+                          <div className="mt-1 truncate text-xs text-muted-foreground">
+                            <Match text={detail} query={trimmed} />
+                          </div>
+                        )}
                         {entry.snippet && (
                           <div className="mt-1 truncate text-xs text-muted-foreground">
                             <Match text={entry.snippet} query={trimmed} />
@@ -1170,7 +1204,11 @@ export function SessionSearchDialog({
                   return (
                     <div
                       id={`${id}-${index}`}
-                      key={`managed:${candidate.sessionId}`}
+                      key={JSON.stringify([
+                        'managed',
+                        candidate.workspaceId,
+                        candidate.sessionId,
+                      ])}
                       role="option"
                       aria-selected={index === activeIndex}
                       data-managed-search-option={candidate.sessionId}
@@ -1195,6 +1233,19 @@ export function SessionSearchDialog({
                         <div className="truncate text-sm text-foreground">
                           <Match text={title} query={trimmed} />
                         </div>
+                        {trimmed &&
+                          title !== candidate.sessionId &&
+                          foldManagedSearchCase(candidate.sessionId).startsWith(
+                            foldManagedSearchCase(trimmed),
+                          ) && (
+                            <div className="mt-1 truncate text-xs text-muted-foreground">
+                              {t('about.sessionId')}{' '}
+                              <Match
+                                text={candidate.sessionId}
+                                query={trimmed}
+                              />
+                            </div>
+                          )}
                         {candidate.snippet && (
                           <div
                             className="mt-1 truncate text-xs text-muted-foreground"
