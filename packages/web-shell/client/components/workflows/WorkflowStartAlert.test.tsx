@@ -96,9 +96,13 @@ it('requires confirmation for each parameterized attempt and classifies the reje
       document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
     ).find((button) => button.textContent === 'Confirm run');
     await act(async () => confirm!.click());
-    expect(actions.runSavedWorkflow).toHaveBeenNthCalledWith(attempt, 'audit', {
-      dry: false,
-    });
+    expect(actions.runSavedWorkflow).toHaveBeenNthCalledWith(
+      attempt,
+      'audit',
+      { dry: false },
+      undefined,
+      'a',
+    );
     if (attempt === 1) {
       expect(alert()?.textContent).toContain('busy');
       expect(document.body.textContent).not.toContain('secret-input');

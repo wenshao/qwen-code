@@ -27,6 +27,7 @@ import type {
   DaemonPendingPromptSummary,
   DaemonRewindResult,
   DaemonSessionRecapResult,
+  DaemonWorkflowActionInput,
   DaemonRewindSnapshotInfo,
   DaemonSessionCancelableTaskKind,
   DaemonSessionArtifactsEnvelope,
@@ -4652,7 +4653,14 @@ export function createDaemonSessionActions({
     async controlWorkflowTask(
       taskId: string,
       action: 'pause' | 'resume' | 'retry' | 'rerun' | 'delete-history',
+      expectedSessionId?: string,
     ) {
+      if (
+        expectedSessionId !== undefined &&
+        sessionRef.current?.sessionId !== expectedSessionId
+      ) {
+        return { changed: false };
+      }
       const session = requireSessionForAction(
         addNotice,
         sessionRef.current,
@@ -4674,7 +4682,18 @@ export function createDaemonSessionActions({
       }
     },
 
-    async runSavedWorkflow(name: string, args?: unknown) {
+    async runSavedWorkflow(
+      name: string,
+      args?: unknown,
+      budget?: DaemonWorkflowActionInput['budget'],
+      expectedSessionId?: string,
+    ) {
+      if (
+        expectedSessionId !== undefined &&
+        sessionRef.current?.sessionId !== expectedSessionId
+      ) {
+        return { started: false };
+      }
       const session = requireSessionForAction(
         addNotice,
         sessionRef.current,
@@ -4692,13 +4711,28 @@ export function createDaemonSessionActions({
             'This session does not support saved workflow arguments',
           );
         }
+        if (
+          budget !== undefined &&
+          (commands?.sessionId !== session.sessionId ||
+            commands.workflowToolFeatures?.runSavedBudget !== true ||
+            commands.workflowToolFeatures.runSavedArgs !== true)
+        ) {
+          throw new Error(
+            'This session does not support saved workflow budgets',
+          );
+        }
+        const input = {
+          ...(args !== undefined ? { args } : {}),
+          ...(budget !== undefined ? { budget } : {}),
+        };
         const { changed, ...result } = await withActionTimeout(
           session.client.sessionWorkflowTaskAction(
             session.sessionId,
             name,
-            'run-saved',
+            // Older host SDKs forward the action but drop unknown input fields.
+            budget === undefined ? 'run-saved' : 'run-saved-with-budget',
             session.clientId,
-            ...(args === undefined ? [] : [{ args }]),
+            ...(args === undefined && budget === undefined ? [] : [input]),
           ),
           'Run saved workflow timed out',
         );

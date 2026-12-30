@@ -17,6 +17,9 @@ describe('saved workflow inputs', () => {
     await expect(actions.runSavedWorkflow('deep-review', null)).rejects.toThrow(
       /does not support/,
     );
+    await expect(
+      actions.runSavedWorkflow('deep-review', undefined, { maxAgents: 1 }),
+    ).rejects.toThrow(/does not support/);
     expect(session.client.sessionWorkflowTaskAction).not.toHaveBeenCalled();
   });
 
@@ -42,6 +45,7 @@ describe('saved workflow inputs', () => {
               agentStepId: true,
               workflowStepId: true,
               runSavedArgs: true,
+              runSavedBudget: true,
             },
           },
         },
@@ -53,6 +57,17 @@ describe('saved workflow inputs', () => {
         'run-saved',
         'client-session-a',
         { args },
+      );
+      session.client.sessionWorkflowTaskAction.mockResolvedValueOnce({
+        changed: true,
+      });
+      await actions.runSavedWorkflow('deep-review', args, { maxAgents: 1 });
+      expect(session.client.sessionWorkflowTaskAction).toHaveBeenLastCalledWith(
+        'session-a',
+        'deep-review',
+        'run-saved-with-budget',
+        'client-session-a',
+        { args, budget: { maxAgents: 1 } },
       );
     },
   );

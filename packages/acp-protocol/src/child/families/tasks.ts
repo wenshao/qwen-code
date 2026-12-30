@@ -136,6 +136,7 @@ export type SessionWorkflowTaskActionParams = {
     | 'rerun'
     | 'delete-history'
     | 'run-saved'
+    | 'run-saved-with-budget'
     | 'run-script';
 } & ServeWorkflowActionInput;
 
@@ -170,10 +171,13 @@ export interface ServeSessionSavedWorkflowDetail {
   /** Unvalidated literal meta.inputs for the launch form, never executed. */
   inputs?: unknown;
   preview?: {
+    error?: 'syntax' | 'agent' | 'parallel' | 'pipeline';
+    fanOut?: boolean;
     agentCallSites: number;
     argsMaxDepth: number;
     warningAgents: number;
     warningTokens: number;
+    defaultModels?: string[];
   };
   /** Why `meta` is null although a meta block is present. */
   metaError?: string;
@@ -414,6 +418,12 @@ export interface ServeWorkflowCallTrace {
  * run rather than a new one.
  */
 export interface ServeWorkflowActionInput {
+  budget?: {
+    maxAgents?: number;
+    concurrency?: number;
+    maxOutputTokens?: number;
+    defaultModel?: string;
+  };
   /** Bound to the script's `args` global; any JSON value. */
   args?: unknown;
   /**
