@@ -6461,6 +6461,20 @@ export function App({
     },
     [],
   );
+  const restartTerminalTab = useCallback((oldId: string) => {
+    const id = `terminal:${randomUUID()}`;
+    releaseWebTerminal(oldId);
+    setArtifactPanelTabs((tabs) =>
+      tabs.map((tab) =>
+        tab.kind === 'terminal' && tab.id === oldId
+          ? { ...tab, id, initialized: true }
+          : tab,
+      ),
+    );
+    setActiveArtifactPanelTabId((current) =>
+      current === oldId ? id : current,
+    );
+  }, []);
   const sideTaskCreationPromisesRef = useRef(
     new Map<string, Promise<{ sessionId: string; displayName?: string }>>(),
   );
@@ -32835,6 +32849,7 @@ export function App({
                     <WebShellCustomizationProvider value={customization}>
                       <ArtifactPanel
                         {...artifactPanelSharedProps}
+                        onRestartTerminal={webTerminalAvailable ? restartTerminalTab : undefined}
                         onOpenTerminal={
                           webTerminalAvailable ? openTerminalTab : undefined
                         }
@@ -32912,6 +32927,7 @@ export function App({
                     <div className={styles.artifactPanelClip}>
                       <ArtifactPanel
                         {...artifactPanelSharedProps}
+                        onRestartTerminal={webTerminalAvailable ? restartTerminalTab : undefined}
                         onOpenTerminal={
                           webTerminalAvailable ? openTerminalTab : undefined
                         }

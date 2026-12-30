@@ -599,6 +599,7 @@ interface ArtifactPanelProps {
   onOpenTerminal?: () => void;
   onCreateTerminal?: () => void;
   onRenameTerminal?: (id: string, title: string) => void;
+  onRestartTerminal?: (id: string) => void;
   /** Open this session's trajectory tab (shown as an empty-state action). */
   onOpenTrajectory?: () => void;
   /**
@@ -883,6 +884,7 @@ export function ArtifactPanel({
   onOpenTerminal,
   onCreateTerminal,
   onRenameTerminal,
+  onRestartTerminal,
   onOpenTrajectory,
   trajectoryTabId,
   trajectoryNavigation,
@@ -1640,6 +1642,7 @@ export function ArtifactPanel({
             >
               <TerminalPanel
                 terminalId={tab.id}
+                onRestart={onRestartTerminal}
                 cwd={tab.workspaceCwd ?? workspaceCwd}
                 active={tab.id === activeTab?.id}
                 enabled={tab.initialized !== false}
