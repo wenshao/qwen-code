@@ -1,0 +1,313 @@
+/**
+ * @license
+ * Copyright 2026 Qwen Team
+ * SPDX-License-Identifier: Apache-2.0
+ */
+// @vitest-environment jsdom
+import { act, StrictMode } from 'react';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { createTableChartHarness } from '../../test/tableChartHarness';
+import SessionReport from './SessionReport';
+import { TableAnalysisPanel } from './TableAnalysisPanel';
+import { SelectionCopyMenu } from '../messages/SelectionCopyMenu';
+import {
+  snapshotBlocks,
+  type ReportDocumentV1,
+  type ReportTarget,
+} from './session-report';
+import { chartSample } from './chart-data';
+import { useSessionReport } from './useSessionReport';
+
+const h = createTableChartHarness();
+const doc: ReportDocumentV1 = {
+  schemaVersion: 1,
+  id: 'one',
+  title: 'Recovered',
+  description: '',
+  revision: 3,
+  createdAt: '2026-01-01T00:00:00Z',
+  updatedAt: '2026-01-01T00:00:00Z',
+  blocks: [
+    { type: 'text', title: 'A', text: 'alpha', id: 'a' },
+    { type: 'text', title: 'B', text: 'beta', id: 'b' },
+  ],
+};
+const get = vi.fn(),
+  put = vi.fn(),
+  remove = vi.fn(),
+  preview = vi.fn(),
+  close = vi.fn();
+const target: ReportTarget = {
+  sessionId: 'one',
+  api: { get, put, delete: remove, preview },
+  isCurrent: () => true,
+};
+beforeEach(() => {
+  h.setup();
+  get.mockResolvedValue({ revision: 3, document: doc });
+  put.mockImplementation(async (_id, { document, expectedRevision }) => ({
+    revision: expectedRevision + 1,
+    document: { ...document, revision: expectedRevision + 1 },
+  }));
+});
+afterEach(() => {
+  h.cleanup();
+  vi.useRealTimers();
+});
+it('adds only the selected plain text, never its quote context', async () => {
+  const add = vi.fn();
+  h.target.openReport = add;
+  await h.render(
+    <SelectionCopyMenu
+      enabled
+      messageId="reply"
+      className="reply"
+      content="private hello"
+      onQuote={vi.fn()}
+    >
+      <p>
+        private <strong>hello</strong>
+      </p>
+    </SelectionCopyMenu>,
+  );
+  const strong = h.host.querySelector('strong')!;
+  const pointer = (type: string) => {
+    const event = new MouseEvent(type, { bubbles: true, button: 0 });
+    Object.defineProperty(event, 'pointerType', { value: 'mouse' });
+    strong.dispatchEvent(event);
+  };
+  act(() => pointer('pointerdown'));
+  const range = document.createRange();
+  range.selectNodeContents(strong);
+  window.getSelection()!.addRange(range);
+  await act(async () => pointer('pointerup'));
+  await click('Add to session report');
+  expect(add).toHaveBeenCalledWith([
+    { id: expect.any(String), title: 'Text', type: 'text', text: 'hello' },
+  ]);
+});
+it('rechecks permission after asynchronous snapshot creation', async () => {
+  const add = vi.fn();
+  h.target.openReport = add;
+  let allowed = true;
+  await h.render(
+    <TableAnalysisPanel
+      destination={h.portal}
+      preview={false}
+      closeRef={{ current: null }}
+      sample={chartSample(h.selection)}
+      source="CSV"
+      canReport={() => allowed}
+      valid
+      onInvalidate={vi.fn()}
+      onClose={vi.fn()}
+      onCloseAutoFocus={vi.fn()}
+    >
+      {null}
+    </TableAnalysisPanel>,
+  );
+  await click('Analysis report');
+  act(() => h.portal.querySelector('input')!.click());
+  const button = [...h.portal.querySelectorAll('button')].find(
+    (b) => b.textContent === 'Add to session report',
+  )!;
+  expect(button.disabled).toBe(false);
+  await act(async () => {
+    button.click();
+    allowed = false;
+  });
+  expect(add).not.toHaveBeenCalled();
+});
+const mount = () =>
+  h.render(<SessionReport target={target} additions={[]} close={close} />);
+const title = () => h.portal.querySelector('input')!;
+const input = (value: string) =>
+  act(() => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      'value',
+    )!.set!.call(title(), value);
+    title().dispatchEvent(new Event('input', { bubbles: true }));
+  });
+const tick = async (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+const click = async (label: string) =>
+  act(async () => {
+    [...h.portal.querySelectorAll('button')]
+      .find(
+        (b) =>
+          b.textContent === label || b.getAttribute('aria-label') === label,
+      )!
+      .click();
+  });
+
+it('restores, coalesces text and serializes structural changes behind the pending revision', async () => {
+  await mount();
+  expect(title().value).toBe('Recovered');
+  vi.useFakeTimers();
+  const pending = Promise.withResolvers<{
+    revision: number;
+    document: ReportDocumentV1;
+  }>();
+  put.mockReturnValueOnce(pending.promise);
+  input('first');
+  await tick(300);
+  input('second');
+  await tick(499);
+  expect(put).not.toHaveBeenCalled();
+  await tick(1);
+  expect(put.mock.calls[0]![1]).toMatchObject({
+    expectedRevision: 3,
+    document: { title: 'second' },
+  });
+  await click('Move down 1');
+  await tick(500);
+  expect(put).toHaveBeenCalledOnce();
+  await act(async () =>
+    pending.resolve({
+      revision: 4,
+      document: { ...doc, title: 'second', revision: 4 },
+    }),
+  );
+  await tick(0);
+  expect(put.mock.calls[1]![1]).toMatchObject({
+    expectedRevision: 4,
+    document: { title: 'second', blocks: [{ id: 'b' }, { id: 'a' }] },
+  });
+  await click('Delete 1');
+  await tick(0);
+  expect(put.mock.calls[2]![1]).toMatchObject({
+    expectedRevision: 5,
+    document: { blocks: [{ id: 'a' }] },
+  });
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  await click('Delete report?');
+  expect(remove).toHaveBeenCalledWith('one', 6, expect.anything());
+  expect(close).toHaveBeenCalledOnce();
+});
+it('retains edits and never retries a conflict or previews the wrong revision', async () => {
+  await mount();
+  vi.useFakeTimers();
+  put.mockRejectedValueOnce({ status: 409 });
+  input('mine');
+  await tick(500);
+  expect(title().value).toBe('mine');
+  expect(h.portal.querySelector('[role=alert]')?.textContent).toContain(
+    'server version changed',
+  );
+  input('still mine');
+  await tick(1000);
+  await click('Preview saved version');
+  expect(preview).not.toHaveBeenCalled();
+  expect(put).toHaveBeenCalledOnce();
+  expect(title().value).toBe('still mine');
+  vi.spyOn(window, 'confirm').mockReturnValue(true);
+  get.mockRejectedValueOnce(new Error('Offline'));
+  await click('Reload server version');
+  input('retained');
+  await tick(600);
+  expect(put).toHaveBeenCalledOnce();
+  expect(title().value).toBe('retained');
+  await click('Reload server version');
+  expect(title().value).toBe('Recovered');
+});
+it('loads only once in strict mode and pauses rather than discarding pending edits', async () => {
+  const additions: ReportDocumentV1['blocks'] = [];
+  const render = (paused: boolean) =>
+    h.render(
+      <StrictMode>
+        <SessionReport
+          target={target}
+          additions={additions}
+          paused={paused}
+          close={close}
+        />
+      </StrictMode>,
+    );
+  await render(false);
+  expect(get).toHaveBeenCalledOnce();
+  vi.useFakeTimers();
+  input('pending');
+  await render(true);
+  await tick(600);
+  expect(put).not.toHaveBeenCalled();
+  expect(title().value).toBe('pending');
+  await render(false);
+  await tick(0);
+  expect(put).toHaveBeenCalledOnce();
+  expect(get).toHaveBeenCalledOnce();
+});
+it('rejects oversize edits without truncation', async () => {
+  await mount();
+  vi.useFakeTimers();
+  input('x'.repeat(4001));
+  await tick(500);
+  expect(title().value).toHaveLength(4001);
+  expect(put).not.toHaveBeenCalled();
+  expect(h.portal.querySelector('[role=alert]')?.textContent).toContain(
+    '4,000',
+  );
+});
+it('captures sampled cells without source path or hidden columns', async () => {
+  const sample = chartSample({
+    ...h.selection,
+    rowCount: 101,
+    previewTruncated: true,
+  });
+  const blocks = await snapshotBlocks(
+    sample,
+    'CSV',
+    'Sample',
+    '',
+    '',
+    'selection',
+  );
+  expect(blocks[0]).toMatchObject({
+    type: 'table',
+    scope: {
+      sampled: true,
+      truncated: true,
+      actualRows: 100,
+      actualColumns: 3,
+      availableRows: null,
+    },
+  });
+  expect(JSON.stringify(blocks)).not.toContain('orders.csv');
+});
+it('drops a delayed GET on session change and does not fetch for ordinary navigation', async () => {
+  const pending = Promise.withResolvers<{
+    revision: number;
+    document: ReportDocumentV1;
+  }>();
+  get.mockReturnValueOnce(pending.promise);
+  const dismissAnalysis = vi.fn();
+  function Host({ id }: { id: string }) {
+    const report = useSessionReport(
+      { ...target, sessionId: id, cwd: '/test' },
+      false,
+      dismissAnalysis,
+    );
+    return (
+      <>
+        <button onClick={report.openFromHeader}>Open</button>
+        {report.editor}
+      </>
+    );
+  }
+  await h.render(<Host id="one" />);
+  expect(get).not.toHaveBeenCalled();
+  await act(async () => {
+    h.host.querySelector('button')!.click();
+    await import('./SessionReport');
+  });
+  await vi.waitFor(() => expect(get).toHaveBeenCalledOnce());
+  expect(dismissAnalysis).toHaveBeenCalledOnce();
+  await h.render(<Host id="two" />);
+  expect(get.mock.calls[0]![1].signal.aborted).toBe(true);
+  await act(async () => pending.resolve({ revision: 3, document: doc }));
+  expect(h.portal.textContent).not.toContain('Recovered');
+  expect(title()).toBeNull();
+  expect(get).toHaveBeenCalledOnce();
+});
