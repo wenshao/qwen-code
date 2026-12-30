@@ -98,7 +98,7 @@ import {
   ESTIMATE_CLAMP_OVERHEAD_PAD,
   fitCatalogAfterCompaction,
   getHardRescueFailureMessage,
-  hasReportedPromptUsage,
+  reportedPromptSource,
   reactiveRetryBudget,
   shouldStopAfterHardRescue,
   type WindowBudget,
@@ -4805,7 +4805,7 @@ export class LlmChat {
           effectiveInitialMaxOutputTokens < escalatedLimit;
 
         let lastFinishReason: string | undefined;
-        let lastResponseReportedUsage = false;
+        let reportedSource: 'prompt' | 'total' | undefined;
 
         /**
          * Contents for the next attempt. Identical to `requestContents` on
@@ -4959,7 +4959,7 @@ export class LlmChat {
             // The processor now owns cancellation persistence for this prefix.
             pendingTransportPrefix = [];
             lastFinishReason = undefined;
-            lastResponseReportedUsage = false;
+            reportedSource = undefined;
             self.lastObservedClosedFinishReason = undefined;
             for await (const chunk of stream) {
               // A parked tool-call finish the pipeline released on its error
@@ -5014,7 +5014,7 @@ export class LlmChat {
               if (chunkParts?.some((part) => part.functionCall)) {
                 streamYieldedFunctionCall = true;
               }
-              lastResponseReportedUsage ||= hasReportedPromptUsage(chunk);
+              reportedSource = reportedPromptSource(chunk) ?? reportedSource;
               const fr = chunk.candidates?.[0]?.finishReason;
               if (fr) lastFinishReason = fr;
               yield { type: StreamEventType.CHUNK, value: chunk };
@@ -6057,7 +6057,7 @@ export class LlmChat {
             };
             recoveryParams = escalatedParams;
             recoveryFinishReason = undefined;
-            lastResponseReportedUsage = false;
+            reportedSource = undefined;
             for await (const event of streamWithInvalidStreamRetries(() => ({
               requestContents,
               params: escalatedParams,
@@ -6065,11 +6065,12 @@ export class LlmChat {
             }))) {
               if (event.type === StreamEventType.RETRY) {
                 recoveryFinishReason = undefined;
-                lastResponseReportedUsage = false;
+                reportedSource = undefined;
                 yield event;
                 continue;
               }
-              lastResponseReportedUsage ||= hasReportedPromptUsage(event.value);
+              reportedSource =
+                reportedPromptSource(event.value) ?? reportedSource;
               const fr = event.value.candidates?.[0]?.finishReason;
               if (fr) recoveryFinishReason = fr;
               yield event;
@@ -6128,7 +6129,8 @@ export class LlmChat {
             // cannot overflow the window; see computeRecoveryPromptEstimate.
             const recoveryPromptEstimate = computeRecoveryPromptEstimate({
               recoveryUserContent,
-              lastResponseReportedUsage,
+              lastResponseReportedUsage: reportedSource !== undefined,
+              lastPromptTokenCountIncludesOutput: reportedSource === 'total',
               lastPromptTokenCount: self.lastPromptTokenCount,
               lastOutputTokenCount: self.lastOutputTokenCount,
               imageTokenEstimate: resolveSlimmingConfig(
@@ -6172,7 +6174,7 @@ export class LlmChat {
             };
 
             try {
-              lastResponseReportedUsage = false;
+              reportedSource = undefined;
               for await (const event of streamWithInvalidStreamRetries(
                 () => {
                   self.history.push(recoveryUserContent);
@@ -6191,13 +6193,12 @@ export class LlmChat {
               )) {
                 if (event.type === StreamEventType.RETRY) {
                   recoveryFinishReason = undefined;
-                  lastResponseReportedUsage = false;
+                  reportedSource = undefined;
                   yield event;
                   continue;
                 }
-                lastResponseReportedUsage ||= hasReportedPromptUsage(
-                  event.value,
-                );
+                reportedSource =
+                  reportedPromptSource(event.value) ?? reportedSource;
                 const fr = event.value.candidates?.[0]?.finishReason;
                 if (fr) recoveryFinishReason = fr;
                 yield event;

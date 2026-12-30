@@ -768,8 +768,9 @@ export function replaceImagesPricedAboveFlat(
   };
   const replace = (part: Part): Part => {
     if (part.inlineData || part.fileData) {
+      const { thoughtSignature: _signature, ...mediaOnly } = part;
       const above =
-        estimatePartChars(part, imageTokenEstimate, imageTokenEstimate) /
+        estimatePartChars(mediaOnly, imageTokenEstimate, imageTokenEstimate) /
           TOKEN_TO_CHAR_RATIO -
         imageTokenEstimate;
       if (above <= 0) return part;

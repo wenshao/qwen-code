@@ -7,13 +7,16 @@
 import { describe, expect, it } from 'vitest';
 import type { Part } from '@google/genai';
 import { computeRecoveryPromptEstimate } from './llm-chat-window-budget.js';
-import { estimatePartChars } from '../services/compactionInputSlimming.js';
+import {
+  estimatePartChars,
+  replaceImagesPricedAboveFlat,
+} from '../services/compactionInputSlimming.js';
 import {
   estimateContentTokens,
   estimatePromptTokens,
 } from '../services/tokenEstimation.js';
 import { AuthType } from '../utils/auth-type.js';
-import { userText } from '../test-utils/model-fixtures.js';
+import { content, userText } from '../test-utils/model-fixtures.js';
 
 describe('computeRecoveryPromptEstimate media signatures', () => {
   const signature = `gAAAAAB${'g'.repeat(40_000)}`;
@@ -131,5 +134,14 @@ describe('computeRecoveryPromptEstimate media signatures', () => {
     expect(dashscope - openai).toBe(
       Math.ceil(plaintextPart.thoughtSignature!.length / 4),
     );
+  });
+
+  it('keeps flat-priced signed media in replaceImagesPricedAboveFlat', () => {
+    const { history, pricedAboveFlat } = replaceImagesPricedAboveFlat(
+      [content('user', mediaPart)],
+      1_600,
+    );
+    expect(pricedAboveFlat).toBe(0);
+    expect(history[0]!.parts![0]).toBe(mediaPart);
   });
 });

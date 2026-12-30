@@ -359,8 +359,8 @@ describe('LlmChat thoughtSignature wire-aware budgeting', () => {
     {
       name: 'total only on Anthropic',
       usageMetadata: { totalTokenCount: 21_000 },
-      min: 8_000,
-      max: 15_000,
+      min: 30_000,
+      max: 40_000,
       authType: AuthType.USE_ANTHROPIC,
     },
   ])(

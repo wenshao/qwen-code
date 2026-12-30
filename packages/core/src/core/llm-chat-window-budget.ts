@@ -193,20 +193,23 @@ export function reactiveRetryBudget(
   };
 }
 
-export function hasReportedPromptUsage(
+export function reportedPromptSource(
   chunk: GenerateContentResponse,
-): boolean {
+): 'prompt' | 'total' | undefined {
   const promptTokens = chunk.usageMetadata?.promptTokenCount;
   const hasUsablePrompt =
     typeof promptTokens === 'number' &&
     Number.isFinite(promptTokens) &&
     promptTokens >= 0;
-  const reported = hasUsablePrompt
-    ? promptTokens
-    : chunk.usageMetadata?.totalTokenCount;
-  return (
-    typeof reported === 'number' && Number.isFinite(reported) && reported > 0
-  );
+  if (hasUsablePrompt) {
+    return promptTokens > 0 ? 'prompt' : undefined;
+  }
+  const totalTokens = chunk.usageMetadata?.totalTokenCount;
+  return typeof totalTokens === 'number' &&
+    Number.isFinite(totalTokens) &&
+    totalTokens > 0
+    ? 'total'
+    : undefined;
 }
 
 interface LastAssistantOutputEstimate {
@@ -297,6 +300,7 @@ export function computeRecoveryPromptEstimate(options: {
   authType?: AuthType;
   baseUrl?: string;
   lastResponseOutputParts?: Part[];
+  lastPromptTokenCountIncludesOutput?: boolean;
   getRecoveryContents: () => Content[];
 }): number {
   const {
@@ -308,6 +312,7 @@ export function computeRecoveryPromptEstimate(options: {
     authType,
     baseUrl,
     lastResponseOutputParts,
+    lastPromptTokenCountIncludesOutput = false,
     getRecoveryContents,
   } = options;
   const countBased =
@@ -346,7 +351,9 @@ export function computeRecoveryPromptEstimate(options: {
         [],
         recoveryUserContent,
         lastPromptTokenCount,
-        lastAssistantOutput.conservative,
+        lastPromptTokenCountIncludesOutput
+          ? 0
+          : lastAssistantOutput.conservative,
         imageTokenEstimate,
         true,
         authType,
