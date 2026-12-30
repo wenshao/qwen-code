@@ -21,6 +21,7 @@ import { usePresetId } from '../../themeContext';
 import { presets } from '../../themes/presets';
 import { getDaemonToken } from '../../config/daemon';
 import { useI18n } from '../../i18n';
+import { terminalResources } from '../../i18n/terminal-resources';
 import { findDaemonAvailability } from '../../daemon/availability.js';
 import { useDaemonAvailabilityController } from '../../daemon/availability-context.js';
 import {
@@ -45,6 +46,7 @@ interface TerminalPanelProps {
   onUnavailable?: (id: string, unavailable: boolean) => void;
   bridge?: TerminalBridge;
   links?: TerminalLinkActions;
+  onManage?: () => void;
 }
 
 const releaseCallbacks = new Map<string, () => void>();
@@ -150,7 +152,9 @@ export function TerminalPanel({
   onUnavailable,
   bridge,
   links,
+  onManage,
 }: TerminalPanelProps) {
+  const [capacity, setCapacity] = useState<'limit' | 'busy'>();
   const [status, setStatus] = useState<
     | 'connecting'
     | 'restoring'
@@ -170,7 +174,7 @@ export function TerminalPanel({
   }, [term]);
   const theme = presets[usePresetId()].terminal;
   const { baseUrl } = useWorkspace();
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const availability = useDaemonAvailabilityController();
   const runtime = useTerminalRuntime(enabled, runtimeAttempt);
   useEffect(() => {
@@ -241,7 +245,15 @@ export function TerminalPanel({
         setExitCode(code);
         setStatus('exited');
       },
-      onFailure: () => {
+      onFailure: (message) => {
+        setCapacity(
+          typeof message === 'string' &&
+            message.startsWith(
+              'PTY capacity limit reached (QWEN_PTY_ACTIVE_LIMIT',
+            )
+            ? 'limit'
+            : undefined,
+        );
         surface.markEnded();
         setStatus('failed');
       },
@@ -254,6 +266,7 @@ export function TerminalPanel({
     });
     surfaceRef.current = surface;
     setTerm(surface.terminal);
+    setCapacity(undefined);
     setStatus('connecting');
 
     const initialTerm = surface.terminal;
@@ -336,6 +349,8 @@ export function TerminalPanel({
           return;
         }
         if (disposed || wsRef.current !== ws || surface.ended) return;
+        // Registry saturation and concurrent creation share the same close code.
+        setCapacity(event.code === 1013 ? 'busy' : undefined);
         if (NON_RETRYABLE_CLOSE_CODES.has(event.code)) {
           surface.markEnded();
           setStatus('failed');
@@ -496,6 +511,24 @@ export function TerminalPanel({
           )}
         </TerminalToolbar>
       )}
+      {active &&
+        onManage &&
+        capacity &&
+        (capacity === 'limit'
+          ? status === 'failed'
+          : status === 'reconnecting') && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center gap-2 bg-muted p-2 text-sm text-foreground"
+          >
+            <span className="flex-[1_1_12rem]">
+              {terminalResources[language][capacity]}
+            </span>
+            <Button size="sm" variant="outline" onClick={onManage}>
+              {terminalResources[language].manage}
+            </Button>
+          </div>
+        )}
       {runtime === 'failed' && (
         <Button size="xs" onClick={() => setRuntimeAttempt((n) => n + 1)}>
           {t('common.retry')}
