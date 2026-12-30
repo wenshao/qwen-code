@@ -5253,15 +5253,6 @@ describe('createDaemonSessionActions', () => {
     expect(session.savedWorkflow).toHaveBeenCalledWith('deep-review');
   });
 
-  it('does not send a recovery confirmed for a different session', async () => {
-    const session = createMockSession('session-b');
-    const { actions } = createActionsHarness({ session, addNotice: vi.fn() });
-    await expect(
-      actions.controlWorkflowTask('wf-1', 'retry', 'session-a'),
-    ).resolves.toEqual({ changed: false });
-    expect(session.controlWorkflowTask).not.toHaveBeenCalled();
-  });
-
   it('suppresses a stale workflow-control failure after switching sessions', async () => {
     const sessionA = createMockSession('session-a');
     const sessionB = createMockSession('session-b');

@@ -27,7 +27,6 @@ import type {
   DaemonPendingPromptSummary,
   DaemonRewindResult,
   DaemonSessionRecapResult,
-  DaemonWorkflowActionInput,
   DaemonRewindSnapshotInfo,
   DaemonSessionCancelableTaskKind,
   DaemonSessionArtifactsEnvelope,
@@ -145,6 +144,7 @@ import {
 } from '../timing.js';
 import { createGoalStageSessionActions } from './actions-goal-stages.js';
 import { createTeamSessionActions } from './actions-team.js';
+import { startSavedWorkflow } from './actions-workflow.js';
 import { createSwarmSessionActions } from './actions-swarm.js';
 import { isTransientSessionReadError } from '../../utils/sessionErrors.js';
 import {
@@ -4682,12 +4682,7 @@ export function createDaemonSessionActions({
       }
     },
 
-    async runSavedWorkflow(
-      name: string,
-      args?: unknown,
-      budget?: DaemonWorkflowActionInput['budget'],
-      expectedSessionId?: string,
-    ) {
+    async runSavedWorkflow(name, args, budget, expectedSessionId) {
       if (
         expectedSessionId !== undefined &&
         sessionRef.current?.sessionId !== expectedSessionId
@@ -4702,38 +4697,8 @@ export function createDaemonSessionActions({
       );
       try {
         const commands = getConnection().supportedCommands;
-        if (
-          args !== undefined &&
-          (commands?.sessionId !== session.sessionId ||
-            commands.workflowToolFeatures?.runSavedArgs !== true)
-        ) {
-          throw new Error(
-            'This session does not support saved workflow arguments',
-          );
-        }
-        if (
-          budget !== undefined &&
-          (commands?.sessionId !== session.sessionId ||
-            commands.workflowToolFeatures?.runSavedBudget !== true ||
-            commands.workflowToolFeatures.runSavedArgs !== true)
-        ) {
-          throw new Error(
-            'This session does not support saved workflow budgets',
-          );
-        }
-        const input = {
-          ...(args !== undefined ? { args } : {}),
-          ...(budget !== undefined ? { budget } : {}),
-        };
         const { changed, ...result } = await withActionTimeout(
-          session.client.sessionWorkflowTaskAction(
-            session.sessionId,
-            name,
-            // Older host SDKs forward the action but drop unknown input fields.
-            budget === undefined ? 'run-saved' : 'run-saved-with-budget',
-            session.clientId,
-            ...(args === undefined && budget === undefined ? [] : [input]),
-          ),
+          startSavedWorkflow(session, commands, name, args, budget),
           'Run saved workflow timed out',
         );
         return { started: changed, ...result };
