@@ -109,6 +109,7 @@ it('lists users, protects the administrator and creates a member with valid cred
 });
 
 it('focuses the reset field and clears the password on cancel and on 204', async () => {
+  vi.stubGlobal('confirm', vi.fn().mockReturnValue(true));
   await mount();
   const trigger = button('Reset password: bob_2-x');
   fireEvent.click(trigger);
@@ -128,6 +129,28 @@ it('focuses the reset field and clears the password on cancel and on 204', async
       method: 'POST',
       body: JSON.stringify({ password: secret }),
     }),
+  );
+});
+
+it('asks before discarding a typed reset password on cancel', async () => {
+  const confirm = vi.fn().mockReturnValue(false);
+  vi.stubGlobal('confirm', confirm);
+  await mount();
+  fireEvent.click(button('Reset password: bob_2-x'));
+  enter(/^New password/, secret);
+  fireEvent.click(button('Cancel'));
+  expect(confirm).toHaveBeenCalledWith(
+    'Cancelling will discard the new password you entered. Continue?',
+  );
+  expect(screen.getByText('Reset password: bob_2-x')).toBeTruthy();
+  expect(screen.getByLabelText<HTMLInputElement>('New password').value).toBe(
+    secret,
+  );
+  confirm.mockReturnValue(true);
+  fireEvent.click(button('Cancel'));
+  expect(screen.queryByText('Reset password: bob_2-x')).toBeNull();
+  expect(screen.getByLabelText<HTMLInputElement>('New password').value).toBe(
+    '',
   );
 });
 

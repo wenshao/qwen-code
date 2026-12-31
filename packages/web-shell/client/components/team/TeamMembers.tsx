@@ -247,6 +247,12 @@ function MembersPanel({ token, onUnauthorized }: Props) {
                   variant="outline"
                   disabled={busy}
                   onClick={() => {
+                    if (
+                      password.current?.value &&
+                      !window.confirm(copy.members.discardResetDraft)
+                    ) {
+                      return;
+                    }
                     setTarget(undefined);
                     setError('');
                   }}

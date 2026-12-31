@@ -164,13 +164,11 @@ function PasswordField({
   const strings =
     variant === 'account'
       ? {
-          current: copy.account.currentPassword,
           next: copy.account.newPassword,
           confirm: copy.account.confirmPassword,
           hint: copy.account.passwordHint,
         }
       : {
-          current: copy.login.currentPassword,
           next: copy.login.newPassword,
           confirm: copy.login.confirmPassword,
           hint: copy.login.passwordHint,
@@ -178,7 +176,11 @@ function PasswordField({
   return (
     <div className={styles.field}>
       <label htmlFor={id}>
-        {current ? strings.current : confirm ? strings.confirm : strings.next}
+        {current
+          ? copy.account.currentPassword
+          : confirm
+            ? strings.confirm
+            : strings.next}
       </label>
       <Input
         id={id}

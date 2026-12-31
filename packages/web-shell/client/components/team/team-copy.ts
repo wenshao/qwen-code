@@ -21,7 +21,6 @@ export interface TeamCopy {
     bootstrap: string;
     username: string;
     password: string;
-    currentPassword: string;
     newPassword: string;
     confirmPassword: string;
     passwordHint: string;
@@ -82,6 +81,7 @@ export interface TeamCopy {
     enabledNotice: (username: string) => string;
     disabledNotice: (username: string) => string;
     discardDraft: string;
+    discardResetDraft: string;
   };
 }
 
@@ -101,7 +101,6 @@ const EN: TeamCopy = {
     bootstrap: 'Bootstrap token',
     username: 'Username',
     password: 'Password',
-    currentPassword: 'Current password',
     newPassword: 'New password',
     confirmPassword: 'Confirm password',
     passwordHint: '12–128 characters',
@@ -166,6 +165,8 @@ const EN: TeamCopy = {
     disabledNotice: (username) => `Disabled ${username}.`,
     discardDraft:
       'Switching to Reset password will discard unsubmitted create fields. Continue?',
+    discardResetDraft:
+      'Cancelling will discard the new password you entered. Continue?',
   },
 };
 
@@ -184,7 +185,6 @@ const ZH_CN: TeamCopy = {
     bootstrap: '初始化令牌',
     username: '用户名',
     password: '密码',
-    currentPassword: '当前密码',
     newPassword: '新密码',
     confirmPassword: '确认密码',
     passwordHint: '12–128 个字符',
@@ -245,6 +245,7 @@ const ZH_CN: TeamCopy = {
     enabledNotice: (username) => `已启用 ${username}。`,
     disabledNotice: (username) => `已禁用 ${username}。`,
     discardDraft: '切换到重置密码会丢弃未提交的创建内容。是否继续？',
+    discardResetDraft: '取消会丢弃已输入的新密码。是否继续？',
   },
 };
 
@@ -263,7 +264,6 @@ const ZH_TW: TeamCopy = {
     bootstrap: '初始化權杖',
     username: '使用者名稱',
     password: '密碼',
-    currentPassword: '目前密碼',
     newPassword: '新密碼',
     confirmPassword: '確認密碼',
     passwordHint: '12–128 個字元',
@@ -324,6 +324,7 @@ const ZH_TW: TeamCopy = {
     enabledNotice: (username) => `已啟用 ${username}。`,
     disabledNotice: (username) => `已停用 ${username}。`,
     discardDraft: '切換到重設密碼會捨棄尚未提交的建立內容。要繼續嗎？',
+    discardResetDraft: '取消會捨棄已填寫的新密碼。要繼續嗎？',
   },
 };
 
@@ -343,7 +344,6 @@ const JA: TeamCopy = {
     bootstrap: 'ブートストラップトークン',
     username: 'ユーザー名',
     password: 'パスワード',
-    currentPassword: '現在のパスワード',
     newPassword: '新しいパスワード',
     confirmPassword: 'パスワードの確認',
     passwordHint: '12～128 文字',
@@ -412,6 +412,8 @@ const JA: TeamCopy = {
     disabledNotice: (username) => `${username} を無効にしました。`,
     discardDraft:
       'パスワードリセットに切り替えると、未送信の作成内容は破棄されます。続けますか？',
+    discardResetDraft:
+      'キャンセルすると入力した新しいパスワードは破棄されます。続けますか？',
   },
 };
 
@@ -431,7 +433,6 @@ const RU: TeamCopy = {
     bootstrap: 'Токен инициализации',
     username: 'Имя пользователя',
     password: 'Пароль',
-    currentPassword: 'Текущий пароль',
     newPassword: 'Новый пароль',
     confirmPassword: 'Подтвердите пароль',
     passwordHint: '12–128 символов',
@@ -498,6 +499,7 @@ const RU: TeamCopy = {
     disabledNotice: (username) => `Пользователь ${username} отключён.`,
     discardDraft:
       'Переход к сбросу пароля удалит неотправленные данные создания. Продолжить?',
+    discardResetDraft: 'Отмена удалит введённый новый пароль. Продолжить?',
   },
 };
 
@@ -517,7 +519,6 @@ const AR: TeamCopy = {
     bootstrap: 'رمز التهيئة',
     username: 'اسم المستخدم',
     password: 'كلمة المرور',
-    currentPassword: 'كلمة المرور الحالية',
     newPassword: 'كلمة المرور الجديدة',
     confirmPassword: 'تأكيد كلمة المرور',
     passwordHint: '12–128 حرفًا',
@@ -583,6 +584,8 @@ const AR: TeamCopy = {
     disabledNotice: (username) => `تم تعطيل ${username}.`,
     discardDraft:
       'التبديل إلى إعادة تعيين كلمة المرور سيتجاهل بيانات الإنشاء غير المرسلة. هل تريد المتابعة؟',
+    discardResetDraft:
+      'الإلغاء سيتجاهل كلمة المرور الجديدة التي أدخلتها. هل تريد المتابعة؟',
   },
 };
 
