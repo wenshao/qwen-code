@@ -346,6 +346,7 @@ import {
   DAEMON_SUPPRESS_WORKTREE_CONTEXT_RESTORE_META_KEY,
   DAEMON_DEFER_AUTOMATIC_WORK_UNTIL_CWD_RESTORE_META_KEY,
   SESSION_INITIAL_CWD_META_KEY,
+  SESSION_SUB_SESSION_CAPABILITIES_META_KEY,
   LOAD_REPLAY_BULK_MODE,
   LOAD_REPLAY_HIDE_INHERITED_META_KEY,
   LOAD_REPLAY_MAX_UPDATES,
@@ -3156,6 +3157,19 @@ export function createSessionControlPlane(
   const currentChannelInfo = (): ChannelInfo | undefined => {
     const channel = harness.current;
     return channel ? getChannelInfo(channel) : undefined;
+  };
+  const subSessionCapabilitiesRequestMeta = async (session: {
+    sessionId?: string;
+    parentSessionId?: string;
+    sourceType?: string;
+  }): Promise<Record<string, unknown>> => {
+    if (!opts.resolveSubSessionCapabilities) return {};
+    try {
+      const caps = await opts.resolveSubSessionCapabilities(session);
+      return { [SESSION_SUB_SESSION_CAPABILITIES_META_KEY]: caps };
+    } catch {
+      return {};
+    }
   };
   function* channelInfos(): IterableIterator<ChannelInfo> {
     for (const channel of harness.values()) yield getChannelInfo(channel);
@@ -6075,6 +6089,10 @@ export function createSessionControlPlane(
               subscriptionSelector?.endsWith(subscriptionSuffix)
                 ? subscriptionSelector.slice(0, -subscriptionSuffix.length)
                 : undefined;
+            const subSessionCapsMeta = await subSessionCapabilitiesRequestMeta({
+              parentSessionId,
+              sourceType,
+            });
             // This legacy-named helper sanitizes and injects trace metadata
             // for any ACP request, not only prompts.
             const request = telemetry.injectPromptContext({
@@ -6086,6 +6104,7 @@ export function createSessionControlPlane(
                   sourceId,
                   daemonOwnedStandaloneCreation,
                 ),
+                ...subSessionCapsMeta,
                 ...(requestedSessionId
                   ? {
                       [REQUESTED_SESSION_ID_META_KEY]: requestedSessionId,
@@ -9773,6 +9792,11 @@ export function createSessionControlPlane(
             'session.id': req.sessionId,
           },
           async () => {
+            const subSessionCapsMeta = await subSessionCapabilitiesRequestMeta({
+              sessionId: req.sessionId,
+              parentSessionId: req.parentSessionId,
+              sourceType: req.sourceType,
+            });
             if (action === 'load') {
               const request = telemetry.injectPromptContext({
                 sessionId: req.sessionId,
@@ -9788,6 +9812,7 @@ export function createSessionControlPlane(
                     req.sourceId,
                     daemonOwnedStandaloneRestore,
                   ),
+                  ...subSessionCapsMeta,
                   ...(engine !== undefined
                     ? { [SESSION_EXECUTION_ENGINE_META_KEY]: engine }
                     : {}),
@@ -9841,6 +9866,7 @@ export function createSessionControlPlane(
                   req.sourceId,
                   daemonOwnedStandaloneRestore,
                 ),
+                ...subSessionCapsMeta,
                 ...(engine !== undefined
                   ? { [SESSION_EXECUTION_ENGINE_META_KEY]: engine }
                   : {}),

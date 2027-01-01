@@ -5,7 +5,11 @@
  */
 
 import { describe, expect, it, vi } from 'vitest';
-import type { Config } from '../config/config.js';
+import type {
+  Config,
+  LocalSubSessionCapabilities,
+  LocalSubSessionPolicy,
+} from '../config/config.js';
 import { ToolMode } from '../tools/code-mode.js';
 import { ToolNames } from '../tools/tool-names.js';
 import { getMainSessionBaseSystemPrompt, LlmClient } from './client.js';
@@ -23,8 +27,12 @@ function makeHarness(options: {
   deferred?: string[];
   agentReachable?: boolean;
   toolMode?: ToolMode;
+  sourceType?: string;
+  localSubSessionPolicy?: LocalSubSessionPolicy;
+  chatRecording?: boolean;
 }) {
   let localSubSessionReachable = false;
+  let localSubSessionCapabilities: LocalSubSessionCapabilities | undefined;
   let spawner: unknown = options.spawner ? vi.fn() : undefined;
   const declaredSnapshot = new Set(options.declared);
   const registry = {
@@ -36,6 +44,14 @@ function makeHarness(options: {
       (options.deferred ?? []).map((name) => ({ name, description: name })),
     ),
   };
+  const setPromptLocalSubSessionReachable = vi.fn((reachable: boolean) => {
+    localSubSessionReachable = reachable;
+  });
+  const setPromptLocalSubSessionCapabilities = vi.fn(
+    (capabilities: LocalSubSessionCapabilities | undefined) => {
+      localSubSessionCapabilities = capabilities;
+    },
+  );
   const config = {
     getModel: () => 'gpt-4',
     getSystemPrompt: () => undefined,
@@ -47,12 +63,16 @@ function makeHarness(options: {
     getToolMode: () => options.toolMode ?? ToolMode.Direct,
     getToolRegistry: () => registry,
     getSubSessionSpawner: () => spawner,
+    getSessionSourceType: () => options.sourceType,
+    getLocalSubSessionPolicy: () => options.localSubSessionPolicy,
+    getChatRecordingService: () =>
+      options.chatRecording === false ? undefined : {},
     getPromptToolSnapshot: () => declaredSnapshot,
     getPromptAgentReachable: () => options.agentReachable ?? true,
     getPromptLocalSubSessionReachable: () => localSubSessionReachable,
-    setPromptLocalSubSessionReachable: vi.fn((reachable: boolean) => {
-      localSubSessionReachable = reachable;
-    }),
+    setPromptLocalSubSessionReachable,
+    getPromptLocalSubSessionCapabilities: () => localSubSessionCapabilities,
+    setPromptLocalSubSessionCapabilities,
   } as unknown as Config;
 
   const client = Object.create(LlmClient.prototype) as Harness;
@@ -65,6 +85,8 @@ function makeHarness(options: {
     client,
     chat: client.chat,
     registry,
+    setPromptLocalSubSessionReachable,
+    setPromptLocalSubSessionCapabilities,
     setSpawner: (next: unknown) => {
       spawner = next;
     },
@@ -116,17 +138,107 @@ describe('LlmClient local sub-session orchestration gating', () => {
     expect(registry.getFunctionDeclarations).not.toHaveBeenCalled();
   });
 
-  it('leaves CodeModeOnly prompts untouched even when a spawner is wired', async () => {
-    const { client, chat } = makeHarness({
+  it('blocks deferred reachability and leaves CodeModeOnly prompts untouched', async () => {
+    const {
+      client,
+      chat,
+      setPromptLocalSubSessionReachable,
+      setPromptLocalSubSessionCapabilities,
+    } = makeHarness({
       spawner: true,
-      declared: [ToolNames.EXEC, ToolNames.CREATE_SUB_SESSION],
+      declared: [ToolNames.TOOL_SEARCH, ToolNames.TOOL_CALL],
+      deferred: [ToolNames.CREATE_SUB_SESSION],
       toolMode: ToolMode.CodeModeOnly,
     });
 
     await client.refreshSystemInstruction();
 
+    expect(setPromptLocalSubSessionReachable).toHaveBeenCalledWith(false);
+    expect(setPromptLocalSubSessionCapabilities).toHaveBeenCalledWith(
+      undefined,
+    );
     const instruction = chat.setSystemInstruction.mock.calls[0]?.[0] as string;
     expect(instruction).not.toContain('**Task Orchestration:**');
+
+    const directCodeMode = makeHarness({
+      spawner: true,
+      declared: [ToolNames.EXEC, ToolNames.CREATE_SUB_SESSION],
+      toolMode: ToolMode.CodeModeOnly,
+    });
+    await directCodeMode.client.refreshSystemInstruction();
+    expect(
+      directCodeMode.chat.setSystemInstruction.mock.calls[0]?.[0] as string,
+    ).not.toContain('**Task Orchestration:**');
+  });
+
+  it('stops recommending create_sub_session when nesting depth cap is reached, but keeps it when deeper nesting is allowed', async () => {
+    const capped = makeHarness({
+      spawner: true,
+      declared: [ToolNames.TOOL_SEARCH, ToolNames.TOOL_CALL],
+      deferred: [ToolNames.CREATE_SUB_SESSION],
+      sourceType: 'sub_session',
+      localSubSessionPolicy: { remainingDepth: 0, worktreeIsolation: true },
+    });
+    await capped.client.refreshSystemInstruction();
+    expect(capped.setPromptLocalSubSessionReachable).toHaveBeenCalledWith(
+      false,
+    );
+    const cappedPrompt = capped.chat.setSystemInstruction.mock
+      .calls[0]?.[0] as string;
+    expect(cappedPrompt).not.toContain('**Task Orchestration:**');
+    expect(cappedPrompt).not.toContain('Prefer create_sub_session');
+
+    const deeper = makeHarness({
+      spawner: true,
+      declared: [ToolNames.TOOL_SEARCH, ToolNames.TOOL_CALL],
+      deferred: [ToolNames.CREATE_SUB_SESSION],
+      sourceType: 'sub_session',
+      localSubSessionPolicy: { remainingDepth: 1, worktreeIsolation: true },
+    });
+    await deeper.client.refreshSystemInstruction();
+    expect(deeper.setPromptLocalSubSessionReachable).toHaveBeenCalledWith(true);
+    const deeperPrompt = deeper.chat.setSystemInstruction.mock
+      .calls[0]?.[0] as string;
+    expect(deeperPrompt).toContain('Prefer create_sub_session');
+    expect(deeperPrompt).toContain('isolation: "worktree"');
+  });
+
+  it('omits worktree and stacking guidance in standalone sessions while keeping delegation guidance', async () => {
+    const { client, chat } = makeHarness({
+      spawner: true,
+      declared: [ToolNames.TOOL_SEARCH, ToolNames.TOOL_CALL],
+      deferred: [ToolNames.CREATE_SUB_SESSION],
+      sourceType: 'standalone',
+      localSubSessionPolicy: { remainingDepth: 1, worktreeIsolation: false },
+    });
+
+    await client.refreshSystemInstruction();
+
+    const instruction = chat.setSystemInstruction.mock.calls[0]?.[0] as string;
+    expect(instruction).toContain('Prefer create_sub_session');
+    expect(instruction).toContain('notifyOnCompletion: true');
+    expect(instruction).toContain(
+      'Do not pass isolation: "worktree", baseSessionId, or baseRef in this session.',
+    );
+    expect(instruction).not.toContain('Prefer isolation: "worktree"');
+    expect(instruction).not.toContain('verify the upstream commit first');
+  });
+
+  it('recommends completion: "first-turn" instead of notifyOnCompletion when chat recording is disabled', async () => {
+    const { client, chat } = makeHarness({
+      spawner: true,
+      declared: [ToolNames.TOOL_SEARCH, ToolNames.TOOL_CALL],
+      deferred: [ToolNames.CREATE_SUB_SESSION],
+      chatRecording: false,
+    });
+
+    await client.refreshSystemInstruction();
+
+    const instruction = chat.setSystemInstruction.mock.calls[0]?.[0] as string;
+    expect(instruction).toContain('Prefer create_sub_session');
+    expect(instruction).toContain('isolation: "worktree"');
+    expect(instruction).toContain('completion: "first-turn"');
+    expect(instruction).not.toContain('notifyOnCompletion: true');
   });
 
   it('does not enable daemon orchestration when create_sub_session is disabled or bridge is incomplete', async () => {

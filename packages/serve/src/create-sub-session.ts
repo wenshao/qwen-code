@@ -134,12 +134,13 @@ import {
   SUB_SESSION_SOURCE_TYPE,
   WORKSPACE_SEND_SOURCE_TYPE,
 } from '@qwen-code/acp-bridge/sessionSource';
-import {
-  isValidSessionId,
-  normalizeSessionIdForLookup,
-} from './support/config/session-id.js';
+import { normalizeSessionIdForLookup } from './support/config/session-id.js';
 import { writeStderrLine } from './support/utils/stdioHelpers.js';
 import { createSessionSourceRegistrar } from './create-sub-session-source.js';
+import {
+  resolveSubSessionNestingDepth,
+  resolveSubSessionPromptCapabilities,
+} from './sub-session-depth.js';
 import {
   confirmRequestedReasoningEffortApplied,
   readCallerSelection,
@@ -320,6 +321,11 @@ export interface SubSessionLauncher {
     info: Omit<QuerySubSessionsParams, 'requestId'>,
     signal: AbortSignal,
   ): Promise<SubSessionQueryResult>;
+  resolveSessionCapabilities(session: {
+    sessionId?: string;
+    parentSessionId?: string;
+    sourceType?: string;
+  }): Promise<{ remainingDepth: number; worktreeIsolation: boolean }>;
   /** Stop accepting new sub-sessions (daemon shutdown). Idempotent. Aborts
    * synchronously; the returned promise settles once in-flight drains and
    * result persistence have finished. Graceful shutdown awaits it. */
@@ -3550,6 +3556,15 @@ export function createSubSessionLauncher(
     }
   };
 
+  const depthContext = (bridge: AcpSessionBridge, worktreeRoot?: string) => ({
+    bridge,
+    spawnedParents,
+    boundWorkspace,
+    runtimeBaseDir,
+    ...(worktreeRoot !== undefined ? { worktreeRoot } : {}),
+    signal: stopAc.signal,
+  });
+
   const assertMayDelegate = async (
     bridge: AcpSessionBridge,
     caller: {
@@ -3559,42 +3574,35 @@ export function createSubSessionLauncher(
     },
     limit: number,
   ): Promise<void> => {
-    const unavailable = () =>
-      new Error(
+    const depth = await resolveSubSessionNestingDepth(
+      depthContext(bridge, await getWorktreeRoot?.()),
+      caller,
+      limit,
+    );
+    if (depth === 'unavailable') {
+      throw new Error(
         'Cannot verify the sub-session nesting depth in this workspace.',
       );
-    let current = caller;
-    for (let depth = 0; ; depth++) {
-      const parent = spawnedParents.has(current.sessionId)
-        ? spawnedParents.get(current.sessionId)
-        : current.parentSessionId;
-      if (parent === undefined) {
-        if (current.sourceType === SUB_SESSION_SOURCE_TYPE) throw unavailable();
-        return;
-      }
-      if (depth + 1 >= limit) {
-        throw new Error(
-          limit === 1
-            ? 'A sub-session cannot create further sub-sessions (nesting is capped at one level).'
-            : `Sub-session nesting is capped at ${limit} levels (serve.maxSubSessionDepth).`,
-        );
-      }
-      if (!parent || parent.startsWith('daemon-link:')) throw unavailable();
-      try {
-        current = bridge.getSessionSummary(parent);
-      } catch (error) {
-        if (!(error instanceof SessionNotFoundError)) throw error;
-        if (!isValidSessionId(parent)) throw unavailable();
-        const service = new SessionService(boundWorkspace, { runtimeBaseDir });
-        const stored = await service.readCreationMetadataIfReadable(
-          parent,
-          'active',
-        );
-        if (!stored || stopAc.signal.aborted) throw unavailable();
-        current = { sessionId: parent, ...stored };
-      }
+    }
+    if (depth >= limit) {
+      throw new Error(
+        limit === 1
+          ? 'A sub-session cannot create further sub-sessions (nesting is capped at one level).'
+          : `Sub-session nesting is capped at ${limit} levels (serve.maxSubSessionDepth).`,
+      );
     }
   };
+
+  const resolveSessionCapabilities: SubSessionLauncher['resolveSessionCapabilities'] =
+    async (session) => {
+      const bridge = getBridge();
+      const worktreeRoot = bridge ? await getWorktreeRoot?.() : undefined;
+      return resolveSubSessionPromptCapabilities(
+        bridge ? depthContext(bridge, worktreeRoot) : undefined,
+        session,
+        { maxDepth, isolatedWorkspace: Boolean(isolatedWorkspace) },
+      );
+    };
 
   /** The checks on the caller before it may launch somewhere else. */
   const checkCaller = (callerSessionId: string) => {
@@ -4950,6 +4958,7 @@ export function createSubSessionLauncher(
     listOutgoing,
     queryOutgoing,
     resolveDestination,
+    resolveSessionCapabilities,
     launchForRemoteCaller: (info, caller) => trackLaunch(run(info, caller)),
     stop: (reason) => {
       stopAc.abort(reason); // tears down every active subscription → releases slots

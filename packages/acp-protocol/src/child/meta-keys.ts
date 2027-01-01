@@ -73,6 +73,13 @@ export const SESSION_SOURCE_META_KEY = 'qwen.session.source';
 export const SESSION_EXECUTION_ENGINE_META_KEY = 'qwen.session.executionEngine';
 /** The child answers with the directory it applied. */
 export const SESSION_INITIAL_CWD_META_KEY = 'qwen.session.initialCwd';
+/**
+ * Daemon-computed local sub-session capabilities for this session
+ * (`remainingDepth` and `worktreeIsolation`), used to gate proactive
+ * orchestration guidance and tool descriptions.
+ */
+export const SESSION_SUB_SESSION_CAPABILITIES_META_KEY =
+  'qwen.session.subSessionCapabilities';
 
 // --- `session/new` request ------------------------------------------------
 

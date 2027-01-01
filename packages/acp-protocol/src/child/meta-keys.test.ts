@@ -25,6 +25,8 @@ const KEYS_ON_THE_WIRE = {
   SESSION_SOURCE_META_KEY: 'qwen.session.source',
   SESSION_EXECUTION_ENGINE_META_KEY: 'qwen.session.executionEngine',
   SESSION_INITIAL_CWD_META_KEY: 'qwen.session.initialCwd',
+  SESSION_SUB_SESSION_CAPABILITIES_META_KEY:
+    'qwen.session.subSessionCapabilities',
   REQUESTED_SESSION_ID_META_KEY: 'qwen-code/sessionId',
   SESSION_INITIALIZATION_DEADLINE_META_KEY:
     'qwen.daemon.sessionInitializationDeadlineMs',

@@ -6608,6 +6608,8 @@ async function runQwenServeImpl(
         onCreateSubSession: subSessionLauncher.launch,
         onQuerySubSessions: subSessionLauncher.queryOutgoing,
         onResolveSubSessionWorkspace: subSessionLauncher.resolveDestination,
+        resolveSubSessionCapabilities:
+          subSessionLauncher.resolveSessionCapabilities,
         resolveSessionAccess,
         onSessionReference: bindSessionReference(primaryRef),
         ...desktopProjectOptions(boundWorkspace, primaryGenerationGuard),
@@ -7277,6 +7279,8 @@ async function runQwenServeImpl(
         onQuerySubSessions: secondarySubSessionLauncher.queryOutgoing,
         onResolveSubSessionWorkspace:
           secondarySubSessionLauncher.resolveDestination,
+        resolveSubSessionCapabilities:
+          secondarySubSessionLauncher.resolveSessionCapabilities,
         resolveSessionAccess,
         onSessionReference: bindSessionReference(secondaryRef),
         ...desktopProjectOptions(workspaceInput.cwd, secondaryGenerationGuard),
@@ -8098,6 +8102,8 @@ async function runQwenServeImpl(
           onCreateSubSession: wsSubSessionLauncher.launch,
           onQuerySubSessions: wsSubSessionLauncher.queryOutgoing,
           onResolveSubSessionWorkspace: wsSubSessionLauncher.resolveDestination,
+          resolveSubSessionCapabilities:
+            wsSubSessionLauncher.resolveSessionCapabilities,
           resolveSessionAccess,
           onSessionReference: bindSessionReference(wsRef),
           ...desktopProjectOptions(cwd, generationGuard),

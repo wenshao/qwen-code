@@ -175,6 +175,7 @@ import {
   DEFERRED_TOOL_CALL_REFUSAL_PREFIX,
 } from '../tools/tool-call.js';
 import { ToolMode } from '../tools/code-mode.js';
+import { resolveLocalSubSessionCapabilities } from './sub-session-orchestration.js';
 
 import {
   finishTurnTiming,
@@ -726,6 +727,7 @@ type MainSessionPromptConfig = Pick<
       | 'getPromptToolSnapshot'
       | 'getPromptAgentReachable'
       | 'getPromptLocalSubSessionReachable'
+      | 'getPromptLocalSubSessionCapabilities'
       | 'getShellExecutionSandbox'
     >
   >;
@@ -756,6 +758,8 @@ export function getMainSessionBaseSystemPrompt(
           agentReachable: config.getPromptAgentReachable?.(),
           localSubSessionReachable:
             config.getPromptLocalSubSessionReachable?.(),
+          localSubSessionCapabilities:
+            config.getPromptLocalSubSessionCapabilities?.(),
           executionSandboxFilesystem:
             config.getShellExecutionSandbox?.()?.filesystem,
           executionSandboxBackend:
@@ -949,7 +953,13 @@ export class LlmClient {
               .map((d) => d.name),
           ),
       );
-    this.config.setPromptLocalSubSessionReachable?.(reachable);
+    const caps = reachable
+      ? resolveLocalSubSessionCapabilities(this.config)
+      : undefined;
+    this.config.setPromptLocalSubSessionCapabilities?.(caps);
+    this.config.setPromptLocalSubSessionReachable?.(
+      caps !== undefined && caps.remainingDepth > 0,
+    );
   }
 
   private async visibleAgents(

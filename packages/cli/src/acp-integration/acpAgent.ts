@@ -470,6 +470,7 @@ import {
 } from './workspace-runtime-change.js';
 import { Session, registerCreateSubSessionTool } from './session/Session.js';
 import { registerDesktopProjectTool } from './session/desktop-project-tool.js';
+import { applySubSessionPolicyFromMeta } from './sub-session-policy.js';
 import { acpModRowSites } from './session/acp-mod-session.js';
 import * as toolCeiling from './session/tool-ceiling.js';
 import {
@@ -6628,6 +6629,11 @@ class QwenAgent implements Agent {
                 settingsSnapshot,
               ),
             );
+            applySubSessionPolicyFromMeta(
+              config,
+              params,
+              this.isTrustedManagedParent(),
+            );
             let session: Session;
             try {
               initializationDeadline?.signal.throwIfAborted();
@@ -7047,6 +7053,11 @@ class QwenAgent implements Agent {
           undefined,
           settingsSnapshot,
         ),
+      );
+      applySubSessionPolicyFromMeta(
+        config,
+        params,
+        this.isTrustedManagedParent(),
       );
       if (suppressRestoreAskUserQuestion) {
         config.suppressRestorableAskUserQuestionPreservation();
@@ -7573,6 +7584,11 @@ class QwenAgent implements Agent {
           undefined,
           settingsSnapshot,
         ),
+      );
+      applySubSessionPolicyFromMeta(
+        config,
+        params,
+        this.isTrustedManagedParent(),
       );
       if (suppressRestoreAskUserQuestion) {
         config.suppressRestorableAskUserQuestionPreservation();

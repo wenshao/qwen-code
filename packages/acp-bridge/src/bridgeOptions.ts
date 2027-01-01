@@ -853,6 +853,12 @@ export interface BridgeOptions {
   >;
   /** Resolve the destination shown in the caller's one-time approval. */
   onResolveSubSessionWorkspace?: ResolveSubSessionWorkspaceHandler;
+  /** Resolve daemon-enforced sub-session capabilities for a session's prompt surface. */
+  resolveSubSessionCapabilities?: (session: {
+    sessionId?: string;
+    parentSessionId?: string;
+    sourceType?: string;
+  }) => Promise<{ remainingDepth: number; worktreeIsolation: boolean }>;
   resolveSessionAccess?: (
     source: string,
     directory: string,

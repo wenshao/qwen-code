@@ -43,6 +43,10 @@ import { StructuredToolError, ToolErrorType } from './tool-error.js';
 import { buildPermissionCheckContext } from '../core/permission-helpers.js';
 import { ApprovalMode } from '../config/approval-mode.js';
 import type { Config, SubSessionWorkspaceBinding } from '../config/config.js';
+import {
+  buildCreateSubSessionDescription,
+  resolveLocalSubSessionCapabilities,
+} from '../core/sub-session-orchestration.js';
 import type { PermissionDecision } from '../permissions/types.js';
 import {
   isValidSubSessionBaseRef,
@@ -660,81 +664,20 @@ export class CreateSubSessionTool extends BaseDeclarativeTool<
   ToolResult
 > {
   static readonly Name = ToolNames.CREATE_SUB_SESSION;
-  override readonly alwaysListsWhenToUse = true;
+  override readonly alwaysListsWhenToUse: boolean;
 
   constructor(private config: Config) {
+    const {
+      alwaysListsWhenToUse,
+      description,
+      notifyOnCompletionParamDescription,
+    } = buildCreateSubSessionDescription(
+      resolveLocalSubSessionCapabilities(config),
+    );
     super(
       CreateSubSessionTool.Name,
       ToolDisplayNames.CREATE_SUB_SESSION,
-      'Prefer create_sub_session for independent features, fixes, and PRs instead of implementing them sequentially yourself. Use isolated or stacked worktrees.\n' +
-        'Reuse one owner per PR and check for an existing owner before creating another. For independent ' +
-        'local edits prefer `isolation: "worktree"`, `completion: "sent"` and ' +
-        '`notifyOnCompletion: true`. Keep delegated work within its assigned scope. ' +
-        'Omit `sessionId` to create ' +
-        'a fresh session with its own context and transcript. Give a new ' +
-        'sub-session a self-contained prompt.\n\n' +
-        'ONLY available when running under `qwen serve` (daemon mode); it is ' +
-        'not declared at all in plain interactive or headless sessions.\n\n' +
-        '## Completion modes\n' +
-        '- `first-turn` (default): waits for the turn started by this prompt ' +
-        'and returns its result.\n' +
-        '- `sent`: returns without waiting for the result. A follow-up ' +
-        'returns once queued. When the sub-session runs in another workspace, or ' +
-        'when you follow one up, you are told when it finishes, with its ' +
-        'result. For a new sub-session in the current workspace, set ' +
-        '`notifyOnCompletion: true` to be told as well. That result comes ' +
-        'back on its own: when nothing else is left to do, end your turn ' +
-        'instead of waiting or polling, and do not ask the sub-session to ' +
-        'report back (for example with send_message).\n\n' +
-        '## Recovery\n' +
-        'After a wait timeout or unknown dispatch, check before resending. ' +
-        'With a taskId, first use wait_sub_sessions (taskIds: [taskId], timeoutMs: 0); ' +
-        'otherwise first check list_sub_sessions. No match does not prove non-dispatch. ' +
-        'A sessionId addresses a new follow-up, not a status check.\n\n' +
-        '## Workspace and isolation\n' +
-        'Omit `workspace` to inherit the current workspace. Use ' +
-        '`isolation: "worktree"` for parallel edits in the current workspace.\n' +
-        'Set `workspace` when the delegated task needs to run in another ' +
-        'workspace registered with this daemon. The sub-session uses the ' +
-        "destination workspace's own instructions, skills and settings. " +
-        'A selector for the current workspace follows ' +
-        'the ordinary permission flow; explicitly named workspaces stay ' +
-        'blocked in Plan mode. Cross-workspace calls need one-time ' +
-        'approval in default/auto-edit, use the classifier in auto, and are ' +
-        'auto-approved in yolo; deny and explicit ask rules still apply. ' +
-        'Both workspaces must be trusted; an unknown name is refused with ' +
-        'the list of workspaces you can use.' +
-        '\n\n' +
-        '## Stacked worktrees\n' +
-        'For separately reviewable layers, start downstream work from a verified ' +
-        'upstream commit without waiting for merge when safe. Check the base ' +
-        'contains all prerequisites; dependency labels do not merge code. ' +
-        'Verify the PR target separately and publish only with authorization.\n' +
-        'With `isolation: "worktree"`, set `baseSessionId` to stack on another ' +
-        "session in this workspace: the new checkout starts at that session's " +
-        'committed HEAD (never its uncommitted edits) and records its branch ' +
-        'as the base, so the change overview shows only the new work. Or set ' +
-        '`baseRef` to start from an existing branch, tag or commit. The two ' +
-        'are mutually exclusive, and an unresolvable base is refused rather ' +
-        'than silently falling back to the parent HEAD.\n' +
-        '`dependsOnSessionIds` records read-only stack metadata for the ' +
-        'session list; `baseSessionId` is merged into it. It does not order ' +
-        'or block execution — the parent session coordinates that itself.' +
-        '\n\n' +
-        '## Another daemon\n' +
-        'Set `daemon` to the name of a daemon the operator linked, and ' +
-        '`workspace` to a workspace on it, to run the sub-session there ' +
-        "under that daemon's own runtime. The same approval rules apply. " +
-        'To continue a sub-session started here through the same link, ' +
-        'include its `sessionId` with the same `daemon` and `workspace`.' +
-        '\n\n' +
-        '## Following up\n' +
-        'Set `sessionId` to send the prompt to an existing session instead ' +
-        "of creating a new one. It keeps that session's context. On this " +
-        'daemon you can name any other active session. The destination must ' +
-        'support follow-ups and have a compatible approval mode. ' +
-        'Also set `workspace` if it is ' +
-        'in another workspace.',
+      description,
       Kind.Other,
       {
         type: 'object',
@@ -755,11 +698,7 @@ export class CreateSubSessionTool extends BaseDeclarativeTool<
           },
           notifyOnCompletion: {
             type: 'boolean',
-            description:
-              "With completion 'sent', start a turn here when the " +
-              'sub-session completes, fails or is cancelled, and pass its ' +
-              'result. Only needed for a new sub-session in the current ' +
-              'workspace; other `sent` calls always do this.',
+            description: notifyOnCompletionParamDescription,
           },
           model: {
             type: 'string',
@@ -837,6 +776,7 @@ export class CreateSubSessionTool extends BaseDeclarativeTool<
       false, // alwaysLoad
       'sub-session spawn delegate fan-out isolated session',
     );
+    this.alwaysListsWhenToUse = alwaysListsWhenToUse;
   }
 
   protected createInvocation(

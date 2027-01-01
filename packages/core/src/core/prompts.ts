@@ -18,6 +18,11 @@ import {
   resolveEffectiveOutputStyle,
 } from './output-styles.js';
 import type { OutputStyleDefinition } from './output-styles.js';
+import {
+  DEFAULT_LOCAL_SUB_SESSION_CAPABILITIES,
+  formatLocalSubSessionOrchestrationGuidance,
+  type LocalSubSessionCapabilities,
+} from './sub-session-orchestration.js';
 
 const debugLogger = createDebugLogger('PROMPTS');
 
@@ -274,6 +279,7 @@ export interface PromptToolSurface {
   declaredTools?: ReadonlySet<string>;
   agentReachable?: boolean;
   localSubSessionReachable?: boolean;
+  localSubSessionCapabilities?: LocalSubSessionCapabilities;
   goalStagesEnabled?: boolean;
   executionSandboxFilesystem?: 'read-only' | 'workspace-write';
   executionSandboxBackend?: 'bwrap' | 'landlock';
@@ -472,21 +478,25 @@ ${taskManagementToolGuidance}${goalStagesToolGuidance}- **File Paths:** Always u
   // CodeModeOnly is deliberately not gated above: there the declared surface is
   // `exec` plus a few direct controls, while the tools this section names are
   // reached as `tools.<jsName>` inside `exec` and are not declarations at all.
-  const orchestration = surface?.mainSession
-    ? surface.localSubSessionReachable
-      ? `- **Task Orchestration:** When ${ToolNames.CREATE_SUB_SESSION} is available:\n` +
-        `  - Prefer ${ToolNames.CREATE_SUB_SESSION} for independent features, fixes, and PRs.\n` +
-        '  - Prefer isolation: "worktree" over manually creating Git worktrees for delegated development.\n' +
-        '  - Use completion: "sent" with notifyOnCompletion: true for independent asynchronous work.\n' +
-        '  - For dependent changes, verify the upstream commit first, then use baseSessionId or baseRef.\n' +
-        '  - Do not substitute parallel file edits or manual Git worktrees for independent delegation.\n' +
-        '  - Keep small, tightly coupled, or explicitly solo work local.\n'
-      : surface.agentReachable ||
-          surface.declaredTools?.has(ToolNames.AGENT) ||
-          surface.declaredTools?.has(ToolNames.CREATE_SUB_SESSION)
-        ? `- **Task Orchestration:** Proactively parallelize substantial independent tasks within tool and user limits. Keep small, coupled or solo tasks local. Assign disjoint edits and verify results. Prefer persistent sessions for separate owners where supported.\n`
+  const orchestration = !surface?.mainSession
+    ? ''
+    : surface.localSubSessionCapabilities !== undefined
+      ? surface.localSubSessionReachable
+        ? formatLocalSubSessionOrchestrationGuidance(
+            ToolNames.CREATE_SUB_SESSION,
+            surface.localSubSessionCapabilities,
+          )
         : ''
-    : '';
+      : surface.localSubSessionReachable
+        ? formatLocalSubSessionOrchestrationGuidance(
+            ToolNames.CREATE_SUB_SESSION,
+            DEFAULT_LOCAL_SUB_SESSION_CAPABILITIES,
+          )
+        : surface.agentReachable ||
+            surface.declaredTools?.has(ToolNames.AGENT) ||
+            surface.declaredTools?.has(ToolNames.CREATE_SUB_SESSION)
+          ? `- **Task Orchestration:** Proactively parallelize substantial independent tasks within tool and user limits. Keep small, coupled or solo tasks local. Assign disjoint edits and verify results. Prefer persistent sessions for separate owners where supported.\n`
+          : '';
   const directGuidance = `
 ## Using Your Tools
 ${orchestration}- **Prefer Dedicated Tools:** Use a dedicated file or search tool when available. Reserve the shell for terminal operations.

@@ -5,6 +5,10 @@
  */
 
 import { captureHookExecutionOwner } from '../hooks/hook-execution-context.js';
+import type {
+  LocalSubSessionCapabilities,
+  LocalSubSessionPolicy,
+} from '../core/sub-session-orchestration.js';
 import type { SessionSourceService } from '../services/session-sources.js';
 import type { GeneratedUiStateService } from '../services/generated-ui-state.js';
 import type { RequestLifecycleEvent } from '../telemetry/request-lifecycle.js';
@@ -22,6 +26,7 @@ import {
   type ManualPlanExitNoticeEventState,
   type SetApprovalModeOptions,
 } from './config-approval-mode.js';
+export type { LocalSubSessionCapabilities, LocalSubSessionPolicy };
 export {
   deriveApprovalModeConfig,
   type DerivedApprovalModeConfigHooks,
@@ -2663,6 +2668,8 @@ export class Config {
   private promptToolSnapshot: ReadonlySet<string> | undefined;
   private promptAgentReachable = false;
   private promptLocalSubSessionReachable = false;
+  private promptLocalSubSessionCapabilities?: LocalSubSessionCapabilities;
+  private localSubSessionPolicy?: LocalSubSessionPolicy;
 
   /** Stable managed-memory policy, separate from the changing catalog. */
   private autoMemoryPrompt = '';
@@ -9723,6 +9730,23 @@ export class Config {
 
   setPromptLocalSubSessionReachable(reachable: boolean): void {
     this.promptLocalSubSessionReachable = reachable;
+  }
+
+  getPromptLocalSubSessionCapabilities():
+    | LocalSubSessionCapabilities
+    | undefined {
+    return this.promptLocalSubSessionCapabilities;
+  }
+  setPromptLocalSubSessionCapabilities(
+    capabilities: LocalSubSessionCapabilities | undefined,
+  ): void {
+    this.promptLocalSubSessionCapabilities = capabilities;
+  }
+  getLocalSubSessionPolicy(): LocalSubSessionPolicy | undefined {
+    return this.localSubSessionPolicy;
+  }
+  setLocalSubSessionPolicy(policy: LocalSubSessionPolicy | undefined): void {
+    this.localSubSessionPolicy = policy;
   }
 
   /** Managed-memory policy for the system prompt, without legacy indexes. */

@@ -327,10 +327,12 @@ function makeInnerConfig() {
     getLlmClient: vi.fn().mockReturnValue({
       setTools: vi.fn().mockResolvedValue(undefined),
       refreshStartupContextReminder: vi.fn().mockResolvedValue(undefined),
+      refreshSystemInstruction: vi.fn().mockResolvedValue(undefined),
       isInitialized: vi.fn().mockReturnValue(true),
       initialize: vi.fn().mockResolvedValue(undefined),
       waitForMcpReady: vi.fn().mockResolvedValue(undefined),
     }),
+    setLocalSubSessionPolicy: vi.fn(),
     getFileSystemService: vi.fn().mockReturnValue(undefined),
     getFileHistoryService: vi.fn(),
     getChatRecordingService: vi.fn().mockReturnValue({
