@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest';
 import type { DaemonWorkspaceSkillStatus } from '@qwen-code/web-shell/daemon-react-sdk';
 import {
   filterSkills,
-  preserveSkillSelection,
+  retainSkillSelection,
   skillExtensionLabel,
+  skillKeyOf,
 } from './skills-manager-logic';
 
 const skills: DaemonWorkspaceSkillStatus[] = [
@@ -56,9 +57,14 @@ describe('skills manager logic', () => {
     );
   });
 
-  it('preserves only a selection that still exists', () => {
-    expect(preserveSkillSelection('review', skills)).toBe('review');
-    expect(preserveSkillSelection('removed', skills)).toBeNull();
+  it('keys selections by level and preserves only existing ones', () => {
+    const keyed = [...skills, { ...skills[1], level: 'project' as const }];
+    expect(skillKeyOf(skills[1])).toBe('user:review');
+    expect(retainSkillSelection('project:review', keyed)).toBe(
+      'project:review',
+    );
+    expect(retainSkillSelection('user:review', keyed)).toBe('user:review');
+    expect(retainSkillSelection('removed', keyed)).toBeNull();
   });
 
   it('uses the extension display name only for presentation', () => {

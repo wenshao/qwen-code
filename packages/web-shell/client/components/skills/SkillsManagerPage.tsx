@@ -42,7 +42,9 @@ import type {
 } from '@qwen-code/sdk/daemon';
 import {
   filterSkills,
+  retainSkillSelection,
   skillExtensionLabel,
+  skillKeyOf,
   type SkillLevelFilter,
   type SkillStatusFilter,
 } from './skills-manager-logic';
@@ -136,12 +138,6 @@ type LeaveAction = 'list' | 'close' | 'embedded-back' | 'run';
 type PendingLeaveAction =
   | { type: 'internal'; action: LeaveAction }
   | { type: 'external'; proceed: () => void; cancel: () => void };
-
-function skillKeyOf(
-  skill: Pick<DaemonWorkspaceSkillStatus, 'level' | 'name'>,
-): string {
-  return `${skill.level}:${skill.name}`;
-}
 
 function skillLevelLabel(
   skill: DaemonWorkspaceSkillStatus,
@@ -465,11 +461,7 @@ export function SkillsManagerPage({
         );
       }
     }
-    setSelectedSkillKey((key) =>
-      key && displayedSkills.some((skill) => skillKeyOf(skill) === key)
-        ? key
-        : null,
-    );
+    setSelectedSkillKey((key) => retainSkillSelection(key, displayedSkills));
   }, [displayedSkills, t]);
 
   useEffect(() => {
@@ -597,7 +589,9 @@ export function SkillsManagerPage({
         )
       ) {
         pendingCreatedSkillRef.current = null;
-        setSelectedSkillKey(`${createdLevel}:${result.skillName}`);
+        setSelectedSkillKey(
+          skillKeyOf({ level: createdLevel, name: result.skillName }),
+        );
       } else if (
         refreshed.skills.some((skill) => skill.name === result.skillName)
       ) {
@@ -618,7 +612,7 @@ export function SkillsManagerPage({
       setRefreshState({ refreshing: false, error: message, result: null });
       throw new Error(message);
     }
-    const skillKey = `${skill.level}:${skill.name}`;
+    const skillKey = skillKeyOf(skill);
     setNotice(null);
     setRefreshState({ refreshing: true, error: null, result: null });
     try {
@@ -691,7 +685,7 @@ export function SkillsManagerPage({
     if (!selectedSkill) return;
     const skill = selectedSkill;
     const scope = skill.level === 'project' ? 'workspace' : 'global';
-    const skillKey = `${skill.level}:${skill.name}`;
+    const skillKey = skillKeyOf(skill);
     const deleteScope = archiveScope;
     setBusySkill(skill.name);
     try {

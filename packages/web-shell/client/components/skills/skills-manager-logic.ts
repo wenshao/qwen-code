@@ -23,9 +23,15 @@ export function filterSkills(
   });
 }
 
-export function preserveSkillSelection(
-  name: string | null,
+export function skillKeyOf(
+  skill: Pick<DaemonWorkspaceSkillStatus, 'level' | 'name'>,
+): string {
+  return `${skill.level}:${skill.name}`;
+}
+
+export function retainSkillSelection(
+  key: string | null,
   skills: readonly DaemonWorkspaceSkillStatus[],
 ): string | null {
-  return name && skills.some((skill) => skill.name === name) ? name : null;
+  return key && skills.some((skill) => skillKeyOf(skill) === key) ? key : null;
 }

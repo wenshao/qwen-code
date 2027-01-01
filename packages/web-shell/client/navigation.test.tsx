@@ -137,7 +137,6 @@ describe('navigation protocol', () => {
     ).toBeUndefined();
   });
 });
-
 describe('navigation ownership', () => {
   it('retains the background session, remembers return context, and avoids duplicate page history', () => {
     window.history.replaceState(
@@ -373,7 +372,6 @@ describe('navigation ownership', () => {
     act(() => notify('new-session'));
     expect(location.pathname).toBe('/agentic-code/session/new-session');
   });
-
   it('rejects a stale session callback while replay clears the session', () => {
     window.history.replaceState(null, '', '/agentic-code/session/a');
     render();
@@ -398,7 +396,6 @@ describe('navigation ownership', () => {
     expect(location.pathname).toBe('/agentic-code/session/b');
     expect(push).toHaveBeenCalledOnce();
   });
-
   it.each([false, true])(
     'replaces the source history entry when the current session moves (source closed=%s)',
     (sourceClosed) => {
