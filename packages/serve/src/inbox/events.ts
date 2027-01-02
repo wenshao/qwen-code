@@ -10,6 +10,7 @@ import type {
   SessionPrInfo,
 } from '@qwen-code/acp-bridge/bridgeTypes';
 import type { INBOX_AGENT_EVENT_KINDS } from '@qwen-code/settings/config/serve-inbox-agent-schema.js';
+import { CANONICAL_GITHUB_PR_REPOSITORY } from '@qwen-code/settings/config/serve-settings.js';
 import { z } from 'zod';
 import type { DaemonStatusIssue } from '../daemon-status.js';
 
@@ -23,16 +24,25 @@ export const GITHUB_PR_TASK_ACTIONS = ['review', 'verify-pr'] as const;
 export type GitHubPrTaskAction = (typeof GITHUB_PR_TASK_ACTIONS)[number];
 
 const identifier = z.string().regex(/^[\w.-]{1,160}$/);
+export function normalizeRepositoryName(name: string) {
+  const repository = name
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^(?:www\.)+/, '');
+  let end = repository.length;
+  while (repository[end - 1] === '/') end--;
+  while (repository.endsWith('.git', end)) end -= 4;
+  return repository.slice(0, end);
+}
 const repositoryName = z
   .string()
-  .trim()
-  .toLowerCase()
-  .transform((name) => name.replace(/^https?:\/\//, '').replace(/\/+$/, ''))
+  .transform(normalizeRepositoryName)
   .pipe(
     z
       .string()
       .regex(
-        /^[^/\s#?:]+\/[^/\s#?:]+\/[^/\s#?:]+$/,
+        CANONICAL_GITHUB_PR_REPOSITORY,
         'GitHub PR repository must be host/owner/repo',
       ),
   );
@@ -133,7 +143,12 @@ const record = z
   })
   .refine((r) => {
     if (GITHUB_PR_EVENT_KINDS.some((kind) => kind === r.kind)) {
-      return !!r.payload && r.payload.workspaceId === r.workspaceId && !r.issue;
+      return (
+        !!r.payload &&
+        r.payload.workspaceId === r.workspaceId &&
+        !r.sessionId &&
+        !r.issue
+      );
     }
     if (r.payload) return false;
     return r.kind === 'daemon_issue'
@@ -178,7 +193,13 @@ function project(row: Row, published: number): InboxEvent {
         row.payload.action,
       ),
     }),
-    summary: labels[kind] + (issue ? `: ${issue}` : pr ? ` #${pr}` : ''),
+    summary:
+      labels[kind] +
+      (issue
+        ? `: ${issue}`
+        : (row.payload?.prNumber ?? pr) !== undefined
+          ? ` #${row.payload?.prNumber ?? pr}`
+          : ''),
   };
 }
 
