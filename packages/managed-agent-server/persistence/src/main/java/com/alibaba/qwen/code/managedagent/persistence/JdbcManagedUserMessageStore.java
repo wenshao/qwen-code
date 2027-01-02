@@ -144,19 +144,18 @@ public class JdbcManagedUserMessageStore
         String where = " WHERE tenant_id = ? AND session_id = ? AND actor_id = ? AND idempotency_key = ?";
         String id = "ext:" + UUID.randomUUID();
         var reservation = lockedQuery.execute(tx -> {
-            var locked = lockExternal(tenant, actor, session, reference);
+            var locked = lockExternalBasics(tenant, actor, session);
             var rows = jdbc.query("SELECT request_digest, result_json FROM ma_user_message_command" + where,
                     (row, index) -> Map.entry(row.getString(1), row.getString(2)), tenant, session, actor, key);
             if (!rows.isEmpty()) {
                 if (!digest.equals(rows.getFirst().getKey())) {
                     throw conflict("idempotency_conflict");
                 }
-                String saved = decode(rows.getFirst().getValue(), String.class);
-                if (!saved.startsWith("ext:")) {
-                    throw conflict("user_message_recovery_blocked");
-                }
-                return new Reservation(locked.contextRevision(), restore(tenant, actor, session, saved, locked, digest, reference));
+                String saved = ExternalTextReferences.receipt(rows.getFirst().getValue());
+                references.requireLockedScope(tenant, actor, session, reference.get("scopeRevision"), false);
+                return new Reservation(locked.contextRevision(), restore(tenant, actor, session, saved, digest, reference));
             }
+            references.requireLockedScope(tenant, actor, session, reference.get("scopeRevision"), true);
             requireCapacity(tenant, session);
             jdbc.update("INSERT INTO ma_user_message_command (tenant_id, session_id, actor_id, idempotency_key, request_digest, result_json)"
                     + " VALUES (?, ?, ?, ?, ?, ?)", tenant, session, actor, key, digest, pending);
@@ -168,7 +167,8 @@ public class JdbcManagedUserMessageStore
         try {
             var snapshot = references.resolve(tenant, actor, session, reference);
             return lockedQuery.execute(tx -> {
-                var locked = lockExternal(tenant, actor, session, reference);
+                var locked = lockExternalBasics(tenant, actor, session);
+                references.requireLockedScope(tenant, actor, session, reference.get("scopeRevision"), true);
                 if (!Objects.equals(locked.contextRevision(), reservation.context())) {
                     throw WorkspaceFileStore.changed();
                 }
@@ -192,24 +192,23 @@ public class JdbcManagedUserMessageStore
 
     private record Reservation(Long context, HeldText replay) { }
 
-    private LockedSession lockExternal(String tenant, String actor, String session, Map<String, String> reference) {
+    private LockedSession lockExternalBasics(String tenant, String actor, String session) {
         var locked = lockSessionRow(tenant, session);
         if (locked.contextRevision() == null || !agents.supportsUserMessageQueue()) {
             throw conflict("unsupported_feature");
         }
-        references.requireLockedScope(tenant, actor, session, reference.get("scopeRevision"));
         agents.authorizeUserMessages(tenant, actor, session);
         ManagedModelCatalogStore.requireModelGrant(locked.modelGrantActor(), actor);
         return locked;
     }
 
-    private HeldText restore(String tenant, String actor, String session, String id, LockedSession locked,
-            String digest, Map<String, String> reference) {
+    private HeldText restore(String tenant, String actor, String session, String id, String digest,
+            Map<String, String> reference) {
         var rows = jdbc.query("SELECT sequence_number, input_json FROM ma_user_message"
                         + " WHERE tenant_id = ? AND session_id = ? AND actor_id = ? AND message_id = ? AND state = 'external_held'"
-                        + " AND revision = 1 AND turn_id IS NULL AND prompt_id IS NULL AND consumed_sequence IS NULL AND context_revision = ?",
+                        + " AND revision = 1 AND turn_id IS NULL AND prompt_id IS NULL AND consumed_sequence IS NULL",
                 (row, index) -> new HeldText(id, row.getLong(1), ExternalTextReferences.restore(tenant, actor, session,
-                        digest, reference, decode(row.getString(2), JsonNode.class))), tenant, session, actor, id, locked.contextRevision());
+                        digest, reference, row.getString(2))), tenant, session, actor, id);
         if (rows.isEmpty()) {
             throw conflict("user_message_recovery_blocked");
         }

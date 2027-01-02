@@ -2,7 +2,9 @@ package com.alibaba.qwen.code.managedagent.persistence;
 
 import com.alibaba.qwen.code.managedagent.contracts.session.UserMessagePolicy;
 import com.alibaba.qwen.code.managedagent.exception.ManagedAgentException;
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.commons.codec.digest.DigestUtils;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
@@ -13,6 +15,7 @@ import java.util.Map;
 
 @Component
 public final class ExternalTextReferences {
+    private static final ObjectMapper JSON = new ObjectMapper();
     private final WorkspaceFileStore files;
     private final UserMessagePolicy policy;
 
@@ -43,7 +46,7 @@ public final class ExternalTextReferences {
         return Map.of("path", path, "scopeRevision", revision, "sha256", digest);
     }
 
-    void requireLockedScope(String tenant, String actor, String session, String revision) {
+    void requireLockedScope(String tenant, String actor, String session, String revision, boolean requireRevision) {
         var locator = new WorkspaceFileStore.Locator(session, null, null);
         var owners = files.jdbc.queryForList("SELECT s.session_id FROM ma_session s"
                 + " JOIN ma_workspace w ON w.tenant_id = s.tenant_id AND w.workspace_id = s.workspace_id"
@@ -57,7 +60,7 @@ public final class ExternalTextReferences {
         }
         var target = WorkspaceFilePreview.requireExternal(
                 WorkspaceFilePreview.inspect(files, tenant, actor, locator, true));
-        if (!revision.equals(target.scope().revision())) {
+        if (requireRevision && !revision.equals(target.scope().revision())) {
             throw WorkspaceFileStore.changed();
         }
     }
@@ -75,7 +78,30 @@ public final class ExternalTextReferences {
         return snapshot;
     }
 
-    static Snapshot restore(String tenant, String actor, String session, String digest, Map<String, String> reference, JsonNode row) {
+    static String receipt(String resultJson) {
+        String id;
+        try {
+            id = JSON.readValue(resultJson, String.class);
+        } catch (JsonProcessingException | IllegalArgumentException error) {
+            throw recoveryBlocked();
+        }
+        if (id != null && id.startsWith("ext:")) {
+            return id;
+        }
+        throw recoveryBlocked();
+    }
+
+    static Snapshot restore(String tenant, String actor, String session, String digest, Map<String, String> reference,
+            String rowJson) {
+        JsonNode row;
+        try {
+            row = JSON.readTree(rowJson);
+        } catch (JsonProcessingException | IllegalArgumentException error) {
+            throw WorkspaceFileStore.unavailable();
+        }
+        if (row == null || !row.isObject()) {
+            throw WorkspaceFileStore.unavailable();
+        }
         String text = row.path("text").textValue();
         if (text == null || text.isEmpty() || text.indexOf('\0') >= 0 || !StandardCharsets.UTF_8.newEncoder().canEncode(text)) {
             throw WorkspaceFileStore.unavailable();
@@ -93,6 +119,11 @@ public final class ExternalTextReferences {
             throw WorkspaceFileStore.unavailable();
         }
         return snapshot;
+    }
+
+    private static ManagedAgentException recoveryBlocked() {
+        return new ManagedAgentException(409, "user_message_recovery_blocked",
+                "The user message queue changed or is unavailable.");
     }
 
     public static final class Snapshot {

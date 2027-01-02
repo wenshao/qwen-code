@@ -79,8 +79,15 @@ class ExternalTextQueueMySqlIT {
             var jdbc = restarted.files.jdbc;
             assertThat(jdbc.queryForList("SELECT state FROM ma_user_message", String.class)).containsExactly("external_held");
             jdbc.update("UPDATE ma_session SET context_revision = context_revision + 1");
-            assertThatThrownBy(() -> queue.holdExternalText("tenant", "actor", "sess-1", "key", reference)).isInstanceOf(ManagedAgentException.class);
-            jdbc.update("UPDATE ma_session SET context_revision = context_revision - 1");
+            var afterContext = queue.holdExternalText("tenant", "actor", "sess-1", "key", reference);
+            assertThat(afterContext.messageId()).isEqualTo(first.messageId());
+            assertThat(afterContext.sequence()).isEqualTo(first.sequence());
+            assertThat(afterContext.snapshot().file().text()).isEqualTo(TEXT);
+            var stale = new HashMap<>(reference);
+            stale.put("scopeRevision", "0".repeat(64));
+            refuses(() -> queue.holdExternalText("tenant", "actor", "sess-1", "fresh", stale), "workspace_file_scope_changed");
+            jdbc.update("UPDATE ma_user_message SET input_json = '{'");
+            refuses(() -> queue.holdExternalText("tenant", "actor", "sess-1", "key", reference), "workspace_file_unavailable");
             jdbc.update("UPDATE ma_user_message SET input_json = '{}'");
             refuses(() -> queue.holdExternalText("tenant", "actor", "sess-1", "key", reference), "workspace_file_unavailable");
             JdbcManagedUserMessageStore.retireQueued(jdbc, "tenant", "sess-1");
@@ -165,6 +172,25 @@ class ExternalTextQueueMySqlIT {
             jdbc.update("INSERT INTO ma_user_message (tenant_id, session_id, message_id, sequence_number, revision, actor_id, input_json, state)"
                     + " VALUES ('tenant', 'sess-1', 'umsg_ordinary', 2, 1, 'actor', '[]', 'withdrawn')");
             assertThat(SideQueryConversation.capture(jdbc, "tenant", "sess-1", 0, 0, null, null).mainInputBoundary()).isOne();
+        }
+    }
+
+    @Test
+    void malformedReceiptAndRowFailClosed() {
+        try (var db = new IsolatedManagedSchemaMySqlTestDatabase()) {
+            var fixture = new ExternalWorkspaceGitTest();
+            fixture.initialize(db.source());
+            var reference = fixture.reference(TEXT);
+            var jdbc = fixture.files.jdbc;
+            fixture.files.configureExternalFiles((binding, storage, request) -> ExternalWorkspaceGitTest.textFrame(TEXT, "text/plain"));
+            var queue = store(db.source(), fixture);
+            var held = queue.holdExternalText("tenant", "actor", "sess-1", "key", reference);
+            jdbc.update("UPDATE ma_user_message_command SET result_json = '{'");
+            refuses(() -> queue.holdExternalText("tenant", "actor", "sess-1", "key", reference), "user_message_recovery_blocked");
+            jdbc.update("UPDATE ma_user_message_command SET result_json = ?", "\"" + held.messageId() + "\"");
+            jdbc.update("UPDATE ma_user_message SET input_json = '{'");
+            refuses(() -> queue.holdExternalText("tenant", "actor", "sess-1", "key", reference), "workspace_file_unavailable");
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_user_message", Integer.class)).isOne();
         }
     }
 

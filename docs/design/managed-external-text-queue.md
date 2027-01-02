@@ -8,10 +8,12 @@
 
 ## Admission and recovery
 
-`JdbcManagedUserMessageStore` shares the session lock, 32-item bound and command namespace. Digest the closed reference and trusted identities, not live bytes. Reserve the key with an opaque owner token before A1 reads outside SQL. Concurrent callers cannot read through a reservation. Under lock, recheck submission, model, context and private EXTERNAL scope. Commit the explicit snapshot, sequence, revision and replacement receipt together. Close retires held rows. Replay checks authority and verifies persisted identity and bytes without file I/O. A missing or changed row is not a new submission.
+`JdbcManagedUserMessageStore` shares the session lock, 32-item bound and command namespace. Digest the closed reference and trusted identities, not live bytes. Reserve the key with an opaque owner token before A1 reads outside SQL. Concurrent callers cannot read through a reservation. Under lock, recheck submission, model and private EXTERNAL authority. A fresh admission also requires the reference's current scope revision. Commit the explicit snapshot, sequence, revision and replacement receipt together. Close retires held rows.
+
+Replay of a committed hold checks current authority and ownership and verifies persisted identity and bytes without file I/O. It does not require the live scope revision to equal the original reference, so a committed snapshot survives a context or mount change; A3 must revalidate the current scope before consumption. A missing, changed or malformed row or receipt fails closed as a typed conflict and is not a new submission. A held insert advances the queue revision but never makes the session ready or claimable. Held rows share the 32-item bound and have no public receipt or withdraw, so a full held set backpressures ordinary submits until close, archive or A3 consumption.
 
 Clean up only our own reservation on known failure. An interrupted resolver may leave a command fence without a message: fail closed pending operator reconciliation, never expire or resend automatically. A lost commit reply cannot delete a completed receipt.
 
 ## Acceptance
 
-Run `ExternalTextQueueMySqlIT` against isolated MySQL 8.4 with simulated transport. Check concurrent keys, fresh-store replay after mutation, denial, rollback, corruption, retirement and exclusion from claims. A fresh store tests SQL persistence, not a JVM crash or real Worker.
+Run `ExternalTextQueueMySqlIT` against isolated MySQL 8.4 with simulated transport. Check concurrent keys, fresh-store replay after mutation, replay after a context change, stale fresh references, denial, rollback, malformed rows and receipts, retirement and exclusion from claims. A fresh store tests SQL persistence, not a JVM crash or real Worker.
