@@ -185,10 +185,19 @@ class ExternalTextQueueMySqlIT {
             fixture.files.configureExternalFiles((binding, storage, request) -> ExternalWorkspaceGitTest.textFrame(TEXT, "text/plain"));
             var queue = store(db.source(), fixture);
             var held = queue.holdExternalText("tenant", "actor", "sess-1", "key", reference);
+            String receipt = "\"" + held.messageId() + "\"";
+            String input = jdbc.queryForObject("SELECT input_json FROM ma_user_message", String.class);
             jdbc.update("UPDATE ma_user_message_command SET result_json = '{'");
             refuses(() -> queue.holdExternalText("tenant", "actor", "sess-1", "key", reference), "user_message_recovery_blocked");
-            jdbc.update("UPDATE ma_user_message_command SET result_json = ?", "\"" + held.messageId() + "\"");
+            jdbc.update("UPDATE ma_user_message_command SET result_json = ?", receipt + " {}");
+            refuses(() -> queue.holdExternalText("tenant", "actor", "sess-1", "key", reference), "user_message_recovery_blocked");
+            jdbc.update("UPDATE ma_user_message_command SET result_json = ?", receipt);
             jdbc.update("UPDATE ma_user_message SET input_json = '{'");
+            refuses(() -> queue.holdExternalText("tenant", "actor", "sess-1", "key", reference), "workspace_file_unavailable");
+            jdbc.update("UPDATE ma_user_message SET input_json = ?", input + "{}");
+            refuses(() -> queue.holdExternalText("tenant", "actor", "sess-1", "key", reference), "workspace_file_unavailable");
+            jdbc.update("UPDATE ma_user_message SET input_json = ?",
+                    input.replaceFirst("\\{", "{\"type\":\"external-text/1\","));
             refuses(() -> queue.holdExternalText("tenant", "actor", "sess-1", "key", reference), "workspace_file_unavailable");
             assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM ma_user_message", Integer.class)).isOne();
         }
